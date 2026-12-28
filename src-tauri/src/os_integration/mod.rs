@@ -146,58 +146,40 @@ pub fn install() -> Result<AppLauncherStatus> {
 
     #[cfg(target_os = "windows")]
     {
-        use windows::core::{HSTRING, Interface};
-        use windows::Win32::Foundation::RPC_E_CHANGED_MODE;
-        use windows::Win32::System::Com::{
-            CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx,
-            CoUninitialize, IPersistFile,
-        };
-        use windows::Win32::UI::Shell::{IShellLinkW, ShellLink};
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
         let lnk = windows_shortcut_path()?;
         if let Some(parent) = lnk.parent() {
             std::fs::create_dir_all(parent)?;
         }
 
-        // Create the Start Menu .lnk directly via Windows Shell COM API (IShellLinkW)
-        // without spawning any external script host.
-        struct ComGuard(bool);
-        impl Drop for ComGuard {
-            fn drop(&mut self) {
-                if self.0 {
-                    unsafe { CoUninitialize() };
-                }
-            }
-        }
+        let esc = |p: &Path| p.to_string_lossy().replace('\'', "''");
+        let ps = format!(
+            "$ws = New-Object -ComObject WScript.Shell; \
+             $s = $ws.CreateShortcut('{}'); \
+             $s.TargetPath = '{}'; \
+             $s.WorkingDirectory = '{}'; \
+             $s.IconLocation = '{},0'; \
+             $s.Description = 'Koosuto Portable Manga Reader'; \
+             $s.Save()",
+            esc(&lnk),
+            esc(&exe),
+            esc(&dir),
+            esc(&exe)
+        );
 
-        unsafe {
-            let hr = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
-            let should_uninit = if hr.is_ok() {
-                true
-            } else if hr == RPC_E_CHANGED_MODE {
-                false
-            } else {
-                return Err(anyhow::anyhow!("Failed to initialize COM: {hr:?}"));
-            };
-            let _com_guard = ComGuard(should_uninit);
+        let out = std::process::Command::new("powershell.exe")
+            .creation_flags(CREATE_NO_WINDOW)
+            .args(["-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden", "-Command", &ps])
+            .output()
+            .context("Failed to run PowerShell to create Start Menu shortcut")?;
 
-            let link: IShellLinkW = CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER)
-                .context("Failed to create Windows ShellLink COM object")?;
-            link.SetPath(&HSTRING::from(exe.as_os_str()))
-                .context("Failed to set shortcut target path")?;
-            link.SetWorkingDirectory(&HSTRING::from(dir.as_os_str()))
-                .context("Failed to set shortcut working directory")?;
-            link.SetIconLocation(&HSTRING::from(exe.as_os_str()), 0)
-                .context("Failed to set shortcut icon location")?;
-            link.SetDescription(&HSTRING::from("Koosuto Portable Manga Reader"))
-                .context("Failed to set shortcut description")?;
-
-            let persist: IPersistFile = link
-                .cast()
-                .context("Failed to query IPersistFile on ShellLink")?;
-            persist
-                .Save(&HSTRING::from(lnk.as_os_str()), true)
-                .with_context(|| format!("Failed to save shortcut at {}", lnk.display()))?;
+        if !out.status.success() {
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            return Err(anyhow::anyhow!(
+                "Failed to create Windows Start Menu shortcut: {stderr}"
+            ));
         }
     }
 
