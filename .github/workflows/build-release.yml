@@ -1,0 +1,183 @@
+name: Build Portable Releases
+
+on:
+  workflow_dispatch:
+    inputs:
+      create_release:
+        description: "Publish a GitHub Release (requires a tag, or uses v<package.json version>)"
+        type: boolean
+        default: false
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+jobs:
+  build-windows:
+    name: Windows x64 (Native MSVC)
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri
+
+      - name: Install frontend dependencies
+        run: npm ci
+
+      - name: Run Rust unit tests (Windows MSVC)
+        shell: pwsh
+        run: |
+          $env:TZ = "UTC"
+          cargo test --manifest-path src-tauri/Cargo.toml --quiet
+
+      - name: Build frontend and Windows MSVC portable binary
+        run: npm run tauri -- build --target x86_64-pc-windows-msvc --no-bundle
+
+      - name: Stage clean Windows portable archive
+        shell: pwsh
+        run: |
+          $version = node -p "require('./package.json').version"
+          $out = "dist-release"
+          $stage = "$out/Koosuto"
+          New-Item -ItemType Directory -Force -Path $stage | Out-Null
+          $bin = "src-tauri/target/x86_64-pc-windows-msvc/release/koosuto.exe"
+          Copy-Item $bin "$stage/koosuto.exe"
+          Copy-Item $bin "$out/koosuto-windows-x86_64.exe"
+          $loader = "src-tauri/target/x86_64-pc-windows-msvc/release/WebView2Loader.dll"
+          if (Test-Path $loader) {
+            Copy-Item $loader "$stage/WebView2Loader.dll"
+          }
+          Compress-Archive -Path $stage -DestinationPath "$out/Koosuto-v$version-windows-x86_64.zip" -Force
+          Remove-Item -Recurse -Force $stage
+          Get-ChildItem $out | Format-Table Name, Length
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: koosuto-windows-x86_64
+          path: dist-release/*
+
+  build-linux:
+    name: Linux x64
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Tauri v2 Linux system dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libwebkit2gtk-4.1-dev libappindicator3-dev librsvg2-dev patchelf
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri
+
+      - name: Install frontend dependencies
+        run: npm ci
+
+      - name: Run Rust unit tests (Linux)
+        run: TZ=UTC cargo test --manifest-path src-tauri/Cargo.toml --quiet
+
+      - name: Build frontend and Linux portable binary
+        run: npm run tauri -- build --no-bundle
+
+      - name: Stage clean Linux portable archive
+        run: |
+          VERSION="$(node -p "require('./package.json').version")"
+          mkdir -p dist-release/Koosuto
+          cp src-tauri/target/release/koosuto dist-release/koosuto-linux-x86_64
+          cp src-tauri/target/release/koosuto dist-release/Koosuto/koosuto
+          chmod +x dist-release/koosuto-linux-x86_64 dist-release/Koosuto/koosuto
+          tar -C dist-release -czf "dist-release/Koosuto-v${VERSION}-linux-x86_64.tar.gz" Koosuto
+          rm -rf dist-release/Koosuto
+          ls -lh dist-release
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: koosuto-linux-x86_64
+          path: dist-release/*
+
+  package-manifest:
+    name: Generate latest.json & Release
+    needs: [build-windows, build-linux]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/download-artifact@v4
+        with:
+          path: release-artifacts
+          merge-multiple: true
+
+      - name: Generate latest.json and checksums
+        run: |
+          VERSION="$(node -p "require('./package.json').version")"
+          TAG="${GITHUB_REF_NAME}"
+          if [[ "${GITHUB_REF_TYPE}" != "tag" ]]; then
+            TAG="v${VERSION}"
+          fi
+          PUB_DATE="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+          SHA_LIN="$(sha256sum release-artifacts/koosuto-linux-x86_64 | awk '{print $1}')"
+          SHA_WIN="$(sha256sum release-artifacts/koosuto-windows-x86_64.exe | awk '{print $1}')"
+          SIZE_LIN="$(stat -c%s release-artifacts/koosuto-linux-x86_64)"
+          SIZE_WIN="$(stat -c%s release-artifacts/koosuto-windows-x86_64.exe)"
+          BASE_URL="https://github.com/${GITHUB_REPOSITORY}/releases/download/${TAG}"
+          cat > release-artifacts/latest.json <<EOF
+          {
+            "version": "${VERSION}",
+            "notes": "Koosuto ${TAG} native MSVC Windows & Linux portable release.",
+            "pubDate": "${PUB_DATE}",
+            "releaseUrl": "https://github.com/${GITHUB_REPOSITORY}/releases/tag/${TAG}",
+            "platforms": {
+              "linux-x86_64": {
+                "url": "${BASE_URL}/koosuto-linux-x86_64",
+                "sha256": "${SHA_LIN}",
+                "sizeBytes": ${SIZE_LIN}
+              },
+              "windows-x86_64": {
+                "url": "${BASE_URL}/koosuto-windows-x86_64.exe",
+                "sha256": "${SHA_WIN}",
+                "sizeBytes": ${SIZE_WIN}
+              }
+            }
+          }
+          EOF
+          (cd release-artifacts && sha256sum * > SHA256SUMS.txt)
+          ls -lh release-artifacts
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: koosuto-release-bundle
+          path: release-artifacts/*
+
+      - name: Publish GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v') || inputs.create_release == true
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          VERSION="$(node -p "require('./package.json').version")"
+          TAG="${GITHUB_REF_NAME}"
+          if [[ "${GITHUB_REF_TYPE}" != "tag" ]]; then
+            TAG="v${VERSION}"
+          fi
+          gh release create "${TAG}" release-artifacts/* --title "Koosuto ${TAG}" --generate-notes || \
+            gh release upload "${TAG}" release-artifacts/* --clobber

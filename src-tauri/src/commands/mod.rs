@@ -154,14 +154,18 @@ pub async fn bootstrap_engine(
     app: AppHandle,
     state: State<'_, AppState>,
 ) -> Result<EngineStatus, String> {
+    let settings = state.db.get_settings().ok();
+    let include_flaresolverr = settings
+        .as_ref()
+        .is_some_and(|s| s.flaresolverr_enabled);
     let status = state
         .engine
-        .bootstrap(&app)
+        .bootstrap(&app, include_flaresolverr)
         .await
         .map_err(|e| e.to_string())?;
 
-    // Bring up the freshly bootstrapped FlareSolverr right away.
-    if let Ok(settings) = state.db.get_settings() {
+    // Bring up the freshly bootstrapped FlareSolverr right away when enabled.
+    if let Some(settings) = settings {
         let flare_status = state.flare_manager.ensure_started(&settings).await;
         let _ = app.emit("flaresolverr://status", &flare_status);
     }
@@ -326,14 +330,14 @@ pub async fn quick_setup_extensions(
         if !st.assets.jre_installed || !st.assets.suwayomi_installed || needs_flare {
             state
                 .engine
-                .bootstrap(&app)
+                .bootstrap(&app, needs_flare)
                 .await
                 .map_err(|e| e.to_string())?;
         }
     } else if needs_flare {
         state
             .engine
-            .bootstrap(&app)
+            .bootstrap(&app, true)
             .await
             .map_err(|e| e.to_string())?;
     }

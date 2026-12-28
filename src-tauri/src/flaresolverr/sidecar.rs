@@ -47,8 +47,78 @@ impl FlareSolverrRuntimeStatus {
     }
 }
 
+#[cfg(target_os = "windows")]
+struct WinJob(windows::Win32::Foundation::HANDLE);
+
+#[cfg(target_os = "windows")]
+unsafe impl Send for WinJob {}
+
+#[cfg(target_os = "windows")]
+impl WinJob {
+    fn attach_pid(pid: u32) -> Option<Self> {
+        use windows::core::PCWSTR;
+        use windows::Win32::Foundation::CloseHandle;
+        use windows::Win32::System::JobObjects::{
+            AssignProcessToJobObject, CreateJobObjectW, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
+            JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE, JobObjectExtendedLimitInformation,
+            SetInformationJobObject,
+        };
+        use windows::Win32::System::Threading::{
+            OpenProcess, PROCESS_SET_QUOTA, PROCESS_TERMINATE,
+        };
+
+        unsafe {
+            let job = CreateJobObjectW(None, PCWSTR::null()).ok()?;
+            let mut info = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
+            info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+            if SetInformationJobObject(
+                job,
+                JobObjectExtendedLimitInformation,
+                (&info as *const JOBOBJECT_EXTENDED_LIMIT_INFORMATION).cast(),
+                std::mem::size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
+            )
+            .is_err()
+            {
+                let _ = CloseHandle(job);
+                return None;
+            }
+            let proc = match OpenProcess(PROCESS_SET_QUOTA | PROCESS_TERMINATE, false, pid) {
+                Ok(h) => h,
+                Err(_) => {
+                    let _ = CloseHandle(job);
+                    return None;
+                }
+            };
+            let assigned = AssignProcessToJobObject(job, proc).is_ok();
+            let _ = CloseHandle(proc);
+            if !assigned {
+                let _ = CloseHandle(job);
+                return None;
+            }
+            Some(Self(job))
+        }
+    }
+
+    fn terminate(&self) {
+        unsafe {
+            let _ = windows::Win32::System::JobObjects::TerminateJobObject(self.0, 1);
+        }
+    }
+}
+
+#[cfg(target_os = "windows")]
+impl Drop for WinJob {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = windows::Win32::Foundation::CloseHandle(self.0);
+        }
+    }
+}
+
 struct SidecarInner {
     child: Option<Child>,
+    #[cfg(target_os = "windows")]
+    job: Option<WinJob>,
     managed_url: Option<String>,
     requested_url: Option<String>,
     active_url: Option<String>,
@@ -96,6 +166,8 @@ impl FlareSolverrManager {
             http,
             inner: Arc::new(Mutex::new(SidecarInner {
                 child: None,
+                #[cfg(target_os = "windows")]
+                job: None,
                 managed_url: None,
                 requested_url: None,
                 active_url: None,
@@ -317,11 +389,18 @@ impl FlareSolverrManager {
             }
         };
 
+        #[cfg(target_os = "windows")]
+        let job = child.id().and_then(WinJob::attach_pid);
+
         let stdout = child.stdout.take();
         let stderr = child.stderr.take();
         {
             let mut inner = self.inner.lock().await;
             inner.child = Some(child);
+            #[cfg(target_os = "windows")]
+            {
+                inner.job = job;
+            }
             inner.managed_url = Some(effective_url.clone());
             inner.requested_url = Some(configured_url.clone());
             inner.active_url = Some(effective_url.clone());
@@ -465,6 +544,12 @@ impl FlareSolverrManager {
     }
 
     async fn stop_child(&self) {
+        #[cfg(target_os = "windows")]
+        let job = {
+            let mut inner = self.inner.lock().await;
+            inner.job.take()
+        };
+
         let child = {
             let mut inner = self.inner.lock().await;
             inner.managed_url = None;
@@ -473,8 +558,13 @@ impl FlareSolverrManager {
             inner.child.take()
         };
         let Some(mut child) = child else {
+            #[cfg(target_os = "windows")]
+            if let Some(job) = job {
+                job.terminate();
+            }
             return;
         };
+        #[cfg(unix)]
         let pid = child.id();
 
         #[cfg(unix)]
@@ -487,14 +577,10 @@ impl FlareSolverrManager {
         }
 
         #[cfg(target_os = "windows")]
-        if let Some(pid) = pid {
-            use std::os::windows::process::CommandExt;
-            let _ = std::process::Command::new("taskkill")
-                .args(["/PID", &pid.to_string(), "/T", "/F"])
-                .creation_flags(0x08000000)
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .status();
+        if let Some(job) = job {
+            job.terminate();
+        } else {
+            let _ = child.start_kill();
         }
 
         let exited = tokio::time::timeout(Duration::from_millis(1500), child.wait())

@@ -37,7 +37,10 @@ cp "$PORTABLE/koosuto" "$PORTABLE/Launch-Linux.sh" "$STAGE_LIN/"
 chmod +x "$STAGE_LIN/koosuto" "$STAGE_LIN/Launch-Linux.sh"
 tar -C "$OUT/_stage_linux" -czf "$OUT/Koosuto-v${VERSION}-linux-x86_64.tar.gz" Koosuto
 
-cp "$PORTABLE/koosuto.exe" "$PORTABLE/WebView2Loader.dll" "$PORTABLE/Launch-Windows.bat" "$STAGE_WIN/"
+cp "$PORTABLE/koosuto.exe" "$STAGE_WIN/"
+if [[ -f "$PORTABLE/WebView2Loader.dll" ]]; then
+  cp "$PORTABLE/WebView2Loader.dll" "$STAGE_WIN/"
+fi
 if command -v zip >/dev/null 2>&1; then
   (cd "$OUT/_stage_win" && zip -q -r "$OUT/Koosuto-v${VERSION}-windows-x86_64.zip" Koosuto)
 else

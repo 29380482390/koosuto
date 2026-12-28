@@ -79,7 +79,11 @@ pub fn inspect_assets(paths: &AppPaths) -> EngineAssetsStatus {
     }
 }
 
-pub async fn bootstrap_all(paths: &AppPaths, app_handle: &tauri::AppHandle) -> Result<EngineAssetsStatus> {
+pub async fn bootstrap_all(
+    paths: &AppPaths,
+    app_handle: &tauri::AppHandle,
+    include_flaresolverr: bool,
+) -> Result<EngineAssetsStatus> {
     let client = reqwest::Client::builder()
         .user_agent("Koosuto/0.1.0 (https://github.com/koosuto)")
         .build()?;
@@ -94,11 +98,11 @@ pub async fn bootstrap_all(paths: &AppPaths, app_handle: &tauri::AppHandle) -> R
         download_suwayomi_jar(&client, paths, app_handle).await?;
     }
 
-    if !status.flaresolverr_installed && flaresolverr_supported() {
+    if include_flaresolverr && !status.flaresolverr_installed && flaresolverr_supported() {
         download_and_install_flaresolverr(&client, paths, app_handle).await?;
     }
 
-    let done_message = if flaresolverr_supported() {
+    let done_message = if include_flaresolverr && flaresolverr_supported() {
         "Portable JRE 21, Suwayomi-Server, and FlareSolverr are ready."
     } else {
         "Portable JRE 21 and Suwayomi-Server are ready."

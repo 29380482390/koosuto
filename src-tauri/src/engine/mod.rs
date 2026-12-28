@@ -170,7 +170,11 @@ impl EngineManager {
         Ok(())
     }
 
-    pub async fn bootstrap(&self, app_handle: &tauri::AppHandle) -> Result<EngineStatus> {
+    pub async fn bootstrap(
+        &self,
+        app_handle: &tauri::AppHandle,
+        include_flaresolverr: bool,
+    ) -> Result<EngineStatus> {
         {
             let mut inner = self.inner.lock().await;
             inner.state = "bootstrapping".to_string();
@@ -178,7 +182,7 @@ impl EngineManager {
         }
         self.emit_status(app_handle).await;
 
-        match bootstrap::bootstrap_all(&self.paths, app_handle).await {
+        match bootstrap::bootstrap_all(&self.paths, app_handle, include_flaresolverr).await {
             Ok(_) => {
                 let mut inner = self.inner.lock().await;
                 inner.state = "stopped".to_string();
