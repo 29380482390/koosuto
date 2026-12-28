@@ -65,13 +65,18 @@ pub struct ChapterFallbackHit {
 /// Persist or swap a manga's primary source binding in SQLite without losing progress/history.
 pub fn bind_source(db: &Database, entry_id: i64, binding: &SourceBindingInfo) -> Result<()> {
     let now = chrono::Utc::now().to_rfc3339();
+    let server = if binding.provider_type == "suwayomi" {
+        Some(crate::trackers::suwayomi::scope(&db.get_settings()?))
+    } else {
+        None
+    };
     db.with_conn(|conn| {
         conn.execute(
             r#"
             INSERT INTO source_bindings (
                 library_entry_id, provider_type, source_id, source_name,
-                manga_id, manga_url, manga_title, bound_at
-            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+                manga_id, manga_url, manga_title, bound_at, server_scope
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
             ON CONFLICT(library_entry_id) DO UPDATE SET
                 provider_type = excluded.provider_type,
                 source_id = excluded.source_id,
@@ -79,6 +84,7 @@ pub fn bind_source(db: &Database, entry_id: i64, binding: &SourceBindingInfo) ->
                 manga_id = excluded.manga_id,
                 manga_url = excluded.manga_url,
                 manga_title = excluded.manga_title,
+                server_scope = excluded.server_scope,
                 bound_at = excluded.bound_at
             "#,
             params![
@@ -90,6 +96,7 @@ pub fn bind_source(db: &Database, entry_id: i64, binding: &SourceBindingInfo) ->
                 binding.manga_url,
                 binding.manga_title,
                 now,
+                server,
             ],
         )?;
         Ok(())
@@ -1263,6 +1270,7 @@ mod tests {
     #[test]
     fn generates_subtitle_stripped_and_clean_queries() {
         let entry = LibraryEntry {
+            suwayomi: None,
             id: 1,
             anilist_id: Some(100),
             local_only: false,
@@ -1387,6 +1395,8 @@ mod tests {
                     url: String::new(),
                     page_count: Some(20),
                     is_downloaded: false,
+                    is_read: false,
+                    last_page_read: 0,
                 }])
             } else {
                 Ok(vec![])
@@ -1403,6 +1413,7 @@ mod tests {
         let _ = std::fs::remove_file(&tmp);
         let db = Database::open(&tmp).unwrap();
         let entry = LibraryEntry {
+            suwayomi: None,
             id: 1,
             anilist_id: Some(70507),
             local_only: false,

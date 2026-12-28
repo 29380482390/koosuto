@@ -87,6 +87,7 @@ pub async fn pull_anilist_library<T: TrackerProvider>(
     let remote_entries = tracker.fetch_manga_lists(&token, viewer_id).await?;
     let count = remote_entries.len();
     let now = chrono::Utc::now().to_rfc3339();
+    let scope = super::suwayomi::scope(settings);
 
     db.with_conn(|conn| {
         let mut pending_ids: HashSet<i64> = HashSet::new();
@@ -102,6 +103,15 @@ pub async fn pull_anilist_library<T: TrackerProvider>(
         for entry in &remote_entries {
             let synonyms_json = serde_json::to_string(&entry.synonyms)?;
             let custom_lists_json = serde_json::to_string(&entry.custom_lists)?;
+            // Adopt an imported edition on first direct AniList sync instead of
+            // creating a second card and losing its binding and reading history.
+            tx.execute(
+                "UPDATE OR IGNORE library_entries SET anilist_id=?1, suwayomi_only=0, local_only=0
+                 WHERE anilist_id IS NULL AND id=(
+                    SELECT entry_id FROM suwayomi_items WHERE scope=?2 AND active=1
+                    AND anilist_id=?1 ORDER BY entry_id LIMIT 1)",
+                params![entry.anilist_id, scope],
+            )?;
 
             let existing: Option<(i64, i32, i32)> = tx
                 .query_row(
@@ -198,23 +208,27 @@ pub async fn pull_anilist_library<T: TrackerProvider>(
 }
 
 pub fn list_library_entries(db: &Database) -> Result<Vec<LibraryEntry>> {
+    let scope = super::suwayomi::scope(&db.get_settings()?);
     db.with_conn(|conn| {
         let mut stmt = conn.prepare(
             r#"
             SELECT
-                e.id, e.anilist_id, e.local_only, e.title_romaji, e.title_english, e.title_native,
+                e.id, COALESCE(e.anilist_id,s.anilist_id), e.local_only, e.title_romaji, e.title_english, e.title_native,
                 e.synonyms_json, e.cover_url, e.status, e.progress, e.total_chapters, e.score,
                 e.country_of_origin, e.is_adult, e.private_mode, e.custom_lists_json,
                 e.reader_mode_override, e.scanlator_preference, e.anilist_updated_at, e.local_updated_at,
                 b.provider_type, b.source_id, b.source_name, b.manga_id, b.manga_url, b.manga_title, b.bound_at,
-                e.pinned, e.custom_cover_url
+                e.pinned, e.custom_cover_url, s.category_ids, s.unread, s.record_id IS NOT NULL
             FROM library_entries e
             LEFT JOIN source_bindings b ON b.library_entry_id = e.id
+                AND (b.server_scope IS NULL OR b.server_scope=?1)
+            LEFT JOIN suwayomi_items s ON s.entry_id=e.id AND s.active=1 AND s.scope=?1
+            WHERE e.suwayomi_only=0 OR s.entry_id IS NOT NULL
             ORDER BY e.pinned DESC, COALESCE(e.anilist_updated_at, 0) DESC, e.local_updated_at DESC, e.title_romaji ASC
             "#,
         )?;
 
-        let rows = stmt.query_map([], |r| {
+        let rows = stmt.query_map([&scope], |r| {
             let synonyms_raw: String = r.get(6)?;
             let custom_lists_raw: String = r.get(15)?;
             let binding_source_id: Option<String> = r.get(21)?;
@@ -261,6 +275,14 @@ pub fn list_library_entries(db: &Database) -> Result<Vec<LibraryEntry>> {
                 anilist_updated_at: r.get(18)?,
                 local_updated_at: r.get(19)?,
                 binding,
+                suwayomi: match r.get::<_, Option<String>>(29)? {
+                    Some(ids) => Some(super::suwayomi::Membership {
+                        category_ids: serde_json::from_str(&ids).unwrap_or_default(),
+                        unread: r.get(30)?,
+                        tracked: r.get(31)?,
+                    }),
+                    None => None,
+                },
             })
         })?;
 
@@ -276,7 +298,7 @@ pub fn set_entry_private_mode(db: &Database, entry_id: i64, private_mode: bool) 
     let now = chrono::Utc::now().to_rfc3339();
     db.with_conn(|conn| {
         conn.execute(
-            "UPDATE library_entries SET private_mode = ?1, local_updated_at = ?2 WHERE id = ?3",
+            "UPDATE library_entries SET private_mode = ?1, private_override=0, local_updated_at = ?2 WHERE id = ?3",
             params![i32::from(private_mode), now, entry_id],
         )?;
         Ok(())
@@ -315,15 +337,21 @@ pub async fn update_entry_metadata<T: TrackerProvider>(
     entry_id: i64,
     status: Option<String>,
     score: Option<f64>,
+    engine: Option<&crate::engine::EngineManager>,
 ) -> Result<SyncOutcome> {
+    let _guard = match engine {
+        Some(e) if settings.engine_mode == "remote" => Some(e.library_sync.lock().await),
+        _ => None,
+    };
     let entry = get_entry_by_id(db, entry_id)?.context("Library entry not found")?;
-    let next_status = status.unwrap_or_else(|| entry.status.clone());
+    let next_status = status.clone().unwrap_or_else(|| entry.status.clone());
     let next_score = score.or(entry.score);
     let now = chrono::Utc::now().to_rfc3339();
 
     db.with_conn(|conn| {
         conn.execute(
-            "UPDATE library_entries SET status = ?1, score = ?2, local_updated_at = ?3 WHERE id = ?4",
+            "UPDATE library_entries SET status = ?1, score = ?2, local_updated_at = ?3,
+             private_override=private_mode WHERE id = ?4",
             params![next_status, next_score, now, entry_id],
         )?;
         Ok(())
@@ -350,6 +378,13 @@ pub async fn update_entry_metadata<T: TrackerProvider>(
     };
 
     let Some((token, _)) = get_token_and_viewer(db)? else {
+        if let Some(engine) = engine.filter(|_|entry.suwayomi.as_ref().is_some_and(|m|m.tracked)) {
+            let synced = super::suwayomi::update_track(db,engine,entry_id,status.as_deref(),None,score).await?;
+            return Ok(SyncOutcome {
+                synced_remote: synced, queued_offline: !synced, skipped_reason: None,
+                applied_status: next_status, applied_progress: entry.progress,
+            });
+        }
         enqueue_sync(db, entry_id, &mutation, Some("Not signed in"))?;
         return Ok(SyncOutcome {
             synced_remote: false,
@@ -411,6 +446,7 @@ pub async fn update_entry_progress<T: TrackerProvider>(
     entry_id: i64,
     new_progress: i32,
     explicit_status: Option<String>,
+    engine: Option<&crate::engine::EngineManager>,
 ) -> Result<SyncOutcome> {
     if settings.incognito_mode {
         return Ok(SyncOutcome {
@@ -422,6 +458,10 @@ pub async fn update_entry_progress<T: TrackerProvider>(
         });
     }
 
+    let _guard = match engine {
+        Some(e) if settings.engine_mode == "remote" => Some(e.library_sync.lock().await),
+        _ => None,
+    };
     let entry = get_entry_by_id(db, entry_id)?.context("Library entry not found")?;
     let today = today_fuzzy();
 
@@ -446,7 +486,8 @@ pub async fn update_entry_progress<T: TrackerProvider>(
     let now = chrono::Utc::now().to_rfc3339();
     db.with_conn(|conn| {
         conn.execute(
-            "UPDATE library_entries SET status = ?1, progress = ?2, local_updated_at = ?3 WHERE id = ?4",
+            "UPDATE library_entries SET status = ?1, progress = ?2, local_updated_at = ?3,
+             private_override=private_mode WHERE id = ?4",
             params![target_status, new_progress, now, entry_id],
         )?;
         Ok(())
@@ -479,6 +520,14 @@ pub async fn update_entry_progress<T: TrackerProvider>(
     };
 
     let Some((token, _)) = get_token_and_viewer(db)? else {
+        if let Some(engine) = engine.filter(|_|entry.suwayomi.as_ref().is_some_and(|m|m.tracked)) {
+            let status = (entry.status != target_status).then_some(target_status.as_str());
+            let synced = super::suwayomi::update_track(db,engine,entry_id,status,Some(new_progress),None).await?;
+            return Ok(SyncOutcome {
+                synced_remote: synced, queued_offline: !synced, skipped_reason: None,
+                applied_status: target_status, applied_progress: new_progress,
+            });
+        }
         enqueue_sync(db, entry_id, &mutation, Some("Not signed in to AniList"))?;
         return Ok(SyncOutcome {
             synced_remote: false,
@@ -521,7 +570,8 @@ pub async fn flush_sync_queue<T: TrackerProvider>(
 
     let queued: Vec<(i64, i64, String)> = db.with_conn(|conn| {
         let mut stmt = conn.prepare(
-            "SELECT id, library_entry_id, payload_json FROM sync_queue ORDER BY id ASC",
+            "SELECT q.id, q.library_entry_id, q.payload_json FROM sync_queue q
+             JOIN library_entries e ON e.id=q.library_entry_id WHERE e.private_mode=0 ORDER BY q.id ASC",
         )?;
         let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
         let mut out = Vec::new();
@@ -721,7 +771,7 @@ mod tests {
         let entry_id = entries[0].id;
 
         // Offline update should auto-move PLANNING -> CURRENT and queue
-        let outcome = update_entry_progress(&db, &offline_tracker, &settings, entry_id, 5, None)
+        let outcome = update_entry_progress(&db, &offline_tracker, &settings, entry_id, 5, None, None)
             .await
             .unwrap();
         assert!(outcome.queued_offline);
@@ -742,7 +792,7 @@ mod tests {
         // Private mode should stay local only
         set_entry_private_mode(&db, entry_id, true).unwrap();
         let priv_outcome =
-            update_entry_progress(&db, &online_tracker, &settings, entry_id, 12, None)
+            update_entry_progress(&db, &online_tracker, &settings, entry_id, 12, None, None)
                 .await
                 .unwrap();
         assert!(!priv_outcome.synced_remote);
@@ -751,7 +801,7 @@ mod tests {
         // Incognito should skip entirely
         let mut incog = settings.clone();
         incog.incognito_mode = true;
-        let incog_outcome = update_entry_progress(&db, &online_tracker, &incog, entry_id, 20, None)
+        let incog_outcome = update_entry_progress(&db, &online_tracker, &incog, entry_id, 20, None, None)
             .await
             .unwrap();
         assert!(incog_outcome.skipped_reason.is_some());

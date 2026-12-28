@@ -160,9 +160,9 @@ export function CommandPalette({
       {
         id: "act:sync",
         group: "Actions",
-        title: "Sync AniList",
+        title: "Sync library",
         icon: RefreshCw,
-        keywords: "sync anilist refresh pull flush",
+        keywords: "sync suwayomi anilist refresh pull flush",
         run: onSyncAnilist,
       },
       {

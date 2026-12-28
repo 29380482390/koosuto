@@ -42,6 +42,10 @@ pub struct RemoteChapter {
     pub url: String,
     pub page_count: Option<i32>,
     pub is_downloaded: bool,
+    #[serde(default)]
+    pub is_read: bool,
+    #[serde(default)]
+    pub last_page_read: i32,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

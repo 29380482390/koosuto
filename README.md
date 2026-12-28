@@ -63,6 +63,16 @@ Koosuto/
 3. Follow the 3-step Setup Wizard to sign in to AniList and add your preferred extension repository.
 4. *(Optional)* Open **Settings → Updates & Backups** and click **Add to Apps / Add to Start Menu** to register a portable shortcut in your OS launcher.
 
+### Connect to a remote Suwayomi server
+
+In **Settings → Engine & Storage → Remote Server**, enter the server URL, select **UI Login**, and sign in with your Suwayomi username and password. The server must use `server.authMode = "ui_login"`. Use HTTPS, especially outside a trusted local network. **None**, **Basic Auth**, and **Bearer Token** remain available.
+
+UI Login refreshes access tokens automatically. By default, the session ends when Koosuto closes. **Stay signed in** saves an unencrypted refresh token in `data/suwayomi-session.json`, separate from the settings database. Only enable this on a trusted device. **Sign out** removes the local session. If the refresh token expires, sign in again.
+
+Koosuto imports your remote library after connecting. **Library → Group by** switches between **Suwayomi categories** (including the default category) and **AniList status**. Untracked manga appear under **Local / Untracked** in the status view. Use **Sync** to refresh the library and retry pending tracker edits. The last successful import stays on the device for offline browsing, including after sign-out.
+
+No separate AniList login is required. With AniList linked on the server, Koosuto reads its existing tracking records and sends progress, status and score edits through Suwayomi. A direct AniList login takes precedence for tracker edits and enables AniList custom lists. Reading also saves the page and chapter completion on the server. Private mode and incognito prevent these writes. Server categories and library membership are imported from Suwayomi; manage them on the server.
+
 ### Build from Source
 
 **Prerequisites:** [Rust](https://rustup.rs/), [Node.js 20+](https://nodejs.org/), and [Tauri v2 system dependencies](https://v2.tauri.app/start/prerequisites/).
