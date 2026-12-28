@@ -38,7 +38,19 @@ chmod +x "$STAGE_LIN/koosuto" "$STAGE_LIN/Launch-Linux.sh"
 tar -C "$OUT/_stage_linux" -czf "$OUT/Koosuto-v${VERSION}-linux-x86_64.tar.gz" Koosuto
 
 cp "$PORTABLE/koosuto.exe" "$PORTABLE/WebView2Loader.dll" "$PORTABLE/Launch-Windows.bat" "$STAGE_WIN/"
-(cd "$OUT/_stage_win" && zip -q -r "$OUT/Koosuto-v${VERSION}-windows-x86_64.zip" Koosuto)
+if command -v zip >/dev/null 2>&1; then
+  (cd "$OUT/_stage_win" && zip -q -r "$OUT/Koosuto-v${VERSION}-windows-x86_64.zip" Koosuto)
+else
+  python3 - "$OUT/_stage_win" "$OUT/Koosuto-v${VERSION}-windows-x86_64.zip" <<'PY'
+import os, sys, zipfile
+root, dest = sys.argv[1], sys.argv[2]
+with zipfile.ZipFile(dest, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=6) as zf:
+    for dirpath, _, filenames in os.walk(root):
+        for fn in sorted(filenames):
+            full = os.path.join(dirpath, fn)
+            zf.write(full, os.path.relpath(full, root))
+PY
+fi
 
 rm -rf "$OUT/_stage_linux" "$OUT/_stage_win"
 
