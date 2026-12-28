@@ -1,0 +1,2001 @@
+import { useEffect, useMemo, useRef, useState, useCallback } from "react";
+import { getCurrentWindow } from "@tauri-apps/api/window";
+import {
+  ArrowLeft,
+  ChevronLeft,
+  ChevronRight,
+  Maximize2,
+  Minimize2,
+  SlidersHorizontal,
+  Play,
+  Pause,
+  CheckCircle2,
+  Loader2,
+  BookOpen,
+  List,
+  Library,
+  Sparkles,
+  Save,
+  Bookmark,
+  Trash2,
+  Star,
+  ZoomIn,
+  GalleryHorizontalEnd,
+} from "lucide-react";
+import {
+  api,
+  type AppSettings,
+  type LibraryEntry,
+  type NormalizedChapter,
+  type PageBookmark,
+} from "@/api/commands";
+import { READER_PRESETS } from "@/presets";
+import {
+  formatKeyLabel,
+  keyMatches,
+  resolveKeybinds,
+} from "@/keybinds";
+
+export type ReaderMode =
+  | "long-strip"
+  | "single-rtl"
+  | "single-ltr"
+  | "spread-rtl"
+  | "spread-ltr";
+
+type ZoomMode = "fit-width" | "fit-height" | "original";
+
+export interface ReaderSession {
+  entry: LibraryEntry | null;
+  title: string;
+  providerType: "suwayomi" | "local";
+  sourceId: string;
+  sourceName: string;
+  /** Chapters ordered descending (index 0 = newest, last index = Ch. 1) */
+  chapters: NormalizedChapter[];
+  chapterIndex: number;
+  initialPage?: number;
+}
+
+interface MangaReaderViewProps {
+  session: ReaderSession;
+  settings: AppSettings;
+  onClose: () => void;
+  onOpenChapterList?: () => void;
+  onUpdateSettings: (patch: Partial<AppSettings>) => Promise<void>;
+  onLibraryUpdated: () => Promise<void>;
+}
+
+function resolveInitialMode(
+  entry: LibraryEntry | null,
+  settings: AppSettings
+): ReaderMode {
+  if (
+    entry?.readerModeOverride &&
+    [
+      "long-strip",
+      "single-rtl",
+      "single-ltr",
+      "spread-rtl",
+      "spread-ltr",
+    ].includes(entry.readerModeOverride)
+  ) {
+    return entry.readerModeOverride as ReaderMode;
+  }
+  return settings.readerDefaultMode || "long-strip";
+}
+
+export function MangaReaderView({
+  session,
+  settings,
+  onClose,
+  onOpenChapterList,
+  onUpdateSettings,
+  onLibraryUpdated,
+}: MangaReaderViewProps) {
+  const [chapterIdx, setChapterIdx] = useState(session.chapterIndex);
+  const [pages, setPages] = useState<string[]>([]);
+  const [loading, setLoading] = useState(true);
+  const [error, setError] = useState<string | null>(null);
+
+  const [mode, setMode] = useState<ReaderMode>(() =>
+    resolveInitialMode(session.entry, settings)
+  );
+  const [zoom, setZoom] = useState<ZoomMode>(settings.readerDefaultZoom);
+  const [stripWidthPct, setStripWidthPct] = useState(
+    settings.readerStripWidthPct
+  );
+  const [pageGapPx, setPageGapPx] = useState(settings.readerPageGapPx);
+  const [coverOffset, setCoverOffset] = useState(settings.readerCoverOffset);
+  const [autoScroll, setAutoScroll] = useState(false);
+  const [autoScrollSpeed, setAutoScrollSpeed] = useState(1.5); // 0.5x..5.0x (1x = 75px/s, display-refresh independent)
+
+  // Page/Panel Bookmarks (SQLite portable)
+  const [bookmarks, setBookmarks] = useState<PageBookmark[]>([]);
+  const [showBookmarks, setShowBookmarks] = useState(false);
+  const [bookmarkNote, setBookmarkNote] = useState("");
+  const [savingBookmark, setSavingBookmark] = useState(false);
+
+  // Image adjustments initialized from global settings
+  const [brightness, setBrightness] = useState(settings.readerBrightness);
+  const [contrast, setContrast] = useState(settings.readerContrast);
+  const [warmth, setWarmth] = useState(settings.readerWarmth);
+  const [cropMarginPct, setCropMarginPct] = useState(
+    settings.readerCropMarginPct
+  );
+  const [backdrop, setBackdrop] = useState(settings.readerBackdrop);
+  const [ambientBackdrop, setAmbientBackdrop] = useState(false);
+  const [ambientColor, setAmbientColor] = useState<string | null>(null);
+  const [splitWideSpreads, setSplitWideSpreads] = useState(false);
+
+  // Hold-to-Zoom Loupe (Hold Z or Middle-Click over any page image)
+  const [loupeActive, setLoupeActive] = useState(false);
+  const [loupeState, setLoupeState] = useState<{
+    src: string;
+    x: number;
+    y: number;
+    bgX: number;
+    bgY: number;
+    bgW: number;
+    bgH: number;
+  } | null>(null);
+
+  // Finish-Series AniList Rating Prompt state
+  const [finishRating, setFinishRating] = useState<number>(
+    Math.round(session.entry?.score ?? 0)
+  );
+  const [finishRatingSaved, setFinishRatingSaved] = useState(false);
+  const [savingFinishRating, setSavingFinishRating] = useState(false);
+
+  // HUD stays completely hidden while reading/scrolling; reveal only via top/bottom edge hover, click, or M/Tab
+  const [hudPinned, setHudPinned] = useState(false);
+  const [edgeHover, setEdgeHover] = useState(false);
+  const [showSettings, setShowSettings] = useState(false);
+  const [showFilmstrip, setShowFilmstrip] = useState(false);
+  const [isFullscreen, setIsFullscreen] = useState(false);
+  const filmstripRef = useRef<HTMLDivElement | null>(null);
+  const [currentPage, setCurrentPage] = useState(0);
+  const [wideFlags, setWideFlags] = useState<Record<number, boolean>>({});
+  const [syncBadge, setSyncBadge] = useState<string | null>(null);
+  const [savedDefaultToast, setSavedDefaultToast] = useState(false);
+
+  const syncedChaptersRef = useRef<Set<string>>(new Set());
+  const stripContainerRef = useRef<HTMLDivElement | null>(null);
+  const pageRefs = useRef<Record<number, HTMLImageElement | null>>({});
+  const preloadPoolRef = useRef<HTMLImageElement[]>([]);
+  const scrollRafRef = useRef<number | null>(null);
+  const syncBadgeTimerRef = useRef<number | null>(null);
+  const pendingResumePageRef = useRef<number | null>(
+    session.initialPage ?? null
+  );
+  const historyTimerRef = useRef<number | null>(null);
+
+  const hudVisible =
+    hudPinned || edgeHover || showSettings || showBookmarks || showFilmstrip;
+  const keybinds = useMemo(
+    () => resolveKeybinds(settings.readerKeybinds),
+    [settings.readerKeybinds]
+  );
+
+  const chapter = session.chapters[chapterIdx];
+  const nextChapter = chapterIdx > 0 ? session.chapters[chapterIdx - 1] : null;
+  const hasNextChapter = chapterIdx > 0;
+  const hasPrevChapter = chapterIdx < session.chapters.length - 1;
+  const isRtl = mode === "single-rtl" || mode === "spread-rtl";
+
+  // Build smart double-page spread groups: wide landscape images always render solo & centered
+  const spreads = useMemo(() => {
+    if (mode !== "spread-rtl" && mode !== "spread-ltr") {
+      return pages.map((_, i) => [i]);
+    }
+    const groups: number[][] = [];
+    let i = 0;
+    while (i < pages.length) {
+      if (i === 0 && coverOffset) {
+        groups.push([0]);
+        i += 1;
+        continue;
+      }
+      if (wideFlags[i]) {
+        groups.push([i]);
+        i += 1;
+        continue;
+      }
+      if (i + 1 < pages.length && !wideFlags[i + 1]) {
+        groups.push([i, i + 1]);
+        i += 2;
+      } else {
+        groups.push([i]);
+        i += 1;
+      }
+    }
+    return groups;
+  }, [pages, mode, coverOffset, wideFlags]);
+
+  const currentSpreadIdx = useMemo(() => {
+    const idx = spreads.findIndex((g) => g.includes(currentPage));
+    return idx >= 0 ? idx : 0;
+  }, [spreads, currentPage]);
+
+  // Load current chapter pages + exact page resume + background preload next chapter
+  useEffect(() => {
+    if (!chapter) return;
+    let active = true;
+    setLoading(true);
+    setError(null);
+    setPages([]);
+    setWideFlags({});
+    pageRefs.current = {};
+
+    const resolveResumePage = async (): Promise<number> => {
+      if (pendingResumePageRef.current !== null) {
+        const p = pendingResumePageRef.current;
+        pendingResumePageRef.current = null;
+        return p;
+      }
+      if (session.entry) {
+        const saved = await api
+          .getChapterResumePage(session.entry.id, chapter.id)
+          .catch(() => null);
+        if (saved && saved > 0) return saved;
+      }
+      return 0;
+    };
+
+    Promise.all([
+      api.fetchChapterPages(
+        session.providerType,
+        chapter.id,
+        session.entry?.id ?? null
+      ),
+      resolveResumePage(),
+    ])
+      .then(([urls, resumeIdx]) => {
+        if (!active) return;
+        const clamped = Math.min(
+          Math.max(0, urls.length - 1),
+          Math.max(0, resumeIdx)
+        );
+        setPages(urls);
+        setCurrentPage(clamped);
+        setLoading(false);
+
+        if (clamped > 0 && mode === "long-strip") {
+          window.setTimeout(() => {
+            pageRefs.current[clamped]?.scrollIntoView({
+              behavior: "auto",
+              block: "start",
+            });
+          }, 120);
+        } else if (stripContainerRef.current) {
+          stripContainerRef.current.scrollTop = 0;
+        }
+
+        // Background preload next N unread chapters (defaults to 1 opening chapter, or up to settings.autoPreloadNextChapters)
+        const chaptersAhead = Math.max(1, settings.autoPreloadNextChapters ?? 0);
+        for (let offset = 1; offset <= chaptersAhead; offset++) {
+          const targetIdx = chapterIdx - offset;
+          if (targetIdx < 0) break;
+          const nextCh = session.chapters[targetIdx];
+          api
+            .fetchChapterPages(
+              session.providerType,
+              nextCh.id,
+              session.entry?.id ?? null
+            )
+            .then((nextUrls) => {
+              const limit = offset === 1 ? 4 : 2;
+              nextUrls.slice(0, limit).forEach((u) => {
+                const img = new Image();
+                img.src = u;
+              });
+            })
+            .catch(() => {});
+        }
+      })
+      .catch((err) => {
+        if (!active) return;
+        setError(String(err));
+        setLoading(false);
+      });
+
+    return () => {
+      active = false;
+    };
+  }, [chapter?.id, chapterIdx, session.providerType, session.entry?.id]);
+
+  // Background preload next N pages in current chapter (bounded pool, cleanly released on chapter switch/unmount)
+  useEffect(() => {
+    if (pages.length === 0) return;
+    const count = Math.max(2, settings.readerPreloadPages || 5);
+    const pool: HTMLImageElement[] = [];
+    for (
+      let i = currentPage + 1;
+      i <= Math.min(pages.length - 1, currentPage + count);
+      i++
+    ) {
+      const img = new Image();
+      img.decoding = "async";
+      img.src = pages[i];
+      pool.push(img);
+    }
+    preloadPoolRef.current = pool;
+    return () => {
+      for (const img of pool) {
+        img.src = "";
+      }
+      if (preloadPoolRef.current === pool) {
+        preloadPoolRef.current = [];
+      }
+    };
+  }, [currentPage, pages, settings.readerPreloadPages]);
+
+  // Load bookmarks for this manga so we can highlight bookmarked pages & jump between them
+  const loadBookmarks = useCallback(async () => {
+    try {
+      const list = await api.listPageBookmarks(session.entry?.id ?? null);
+      setBookmarks(
+        session.entry
+          ? list
+          : list.filter((b) => b.sourceId === session.sourceId && b.mangaTitle === session.title)
+      );
+    } catch {
+      // ignore
+    }
+  }, [session.entry?.id, session.sourceId, session.title]);
+
+  useEffect(() => {
+    loadBookmarks();
+  }, [loadBookmarks]);
+
+  const currentPageBookmark = useMemo(
+    () =>
+      bookmarks.find(
+        (b) => b.chapterId === chapter?.id && b.pageIndex === currentPage
+      ) ?? null,
+    [bookmarks, chapter?.id, currentPage]
+  );
+
+  const showToast = useCallback((msg: string) => {
+    setSyncBadge(msg);
+    if (syncBadgeTimerRef.current) {
+      window.clearTimeout(syncBadgeTimerRef.current);
+    }
+    syncBadgeTimerRef.current = window.setTimeout(() => setSyncBadge(null), 3000);
+  }, []);
+
+  const handleSaveCurrentBookmark = useCallback(
+    async (noteText: string) => {
+      if (!chapter || pages.length === 0) return;
+      setSavingBookmark(true);
+      try {
+        await api.upsertPageBookmark({
+          entryId: session.entry?.id ?? null,
+          mangaTitle: session.title,
+          coverUrl: session.entry?.coverUrl ?? null,
+          providerType: session.providerType,
+          sourceId: session.sourceId,
+          sourceName: session.sourceName,
+          mangaId: session.entry?.binding?.mangaId ?? chapter.mangaId,
+          chapterId: chapter.id,
+          chapterTitle: chapter.rawName,
+          chapterNumber: chapter.chapterNumber,
+          pageIndex: currentPage,
+          totalPages: pages.length,
+          note: noteText,
+        });
+        await loadBookmarks();
+        showToast(`Bookmarked Page ${currentPage + 1}`);
+      } catch {
+        // ignore
+      } finally {
+        setSavingBookmark(false);
+      }
+    },
+    [
+      chapter,
+      pages.length,
+      session,
+      currentPage,
+      loadBookmarks,
+      showToast,
+    ]
+  );
+
+  const handleQuickToggleBookmark = useCallback(() => {
+    setShowSettings(false);
+    setBookmarkNote(currentPageBookmark?.note ?? "");
+    if (!currentPageBookmark) {
+      // Save immediately on first press so 1-tap `B` always bookmarks right away,
+      // and open the compact note box if user wants to add a panel note.
+      handleSaveCurrentBookmark("").catch(() => {});
+    }
+    setShowBookmarks((v) => !v);
+  }, [currentPageBookmark, handleSaveCurrentBookmark]);
+
+  // Discord Rich Presence live update (strictly skips Incognito / Private / 18+ titles!)
+  useEffect(() => {
+    if (!settings.discordRpcEnabled || !chapter || pages.length === 0) return;
+    const isPrivateOrAdult = Boolean(
+      settings.incognitoMode ||
+        session.entry?.privateMode ||
+        session.entry?.isAdult
+    );
+    const chLabel =
+      chapter.chapterNumber !== null
+        ? `Ch. ${chapter.chapterNumber}`
+        : chapter.rawName;
+    const timer = window.setTimeout(() => {
+      api
+        .setDiscordPresence({
+          details: session.title,
+          activityState: `${chLabel} · Page ${currentPage + 1} / ${pages.length}`,
+          largeImage: session.entry?.coverUrl ?? null,
+          isPrivateOrAdult,
+        })
+        .catch(() => {});
+    }, 350);
+    return () => window.clearTimeout(timer);
+  }, [
+    settings.discordRpcEnabled,
+    settings.incognitoMode,
+    session.title,
+    session.entry?.coverUrl,
+    session.entry?.privateMode,
+    session.entry?.isAdult,
+    chapter?.id,
+    chapter?.chapterNumber,
+    chapter?.rawName,
+    currentPage,
+    pages.length,
+  ]);
+
+  // Clear Discord presence when leaving the reader
+  useEffect(() => {
+    return () => {
+      api.clearDiscordPresence().catch(() => {});
+    };
+  }, []);
+
+  // Auto-center active page thumbnail whenever filmstrip opens or currentPage changes
+  useEffect(() => {
+    if (!showFilmstrip || !filmstripRef.current) return;
+    const activeThumb = filmstripRef.current.querySelector<HTMLElement>(
+      `[data-thumb-idx="${currentPage}"]`
+    );
+    activeThumb?.scrollIntoView({
+      behavior: "smooth",
+      inline: "center",
+      block: "nearest",
+    });
+  }, [showFilmstrip, currentPage]);
+
+  // Ambient Backdrop Color Sampling (gently tints backdrop to match current page's edge palette)
+  useEffect(() => {
+    if (!ambientBackdrop || pages.length === 0) {
+      setAmbientColor(null);
+      return;
+    }
+    const imgEl = pageRefs.current[currentPage];
+    if (!imgEl || !imgEl.complete || imgEl.naturalWidth === 0) return;
+
+    try {
+      const canvas = document.createElement("canvas");
+      canvas.width = 16;
+      canvas.height = 16;
+      const ctx = canvas.getContext("2d");
+      if (!ctx) return;
+      ctx.drawImage(imgEl, 0, 0, 16, 16);
+      const data = ctx.getImageData(0, 0, 16, 16).data;
+      let r = 0;
+      let g = 0;
+      let b = 0;
+      let count = 0;
+      for (let i = 0; i < data.length; i += 4) {
+        r += data[i];
+        g += data[i + 1];
+        b += data[i + 2];
+        count += 1;
+      }
+      if (count > 0) {
+        // Keep backdrop deep & easy on the eyes (blend heavily with dark base)
+        const dr = Math.round((r / count) * 0.24 + 6);
+        const dg = Math.round((g / count) * 0.24 + 6);
+        const db = Math.round((b / count) * 0.24 + 8);
+        setAmbientColor(`rgb(${dr}, ${dg}, ${db})`);
+      }
+    } catch {
+      // Cross-origin tainted canvas fallback
+      setAmbientColor(null);
+    }
+  }, [ambientBackdrop, currentPage, pages]);
+
+  // Hold `Z` key for Loupe Zoom
+  useEffect(() => {
+    const onDown = (e: KeyboardEvent) => {
+      if (
+        e.target instanceof HTMLInputElement ||
+        e.target instanceof HTMLTextAreaElement
+      ) {
+        return;
+      }
+      if (e.key === "z" || e.key === "Z") {
+        setLoupeActive(true);
+      }
+    };
+    const onUp = (e: KeyboardEvent) => {
+      if (e.key === "z" || e.key === "Z") {
+        setLoupeActive(false);
+        setLoupeState(null);
+      }
+    };
+    const onBlur = () => {
+      setLoupeActive(false);
+      setLoupeState(null);
+    };
+    window.addEventListener("keydown", onDown);
+    window.addEventListener("keyup", onUp);
+    window.addEventListener("blur", onBlur);
+    return () => {
+      window.removeEventListener("keydown", onDown);
+      window.removeEventListener("keyup", onUp);
+      window.removeEventListener("blur", onBlur);
+    };
+  }, []);
+
+  const updateLoupeFromPointer = useCallback(
+    (e: React.MouseEvent<HTMLElement>) => {
+      if (!loupeActive) return;
+      const target = e.target as HTMLElement | null;
+      if (!(target instanceof HTMLImageElement)) {
+        setLoupeState(null);
+        return;
+      }
+      const rect = target.getBoundingClientRect();
+      if (rect.width <= 0 || rect.height <= 0) return;
+      const zoomFactor = 2.3;
+      const lensRadius = 115;
+      const relX = e.clientX - rect.left;
+      const relY = e.clientY - rect.top;
+      setLoupeState({
+        src: target.currentSrc || target.src,
+        x: e.clientX,
+        y: e.clientY,
+        bgX: -(relX * zoomFactor - lensRadius),
+        bgY: -(relY * zoomFactor - lensRadius),
+        bgW: rect.width * zoomFactor,
+        bgH: rect.height * zoomFactor,
+      });
+    },
+    [loupeActive]
+  );
+
+  // Delta-time smooth auto-scroll in Long-Strip mode (identical smoothness across 60Hz..180Hz!)
+  useEffect(() => {
+    if (!autoScroll || mode !== "long-strip") return;
+    let rafId = 0;
+    let lastTs = performance.now();
+    let carryPx = 0;
+
+    const step = (now: number) => {
+      const dt = Math.min(0.05, Math.max(0, (now - lastTs) / 1000));
+      lastTs = now;
+      const el = stripContainerRef.current;
+      if (el) {
+        const pxPerSec = autoScrollSpeed * 85;
+        carryPx += pxPerSec * dt;
+        const whole = Math.trunc(carryPx);
+        if (whole >= 1) {
+          el.scrollTop += whole;
+          carryPx -= whole;
+        }
+        // Auto-pause gently upon reaching end-of-chapter card
+        if (el.scrollTop + el.clientHeight >= el.scrollHeight - 6) {
+          setAutoScroll(false);
+          return;
+        }
+      }
+      rafId = window.requestAnimationFrame(step);
+    };
+    rafId = window.requestAnimationFrame(step);
+    return () => window.cancelAnimationFrame(rafId);
+  }, [autoScroll, autoScrollSpeed, mode]);
+
+  // Debounced exact page progress persistence + AniList auto-sync on threshold
+  useEffect(() => {
+    if (!chapter || pages.length === 0 || !session.entry) return;
+    const entry = session.entry;
+    const pct = ((currentPage + 1) / pages.length) * 100;
+    const reachedThreshold =
+      currentPage === pages.length - 1 || pct >= settings.syncTriggerPercent;
+
+    if (historyTimerRef.current) window.clearTimeout(historyTimerRef.current);
+    const delay = reachedThreshold ? 0 : 450;
+
+    historyTimerRef.current = window.setTimeout(() => {
+      api
+        .recordChapterReadProgress({
+          entryId: entry.id,
+          sourceId: session.sourceId,
+          chapterId: chapter.id,
+          chapterNumber: chapter.chapterNumber,
+          chapterTitle: chapter.rawName,
+          scanlator: chapter.scanlator,
+          pageIndex: currentPage,
+          totalPages: pages.length,
+          completed: reachedThreshold,
+          lastPageUrl: pages[currentPage] ?? null,
+        })
+        .catch(() => {});
+    }, delay);
+
+    if (reachedThreshold && !syncedChaptersRef.current.has(chapter.id)) {
+      syncedChaptersRef.current.add(chapter.id);
+      const targetInt =
+        chapter.chapterNumber !== null
+          ? Math.floor(chapter.chapterNumber)
+          : null;
+
+      if (targetInt !== null && targetInt > entry.progress) {
+        api
+          .updateEntryProgress(entry.id, targetInt)
+          .then((res) => {
+            onLibraryUpdated().catch(() => {});
+            if (res.syncedRemote) {
+              setSyncBadge(`Synced Ch. ${res.appliedProgress} to AniList`);
+            } else if (res.queuedOffline) {
+              setSyncBadge(`Queued Ch. ${res.appliedProgress} (Offline)`);
+            } else if (res.skippedReason) {
+              setSyncBadge(res.skippedReason);
+            }
+            if (syncBadgeTimerRef.current) {
+              window.clearTimeout(syncBadgeTimerRef.current);
+            }
+            syncBadgeTimerRef.current = window.setTimeout(
+              () => setSyncBadge(null),
+              3500
+            );
+          })
+          .catch(() => {});
+      }
+    }
+
+    return () => {
+      if (historyTimerRef.current) window.clearTimeout(historyTimerRef.current);
+    };
+  }, [
+    currentPage,
+    pages.length,
+    chapter,
+    session.entry,
+    session.sourceId,
+    settings.syncTriggerPercent,
+  ]);
+
+  const goNextChapter = useCallback(() => {
+    if (hasNextChapter) setChapterIdx((i) => i - 1);
+  }, [hasNextChapter]);
+
+  const goPrevChapter = useCallback(() => {
+    if (hasPrevChapter) setChapterIdx((i) => i + 1);
+  }, [hasPrevChapter]);
+
+  const stepForward = useCallback(() => {
+    if (mode === "long-strip") {
+      stripContainerRef.current?.scrollBy({
+        top: window.innerHeight * 0.78,
+        behavior: "smooth",
+      });
+      return;
+    }
+    if (currentSpreadIdx < spreads.length - 1) {
+      setCurrentPage(spreads[currentSpreadIdx + 1][0]);
+    } else if (hasNextChapter) {
+      goNextChapter();
+    }
+  }, [mode, currentSpreadIdx, spreads, hasNextChapter, goNextChapter]);
+
+  const stepBackward = useCallback(() => {
+    if (mode === "long-strip") {
+      stripContainerRef.current?.scrollBy({
+        top: -window.innerHeight * 0.78,
+        behavior: "smooth",
+      });
+      return;
+    }
+    if (currentSpreadIdx > 0) {
+      setCurrentPage(spreads[currentSpreadIdx - 1][0]);
+    } else if (hasPrevChapter) {
+      goPrevChapter();
+    }
+  }, [mode, currentSpreadIdx, spreads, hasPrevChapter, goPrevChapter]);
+
+  const toggleFullscreen = useCallback(async () => {
+    try {
+      const win = getCurrentWindow();
+      const next = !(await win.isFullscreen());
+      await win.setFullscreen(next);
+      setIsFullscreen(next);
+    } catch {
+      // ignore
+    }
+  }, []);
+
+  const changeMode = async (next: ReaderMode) => {
+    setMode(next);
+    setAutoScroll(false);
+    if (session.entry) {
+      await api.setEntryReaderMode(session.entry.id, next).catch(() => {});
+      await onLibraryUpdated().catch(() => {});
+    }
+  };
+
+  const applyPreset = (patch: Partial<AppSettings>) => {
+    if (patch.readerDefaultMode) setMode(patch.readerDefaultMode);
+    if (patch.readerDefaultZoom) setZoom(patch.readerDefaultZoom);
+    if (patch.readerStripWidthPct !== undefined)
+      setStripWidthPct(patch.readerStripWidthPct);
+    if (patch.readerPageGapPx !== undefined) setPageGapPx(patch.readerPageGapPx);
+    if (patch.readerCoverOffset !== undefined)
+      setCoverOffset(patch.readerCoverOffset);
+    if (patch.readerBackdrop) setBackdrop(patch.readerBackdrop);
+    if (patch.readerBrightness !== undefined)
+      setBrightness(patch.readerBrightness);
+    if (patch.readerContrast !== undefined) setContrast(patch.readerContrast);
+    if (patch.readerWarmth !== undefined) setWarmth(patch.readerWarmth);
+    if (patch.readerCropMarginPct !== undefined)
+      setCropMarginPct(patch.readerCropMarginPct);
+  };
+
+  const saveAsGlobalDefaults = async () => {
+    await onUpdateSettings({
+      readerDefaultMode: mode,
+      readerDefaultZoom: zoom,
+      readerStripWidthPct: stripWidthPct,
+      readerPageGapPx: pageGapPx,
+      readerCoverOffset: coverOffset,
+      readerBackdrop: backdrop,
+      readerBrightness: brightness,
+      readerContrast: contrast,
+      readerWarmth: warmth,
+      readerCropMarginPct: cropMarginPct,
+    });
+    setSavedDefaultToast(true);
+    window.setTimeout(() => setSavedDefaultToast(false), 2000);
+  };
+
+  // Customizable Keyboard Shortcuts (honors Settings -> Reader Keybinds + standard arrows/space)
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (
+        e.target instanceof HTMLInputElement ||
+        e.target instanceof HTMLTextAreaElement ||
+        e.target instanceof HTMLSelectElement
+      ) {
+        return;
+      }
+
+      if (e.key === "Escape") {
+        if (showFilmstrip) {
+          setShowFilmstrip(false);
+        } else if (showBookmarks) {
+          setShowBookmarks(false);
+        } else if (showSettings) {
+          setShowSettings(false);
+        } else if (isFullscreen) {
+          toggleFullscreen();
+        } else {
+          onClose();
+        }
+        return;
+      }
+
+      if (keyMatches(e.key, keybinds.toggleFullscreen)) {
+        e.preventDefault();
+        toggleFullscreen();
+        return;
+      }
+      if (keyMatches(e.key, keybinds.toggleHud) || e.key === "Tab") {
+        e.preventDefault();
+        setHudPinned((v) => !v);
+        return;
+      }
+      if (keyMatches(e.key, keybinds.nextChapter)) {
+        e.preventDefault();
+        goNextChapter();
+        return;
+      }
+      if (keyMatches(e.key, keybinds.prevChapter)) {
+        e.preventDefault();
+        goPrevChapter();
+        return;
+      }
+      if (keyMatches(e.key, keybinds.toggleCoverOffset)) {
+        e.preventDefault();
+        setCoverOffset((v) => !v);
+        return;
+      }
+      if (keyMatches(e.key, keybinds.toggleAutoScroll)) {
+        e.preventDefault();
+        if (mode === "long-strip") {
+          setAutoScroll((v) => !v);
+        }
+        return;
+      }
+      if (keyMatches(e.key, keybinds.autoScrollFaster)) {
+        e.preventDefault();
+        setAutoScrollSpeed((s) => Math.min(5, Math.round((s + 0.5) * 10) / 10));
+        return;
+      }
+      if (keyMatches(e.key, keybinds.autoScrollSlower)) {
+        e.preventDefault();
+        setAutoScrollSpeed((s) =>
+          Math.max(0.5, Math.round((s - 0.5) * 10) / 10)
+        );
+        return;
+      }
+      if (keyMatches(e.key, keybinds.bookmarkPage)) {
+        e.preventDefault();
+        handleQuickToggleBookmark();
+        return;
+      }
+      if (keyMatches(e.key, keybinds.nextPage)) {
+        e.preventDefault();
+        if (isRtl) stepBackward();
+        else stepForward();
+        return;
+      }
+      if (keyMatches(e.key, keybinds.prevPage)) {
+        e.preventDefault();
+        if (isRtl) stepForward();
+        else stepBackward();
+        return;
+      }
+
+      // Universal comfort shortcuts (Zoom 1/2/3, Space, ArrowUp/Down, WASD/HJKL fallbacks)
+      switch (e.key) {
+        case "1":
+          setZoom("fit-width");
+          break;
+        case "2":
+          setZoom("fit-height");
+          break;
+        case "3":
+          setZoom("original");
+          break;
+        case " ":
+          e.preventDefault();
+          if (e.shiftKey) stepBackward();
+          else stepForward();
+          break;
+        case "ArrowDown":
+        case "s":
+        case "S":
+        case "j":
+        case "J":
+          e.preventDefault();
+          stepForward();
+          break;
+        case "ArrowUp":
+        case "w":
+        case "W":
+        case "k":
+        case "K":
+          e.preventDefault();
+          stepBackward();
+          break;
+        case "d":
+        case "D":
+        case "l":
+        case "L":
+          e.preventDefault();
+          if (isRtl) stepBackward();
+          else stepForward();
+          break;
+        case "a":
+        case "A":
+        case "h":
+        case "H":
+          e.preventDefault();
+          if (isRtl) stepForward();
+          else stepBackward();
+          break;
+      }
+    };
+
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [
+    isFullscreen,
+    isRtl,
+    mode,
+    keybinds,
+    showBookmarks,
+    showSettings,
+    toggleFullscreen,
+    onClose,
+    goNextChapter,
+    goPrevChapter,
+    stepForward,
+    stepBackward,
+    handleQuickToggleBookmark,
+  ]);
+
+  useEffect(() => {
+    return () => {
+      if (scrollRafRef.current !== null) {
+        window.cancelAnimationFrame(scrollRafRef.current);
+      }
+      if (syncBadgeTimerRef.current !== null) {
+        window.clearTimeout(syncBadgeTimerRef.current);
+      }
+      if (historyTimerRef.current !== null) {
+        window.clearTimeout(historyTimerRef.current);
+      }
+      for (const img of preloadPoolRef.current) {
+        img.src = "";
+      }
+      preloadPoolRef.current = [];
+      getCurrentWindow()
+        .setFullscreen(false)
+        .catch(() => {});
+      onLibraryUpdated().catch(() => {});
+    };
+  }, [onLibraryUpdated]);
+
+  const imageFilterStyle = useMemo(
+    () => ({
+      filter: `brightness(${brightness}%) contrast(${contrast}%) sepia(${warmth}%)`,
+      clipPath:
+        cropMarginPct > 0
+          ? `inset(0 ${cropMarginPct}% 0 ${cropMarginPct}%)`
+          : undefined,
+    }),
+    [brightness, contrast, warmth, cropMarginPct]
+  );
+
+  // rAF-throttled page tracking in scroll mode (prevents layout thrashing on fast 120Hz scrolling)
+  const handleStripScroll = useCallback(() => {
+    if (scrollRafRef.current !== null) return;
+    scrollRafRef.current = window.requestAnimationFrame(() => {
+      scrollRafRef.current = null;
+      const el = stripContainerRef.current;
+      if (!el || pages.length === 0) return;
+      const viewportMid = el.clientHeight * 0.45;
+      let bestIdx = 0;
+      let bestDist = Infinity;
+      for (let i = 0; i < pages.length; i++) {
+        const img = pageRefs.current[i];
+        if (!img) continue;
+        const rect = img.getBoundingClientRect();
+        const mid = (rect.top + rect.bottom) / 2;
+        const dist = Math.abs(mid - viewportMid);
+        if (dist < bestDist) {
+          bestDist = dist;
+          bestIdx = i;
+        }
+      }
+      setCurrentPage((prev) => (prev === bestIdx ? prev : bestIdx));
+    });
+  }, [pages.length]);
+
+  const activeSpread = spreads[currentSpreadIdx] ?? [];
+  const orderedSpread = isRtl ? [...activeSpread].reverse() : activeSpread;
+
+  const activeBackdrop =
+    ambientBackdrop && ambientColor ? ambientColor : backdrop;
+  const isFinalSeriesChapter =
+    !hasNextChapter &&
+    session.entry !== null &&
+    !session.entry.localOnly &&
+    !session.entry.privateMode &&
+    (session.entry.totalChapters === null ||
+      (chapter?.chapterNumber !== null &&
+        chapter.chapterNumber >= session.entry.totalChapters - 0.1));
+
+  return (
+    <div
+      className="fixed inset-0 z-50 m-0 p-0 overflow-hidden select-none transition-colors duration-500"
+      style={{ backgroundColor: activeBackdrop }}
+      onMouseMove={updateLoupeFromPointer}
+      onMouseDown={(e) => {
+        if (e.button === 1) {
+          e.preventDefault();
+          setLoupeActive(true);
+        }
+      }}
+      onMouseUp={(e) => {
+        if (e.button === 1) {
+          setLoupeActive(false);
+          setLoupeState(null);
+        }
+      }}
+    >
+      {/* Hold-to-Zoom Loupe Lens (Hold Z or Middle-Click) */}
+      {loupeActive && loupeState && (
+        <div
+          className="fixed z-50 pointer-events-none rounded-full border-2 border-white/75 shadow-2xl ring-2 ring-black/60"
+          style={{
+            width: 230,
+            height: 230,
+            left: Math.min(
+              window.innerWidth - 242,
+              Math.max(12, loupeState.x - 115)
+            ),
+            top: Math.min(
+              window.innerHeight - 242,
+              Math.max(12, loupeState.y - 115)
+            ),
+            backgroundImage: `url("${loupeState.src}")`,
+            backgroundRepeat: "no-repeat",
+            backgroundSize: `${loupeState.bgW}px ${loupeState.bgH}px`,
+            backgroundPosition: `${loupeState.bgX}px ${loupeState.bgY}px`,
+            backgroundColor: "#000",
+          }}
+        />
+      )}
+      {/* Invisible Top & Bottom 22px Edge Hotzones — hovering the page while scrolling NEVER triggers HUD */}
+      <div
+        onMouseEnter={() => setEdgeHover(true)}
+        className="fixed top-0 inset-x-0 h-5 z-40 pointer-events-auto"
+      />
+      <div
+        onMouseEnter={() => setEdgeHover(true)}
+        className="fixed bottom-0 inset-x-0 h-5 z-40 pointer-events-auto"
+      />
+
+      {/* Subtle Always-On Corner Page Pill (Off by default; toggle in Settings) */}
+      {settings.readerShowPageNumbers && !hudVisible && pages.length > 0 && (
+        <div className="fixed bottom-3 right-3 z-30 rounded-md bg-black/55 text-white/80 px-2 py-0.5 text-[11px] tabular-nums pointer-events-none">
+          {currentPage + 1} / {pages.length}
+        </div>
+      )}
+
+      {/* Non-intrusive Sync / Bookmark Toast */}
+      {syncBadge && (
+        <div className="fixed bottom-16 right-4 z-50 inline-flex items-center gap-1.5 rounded-full bg-black/80 text-white border border-white/15 px-3 py-1.5 text-xs shadow-lg backdrop-blur-md">
+          <CheckCircle2 className="h-3.5 w-3.5 text-emerald-400" />
+          {syncBadge}
+        </div>
+      )}
+
+      {/* Minimal Floating Auto-Scroll Control Pill */}
+      {autoScroll && mode === "long-strip" && (
+        <div
+          onClick={(e) => e.stopPropagation()}
+          className="fixed bottom-16 left-4 z-40 inline-flex items-center gap-2 rounded-full bg-black/80 text-white border border-white/15 px-3 py-1.5 text-xs shadow-lg backdrop-blur-md"
+        >
+          <span className="h-2 w-2 rounded-full bg-emerald-400 animate-pulse" />
+          <span className="font-medium tabular-nums">
+            Auto-Scroll {autoScrollSpeed.toFixed(1)}×
+          </span>
+          <button
+            onClick={() =>
+              setAutoScrollSpeed((s) =>
+                Math.max(0.5, Math.round((s - 0.5) * 10) / 10)
+              )
+            }
+            className="px-1.5 py-0.5 rounded bg-white/10 hover:bg-white/20 cursor-pointer"
+            title={`Slower (${formatKeyLabel(keybinds.autoScrollSlower)})`}
+          >
+            −
+          </button>
+          <button
+            onClick={() =>
+              setAutoScrollSpeed((s) =>
+                Math.min(5, Math.round((s + 0.5) * 10) / 10)
+              )
+            }
+            className="px-1.5 py-0.5 rounded bg-white/10 hover:bg-white/20 cursor-pointer"
+            title={`Faster (${formatKeyLabel(keybinds.autoScrollFaster)})`}
+          >
+            +
+          </button>
+          <button
+            onClick={() => setAutoScroll(false)}
+            className="p-1 rounded bg-white/15 hover:bg-white/25 cursor-pointer"
+            title={`Pause (${formatKeyLabel(keybinds.toggleAutoScroll)})`}
+          >
+            <Pause className="h-3 w-3" />
+          </button>
+        </div>
+      )}
+
+      {/* Floating Translucent Pill Top HUD */}
+      <div
+        onMouseEnter={() => setEdgeHover(true)}
+        onMouseLeave={() => setEdgeHover(false)}
+        className={`fixed top-3 inset-x-3 z-40 flex justify-center transition-all duration-180 ${
+          hudVisible
+            ? "opacity-100 translate-y-0 pointer-events-auto"
+            : "opacity-0 -translate-y-3 pointer-events-none"
+        }`}
+      >
+        <div className="w-full max-w-5xl flex items-center justify-between gap-3 px-3.5 py-2 rounded-2xl bg-neutral-950/82 text-white backdrop-blur-xl border border-white/12 shadow-2xl">
+          <div className="flex items-center gap-2.5 min-w-0">
+            <button
+              onClick={onClose}
+              className="p-1.5 rounded-md hover:bg-white/10 cursor-pointer"
+              title="Back to Library (Esc)"
+            >
+              <ArrowLeft className="h-4 w-4" />
+            </button>
+            <div className="min-w-0">
+              <div className="text-xs font-semibold truncate">
+                {session.title}
+              </div>
+              <div className="text-[11px] text-white/70 truncate">
+                {chapter?.chapterNumber !== null
+                  ? `Ch. ${chapter?.chapterNumber}`
+                  : chapter?.rawName}{" "}
+                · {session.sourceName}
+              </div>
+            </div>
+          </div>
+
+          <div className="flex items-center gap-1.5 shrink-0">
+            {onOpenChapterList && (
+              <button
+                onClick={onOpenChapterList}
+                className="inline-flex items-center gap-1 px-2 py-1 rounded bg-white/10 hover:bg-white/20 text-[11px] cursor-pointer"
+                title="Open chapter list for this manga"
+              >
+                <List className="h-3.5 w-3.5" /> Chapters
+              </button>
+            )}
+            <button
+              onClick={goPrevChapter}
+              disabled={!hasPrevChapter}
+              className="inline-flex items-center gap-1 px-2 py-1 rounded bg-white/10 hover:bg-white/20 text-[11px] cursor-pointer disabled:opacity-35"
+              title="Previous chapter (P)"
+            >
+              <ChevronLeft className="h-3.5 w-3.5" /> Prev
+            </button>
+            <button
+              onClick={goNextChapter}
+              disabled={!hasNextChapter}
+              className="inline-flex items-center gap-1 px-2 py-1 rounded bg-white/10 hover:bg-white/20 text-[11px] cursor-pointer disabled:opacity-35"
+              title="Next chapter (N)"
+            >
+              Next <ChevronRight className="h-3.5 w-3.5" />
+            </button>
+
+            <button
+              onClick={() => {
+                setShowSettings(false);
+                setShowBookmarks(false);
+                setShowFilmstrip((v) => !v);
+              }}
+              className={`p-1.5 rounded cursor-pointer ${
+                showFilmstrip
+                  ? "bg-indigo-500 text-white"
+                  : "bg-white/10 hover:bg-white/20"
+              }`}
+              title="Visual page thumbnail filmstrip"
+            >
+              <GalleryHorizontalEnd className="h-3.5 w-3.5" />
+            </button>
+
+            <button
+              onClick={handleQuickToggleBookmark}
+              className={`inline-flex items-center gap-1 px-2 py-1.5 rounded text-[11px] cursor-pointer ${
+                currentPageBookmark || showBookmarks
+                  ? "bg-indigo-500 text-white"
+                  : "bg-white/10 hover:bg-white/20"
+              }`}
+              title={`Bookmark current page (${formatKeyLabel(keybinds.bookmarkPage)})`}
+            >
+              <Bookmark
+                className="h-3.5 w-3.5"
+                fill={currentPageBookmark ? "currentColor" : "none"}
+              />
+              {bookmarks.length > 0 && (
+                <span className="tabular-nums">{bookmarks.length}</span>
+              )}
+            </button>
+
+            {mode === "long-strip" && (
+              <button
+                onClick={() => setAutoScroll((v) => !v)}
+                className={`p-1.5 rounded cursor-pointer ${
+                  autoScroll
+                    ? "bg-indigo-500 text-white"
+                    : "bg-white/10 hover:bg-white/20"
+                }`}
+                title={`Toggle smooth auto-scroll (${formatKeyLabel(keybinds.toggleAutoScroll)})`}
+              >
+                {autoScroll ? (
+                  <Pause className="h-3.5 w-3.5" />
+                ) : (
+                  <Play className="h-3.5 w-3.5" />
+                )}
+              </button>
+            )}
+
+            <button
+              onClick={() => {
+                setShowBookmarks(false);
+                setShowSettings((v) => !v);
+              }}
+              className={`p-1.5 rounded cursor-pointer ${
+                showSettings
+                  ? "bg-indigo-500 text-white"
+                  : "bg-white/10 hover:bg-white/20"
+              }`}
+              title="Reader presets, layout & image adjustments"
+            >
+              <SlidersHorizontal className="h-3.5 w-3.5" />
+            </button>
+
+            <button
+              onClick={toggleFullscreen}
+              className="p-1.5 rounded bg-white/10 hover:bg-white/20 cursor-pointer"
+              title="Fullscreen (F)"
+            >
+              {isFullscreen ? (
+                <Minimize2 className="h-3.5 w-3.5" />
+              ) : (
+                <Maximize2 className="h-3.5 w-3.5" />
+              )}
+            </button>
+          </div>
+        </div>
+      </div>
+
+      {/* Reader Page Bookmarks Popover */}
+      {showBookmarks && (
+        <div
+          onClick={(e) => e.stopPropagation()}
+          className="fixed top-16 right-4 z-50 w-80 max-h-[78vh] overflow-y-auto rounded-2xl border border-white/15 bg-neutral-950/92 text-white p-3.5 shadow-2xl backdrop-blur-xl space-y-3 text-xs"
+        >
+          <div className="flex items-center justify-between">
+            <span className="font-semibold flex items-center gap-1.5">
+              <Bookmark className="h-3.5 w-3.5 text-indigo-400" />
+              Page Bookmarks
+            </span>
+            <span className="text-[11px] text-white/60 tabular-nums">
+              Page {currentPage + 1} / {Math.max(1, pages.length)}
+            </span>
+          </div>
+
+          <form
+            onSubmit={(e) => {
+              e.preventDefault();
+              handleSaveCurrentBookmark(bookmarkNote);
+            }}
+            className="space-y-2 border-b border-white/10 pb-3"
+          >
+            <input
+              type="text"
+              value={bookmarkNote}
+              onChange={(e) => setBookmarkNote(e.target.value)}
+              placeholder="Optional note for this panel/page..."
+              className="w-full rounded-md border border-white/15 bg-white/10 px-2.5 py-1.5 text-xs text-white placeholder:text-white/45 focus:outline-none focus:border-indigo-400"
+            />
+            <div className="flex items-center gap-1.5">
+              <button
+                type="submit"
+                disabled={savingBookmark}
+                className="flex-1 py-1.5 rounded-md bg-indigo-500 hover:bg-indigo-400 text-white font-semibold cursor-pointer disabled:opacity-50"
+              >
+                {currentPageBookmark ? "Update Note" : "Save Bookmark"}
+              </button>
+              {currentPageBookmark && (
+                <button
+                  type="button"
+                  onClick={async () => {
+                    await api.deletePageBookmark(currentPageBookmark.id);
+                    await loadBookmarks();
+                    setBookmarkNote("");
+                    showToast("Removed bookmark");
+                  }}
+                  className="px-2.5 py-1.5 rounded-md bg-rose-500/20 hover:bg-rose-500/35 text-rose-300 cursor-pointer"
+                  title="Remove bookmark from this page"
+                >
+                  <Trash2 className="h-3.5 w-3.5" />
+                </button>
+              )}
+            </div>
+          </form>
+
+          {bookmarks.length === 0 ? (
+            <div className="text-white/55 text-[11px] py-2 text-center">
+              No bookmarks saved for this manga yet.
+            </div>
+          ) : (
+            <div className="space-y-1.5">
+              <div className="text-[10px] uppercase tracking-wide text-white/50 font-semibold">
+                Saved in this series ({bookmarks.length})
+              </div>
+              {bookmarks.map((bm) => (
+                <div
+                  key={bm.id}
+                  className="rounded-lg border border-white/10 bg-white/5 p-2 flex items-start justify-between gap-2"
+                >
+                  <button
+                    onClick={() => {
+                      const targetChIdx = session.chapters.findIndex(
+                        (c) => c.id === bm.chapterId
+                      );
+                      if (targetChIdx >= 0 && targetChIdx !== chapterIdx) {
+                        pendingResumePageRef.current = bm.pageIndex;
+                        setChapterIdx(targetChIdx);
+                      } else {
+                        setCurrentPage(bm.pageIndex);
+                        if (mode === "long-strip") {
+                          pageRefs.current[bm.pageIndex]?.scrollIntoView({
+                            behavior: "smooth",
+                            block: "start",
+                          });
+                        }
+                      }
+                      setShowBookmarks(false);
+                    }}
+                    className="min-w-0 flex-1 text-left cursor-pointer"
+                  >
+                    <div className="font-medium text-indigo-300">
+                      {bm.chapterNumber !== null
+                        ? `Ch. ${bm.chapterNumber}`
+                        : bm.chapterTitle}{" "}
+                      · Page {bm.pageIndex + 1}
+                    </div>
+                    {bm.note && (
+                      <div className="text-[11px] text-white/80 line-clamp-2 mt-0.5">
+                        {bm.note}
+                      </div>
+                    )}
+                  </button>
+                  <button
+                    onClick={async () => {
+                      await api.deletePageBookmark(bm.id);
+                      await loadBookmarks();
+                    }}
+                    className="p-1 text-white/45 hover:text-rose-400 cursor-pointer shrink-0"
+                  >
+                    <Trash2 className="h-3 w-3" />
+                  </button>
+                </div>
+              ))}
+            </div>
+          )}
+        </div>
+      )}
+
+      {/* Reader Settings & Presets Popover */}
+      {showSettings && (
+        <div className="fixed top-16 right-4 z-50 w-80 max-h-[80vh] overflow-y-auto rounded-2xl border border-white/15 bg-neutral-950/92 text-white p-3.5 shadow-2xl backdrop-blur-xl space-y-3 text-xs">
+          {/* Quick Presets */}
+          <div className="space-y-1.5">
+            <div className="text-[11px] font-semibold uppercase tracking-wide text-white/60 flex items-center gap-1">
+              <Sparkles className="h-3 w-3 text-indigo-400" /> Quick Presets
+            </div>
+            <div className="grid grid-cols-2 gap-1.5">
+              {READER_PRESETS.map((preset) => (
+                <button
+                  key={preset.id}
+                  onClick={() => applyPreset(preset.patch)}
+                  className="px-2 py-1.5 rounded border border-white/15 bg-white/5 hover:bg-white/15 text-left cursor-pointer"
+                  title={preset.description}
+                >
+                  <div className="font-medium truncate">{preset.name}</div>
+                </button>
+              ))}
+            </div>
+          </div>
+
+          <div className="space-y-1.5 border-t border-white/10 pt-2.5">
+            <div className="text-[11px] font-semibold uppercase tracking-wide text-white/60">
+              Reading Mode
+            </div>
+            <div className="grid grid-cols-2 gap-1.5">
+              {(
+                [
+                  ["long-strip", "Scroll Down (Default)"],
+                  ["single-ltr", "Single (Right = Next)"],
+                  ["spread-ltr", "Spread (Right = Next)"],
+                  ["single-rtl", "Single (RTL Flip)"],
+                  ["spread-rtl", "Spread (RTL Flip)"],
+                ] as const
+              ).map(([m, label]) => (
+                <button
+                  key={m}
+                  onClick={() => changeMode(m)}
+                  className={`px-2 py-1.5 rounded border text-left cursor-pointer ${
+                    mode === m
+                      ? "bg-indigo-500 border-indigo-400 text-white font-medium"
+                      : "border-white/15 bg-white/5 hover:bg-white/10"
+                  }`}
+                >
+                  {label}
+                </button>
+              ))}
+            </div>
+          </div>
+
+          {mode === "long-strip" ? (
+            <div className="space-y-2">
+              <label className="block space-y-1">
+                <div className="flex justify-between">
+                  <span>Strip Max Width</span>
+                  <span>{stripWidthPct}%</span>
+                </div>
+                <input
+                  type="range"
+                  min={35}
+                  max={100}
+                  value={stripWidthPct}
+                  onChange={(e) => setStripWidthPct(Number(e.target.value))}
+                  className="w-full"
+                />
+              </label>
+              <label className="block space-y-1">
+                <div className="flex justify-between">
+                  <span>Page Gap</span>
+                  <span>{pageGapPx}px</span>
+                </div>
+                <input
+                  type="range"
+                  min={0}
+                  max={32}
+                  step={2}
+                  value={pageGapPx}
+                  onChange={(e) => setPageGapPx(Number(e.target.value))}
+                  className="w-full"
+                />
+              </label>
+              <label className="block space-y-1">
+                <div className="flex justify-between">
+                  <span>Auto-Scroll Speed</span>
+                  <span>{autoScrollSpeed.toFixed(1)}×</span>
+                </div>
+                <input
+                  type="range"
+                  min={0.5}
+                  max={5}
+                  step={0.5}
+                  value={autoScrollSpeed}
+                  onChange={(e) => setAutoScrollSpeed(Number(e.target.value))}
+                  className="w-full"
+                />
+              </label>
+              <label className="flex items-center gap-2 cursor-pointer pt-1">
+                <input
+                  type="checkbox"
+                  checked={splitWideSpreads}
+                  onChange={(e) => setSplitWideSpreads(e.target.checked)}
+                />
+                <span>Auto-split double-page spreads vertically</span>
+              </label>
+            </div>
+          ) : (
+            <div className="space-y-2">
+              <div className="flex gap-1.5">
+                {(
+                  [
+                    ["fit-height", "Fit Height (2)"],
+                    ["fit-width", "Fit Width (1)"],
+                    ["original", "100% (3)"],
+                  ] as const
+                ).map(([z, label]) => (
+                  <button
+                    key={z}
+                    onClick={() => setZoom(z)}
+                    className={`flex-1 py-1 rounded border text-[11px] cursor-pointer ${
+                      zoom === z
+                        ? "bg-indigo-500 border-indigo-400"
+                        : "border-white/15 bg-white/5"
+                    }`}
+                  >
+                    {label}
+                  </button>
+                ))}
+              </div>
+              {(mode === "spread-rtl" || mode === "spread-ltr") && (
+                <label className="flex items-center gap-2 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={coverOffset}
+                    onChange={(e) => setCoverOffset(e.target.checked)}
+                  />
+                  <span>Offset cover page solo (C)</span>
+                </label>
+              )}
+            </div>
+          )}
+
+          {/* Image Adjustments */}
+          <div className="space-y-2 border-t border-white/10 pt-2.5">
+            <div className="text-[11px] font-semibold uppercase tracking-wide text-white/60">
+              Image &amp; Backdrop
+            </div>
+            <label className="block">
+              <div className="flex justify-between">
+                <span>Brightness</span>
+                <span>{brightness}%</span>
+              </div>
+              <input
+                type="range"
+                min={50}
+                max={150}
+                value={brightness}
+                onChange={(e) => setBrightness(Number(e.target.value))}
+                className="w-full"
+              />
+            </label>
+            <label className="block">
+              <div className="flex justify-between">
+                <span>Contrast</span>
+                <span>{contrast}%</span>
+              </div>
+              <input
+                type="range"
+                min={60}
+                max={150}
+                value={contrast}
+                onChange={(e) => setContrast(Number(e.target.value))}
+                className="w-full"
+              />
+            </label>
+            <label className="block">
+              <div className="flex justify-between">
+                <span>Warmth</span>
+                <span>{warmth}%</span>
+              </div>
+              <input
+                type="range"
+                min={0}
+                max={60}
+                value={warmth}
+                onChange={(e) => setWarmth(Number(e.target.value))}
+                className="w-full"
+              />
+            </label>
+            <label className="block">
+              <div className="flex justify-between">
+                <span>Side Margin Crop</span>
+                <span>{cropMarginPct}%</span>
+              </div>
+              <input
+                type="range"
+                min={0}
+                max={15}
+                value={cropMarginPct}
+                onChange={(e) => setCropMarginPct(Number(e.target.value))}
+                className="w-full"
+              />
+            </label>
+            <div className="flex items-center justify-between">
+              <span>Backdrop</span>
+              <div className="flex gap-1.5">
+                {["#000000", "#0a0a0c", "#111318", "#202226", "#f4f4f6"].map(
+                  (c) => (
+                    <button
+                      key={c}
+                      onClick={() => {
+                        setAmbientBackdrop(false);
+                        setBackdrop(c);
+                      }}
+                      className={`h-5 w-5 rounded-full border cursor-pointer ${
+                        !ambientBackdrop && backdrop === c
+                          ? "border-indigo-400 scale-110"
+                          : "border-white/30"
+                      }`}
+                      style={{ backgroundColor: c }}
+                    />
+                  )
+                )}
+              </div>
+            </div>
+            <label className="flex items-center gap-2 cursor-pointer pt-1">
+              <input
+                type="checkbox"
+                checked={ambientBackdrop}
+                onChange={(e) => setAmbientBackdrop(e.target.checked)}
+              />
+              <span>Ambient page-tinted backdrop</span>
+            </label>
+            <div className="text-[11px] text-white/55 flex items-center gap-1.5 pt-0.5">
+              <ZoomIn className="h-3 w-3 text-indigo-400 shrink-0" />
+              Hold <code className="text-white/85">Z</code> or Middle-Click for
+              2.3× Loupe Zoom
+            </div>
+          </div>
+
+          <button
+            onClick={saveAsGlobalDefaults}
+            className="w-full inline-flex items-center justify-center gap-1.5 py-1.5 rounded-md bg-white/10 hover:bg-white/20 text-xs font-medium cursor-pointer"
+          >
+            <Save className="h-3.5 w-3.5" />
+            {savedDefaultToast
+              ? "Saved as Global Default!"
+              : "Save as Global Default"}
+          </button>
+        </div>
+      )}
+
+      {/* Main Zero-Padding Viewport */}
+      {loading ? (
+        <div className="h-full w-full flex flex-col items-center justify-center gap-2 text-white/75 text-xs">
+          <Loader2 className="h-6 w-6 animate-spin text-indigo-400" />
+          Loading chapter pages...
+        </div>
+      ) : error ? (
+        <div className="h-full w-full flex flex-col items-center justify-center gap-3 text-white p-6 text-center">
+          <div className="text-sm font-medium text-rose-400">
+            Could not load chapter pages
+          </div>
+          <div className="text-xs text-white/70 max-w-md">{error}</div>
+          <div className="flex gap-2">
+            {onOpenChapterList && (
+              <button
+                onClick={onOpenChapterList}
+                className="px-3 py-1.5 rounded bg-white/15 text-xs cursor-pointer"
+              >
+                Chapter List
+              </button>
+            )}
+            <button
+              onClick={onClose}
+              className="px-3 py-1.5 rounded bg-white/15 text-xs cursor-pointer"
+            >
+              Back to Library
+            </button>
+          </div>
+        </div>
+      ) : mode === "long-strip" ? (
+        <div
+          ref={stripContainerRef}
+          data-native-scroll
+          onScroll={handleStripScroll}
+          onWheel={(e) => {
+            // Scrolling up intentionally pauses hands-free auto-scroll
+            if (autoScroll && e.deltaY < -10) {
+              setAutoScroll(false);
+            }
+          }}
+          onClick={() => {
+            if (showSettings || showBookmarks) {
+              setShowSettings(false);
+              setShowBookmarks(false);
+            } else {
+              setHudPinned((v) => !v);
+            }
+          }}
+          className="h-full w-full overflow-y-auto overflow-x-hidden m-0 p-0"
+        >
+          <div
+            className="mx-auto flex flex-col items-center p-0 m-0"
+            style={{
+              width: `${stripWidthPct}%`,
+              maxWidth: "100vw",
+              gap: `${pageGapPx}px`,
+            }}
+          >
+            {pages.map((url, idx) => {
+              const isWide = Boolean(wideFlags[idx]);
+              if (splitWideSpreads && isWide) {
+                // Render right half then left half (JP manga RTL) or left then right (KR/CN)
+                const halves =
+                  session.entry?.countryOfOrigin === "JP"
+                    ? ["right", "left"]
+                    : ["left", "right"];
+                return (
+                  <div
+                    key={`${chapter?.id}:${idx}`}
+                    ref={(el) => {
+                      pageRefs.current[idx] = el?.querySelector("img") ?? null;
+                    }}
+                    className="w-full flex flex-col"
+                    style={{ gap: `${pageGapPx}px` }}
+                  >
+                    {halves.map((side) => (
+                      <div
+                        key={side}
+                        className="w-full overflow-hidden relative"
+                      >
+                        <img
+                          src={url}
+                          alt={`Page ${idx + 1} (${side})`}
+                          loading={idx < 4 ? "eager" : "lazy"}
+                          decoding="async"
+                          style={{
+                            ...imageFilterStyle,
+                            width: "200%",
+                            maxWidth: "none",
+                            marginLeft: side === "right" ? "-100%" : "0%",
+                          }}
+                          className="h-auto block m-0 p-0"
+                        />
+                      </div>
+                    ))}
+                  </div>
+                );
+              }
+
+              return (
+                <img
+                  key={`${chapter?.id}:${idx}`}
+                  ref={(el) => {
+                    pageRefs.current[idx] = el;
+                  }}
+                  src={url}
+                  alt={`Page ${idx + 1}`}
+                  loading={idx < 4 ? "eager" : "lazy"}
+                  decoding="async"
+                  onLoad={(ev) => {
+                    const img = ev.currentTarget;
+                    if (img.naturalWidth > img.naturalHeight * 1.15) {
+                      setWideFlags((prev) =>
+                        prev[idx] ? prev : { ...prev, [idx]: true }
+                      );
+                    }
+                  }}
+                  style={imageFilterStyle}
+                  className="w-full h-auto block m-0 p-0"
+                />
+              );
+            })}
+
+            {/* End-of-Chapter Action Card (Next Chapter / Finish-Series AniList Rating / Chapter List / Library) */}
+            <div
+              onClick={(ev) => ev.stopPropagation()}
+              className="w-full max-w-lg my-12 mx-auto rounded-2xl border border-white/15 bg-neutral-900/90 text-white p-5 text-center space-y-4 backdrop-blur-xl shadow-2xl"
+            >
+              <div className="space-y-1">
+                <div className="inline-flex items-center gap-1.5 text-xs text-white/65">
+                  <BookOpen className="h-3.5 w-3.5 text-indigo-400" />
+                  Finished{" "}
+                  {chapter?.chapterNumber !== null
+                    ? `Chapter ${chapter?.chapterNumber}`
+                    : chapter?.rawName}
+                </div>
+                <div className="text-sm font-semibold truncate">
+                  {session.title}
+                </div>
+              </div>
+
+              {/* Optional Finish-Series AniList Score & Complete Prompt */}
+              {isFinalSeriesChapter && session.entry && (
+                <div className="rounded-xl border border-white/12 bg-white/6 p-3.5 space-y-2.5 text-xs">
+                  <div className="font-semibold flex items-center justify-center gap-1.5 text-amber-300">
+                    <Star className="h-3.5 w-3.5 fill-current" />
+                    {finishRatingSaved
+                      ? "Saved to AniList!"
+                      : "Reached the latest chapter — Rate on AniList?"}
+                  </div>
+                  <div className="flex items-center justify-center gap-1 flex-wrap">
+                    {[1, 2, 3, 4, 5, 6, 7, 8, 9, 10].map((s) => (
+                      <button
+                        key={s}
+                        onClick={() => {
+                          setFinishRating(s);
+                          setFinishRatingSaved(false);
+                        }}
+                        className={`h-7 w-7 rounded-lg text-xs font-semibold cursor-pointer transition-colors ${
+                          finishRating === s
+                            ? "bg-amber-400 text-black"
+                            : "bg-white/10 text-white/80 hover:bg-white/20"
+                        }`}
+                      >
+                        {s}
+                      </button>
+                    ))}
+                  </div>
+                  <div className="flex items-center justify-center gap-2">
+                    <button
+                      disabled={savingFinishRating || finishRating <= 0}
+                      onClick={async () => {
+                        if (!session.entry) return;
+                        setSavingFinishRating(true);
+                        try {
+                          await api.updateEntryMetadata(
+                            session.entry.id,
+                            "COMPLETED",
+                            finishRating
+                          );
+                          await onLibraryUpdated();
+                          setFinishRatingSaved(true);
+                          showToast(`Rated ${finishRating}/10 & marked Completed`);
+                        } finally {
+                          setSavingFinishRating(false);
+                        }
+                      }}
+                      className="px-3 py-1.5 rounded-lg bg-amber-400 text-black font-semibold cursor-pointer disabled:opacity-45"
+                    >
+                      Save Score &amp; Mark Completed
+                    </button>
+                  </div>
+                </div>
+              )}
+
+              <div className="flex flex-wrap items-center justify-center gap-2">
+                {hasNextChapter && nextChapter && (
+                  <button
+                    onClick={goNextChapter}
+                    className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg bg-indigo-500 hover:bg-indigo-400 text-white text-xs font-semibold cursor-pointer"
+                  >
+                    Next:{" "}
+                    {nextChapter.chapterNumber !== null
+                      ? `Ch. ${nextChapter.chapterNumber}`
+                      : nextChapter.rawName}
+                    <ChevronRight className="h-4 w-4" />
+                  </button>
+                )}
+
+                {onOpenChapterList && (
+                  <button
+                    onClick={onOpenChapterList}
+                    className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg border border-white/20 bg-white/10 hover:bg-white/20 text-xs font-medium cursor-pointer"
+                  >
+                    <List className="h-3.5 w-3.5" /> Chapter List
+                  </button>
+                )}
+
+                <button
+                  onClick={onClose}
+                  className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg border border-white/20 bg-white/5 hover:bg-white/15 text-xs font-medium cursor-pointer"
+                >
+                  <Library className="h-3.5 w-3.5" /> Back to Library
+                </button>
+              </div>
+            </div>
+          </div>
+        </div>
+      ) : (
+        /* Single / Smart Double-Page Spread Mode (Zero Padding Edge-to-Edge) */
+        <div
+          className="h-full w-full flex items-center justify-center overflow-auto m-0 p-0 relative"
+          onClick={(e) => {
+            const rect = e.currentTarget.getBoundingClientRect();
+            const relX = (e.clientX - rect.left) / rect.width;
+            if (relX < 0.3) {
+              if (isRtl) stepForward();
+              else stepBackward();
+            } else if (relX > 0.7) {
+              if (isRtl) stepBackward();
+              else stepForward();
+            } else {
+              if (showSettings) setShowSettings(false);
+              else setHudPinned((v) => !v);
+            }
+          }}
+        >
+          <div className="flex items-center justify-center gap-0 m-0 p-0 max-w-full max-h-full">
+            {orderedSpread.map((pageIdx) => (
+              <img
+                key={`${chapter?.id}:${pageIdx}`}
+                src={pages[pageIdx]}
+                alt={`Page ${pageIdx + 1}`}
+                decoding="async"
+                onLoad={(ev) => {
+                  const img = ev.currentTarget;
+                  if (img.naturalWidth > img.naturalHeight * 1.15) {
+                    setWideFlags((prev) =>
+                      prev[pageIdx] ? prev : { ...prev, [pageIdx]: true }
+                    );
+                  }
+                }}
+                style={imageFilterStyle}
+                className={
+                  zoom === "fit-height"
+                    ? "max-h-screen w-auto object-contain block m-0 p-0"
+                    : zoom === "fit-width"
+                      ? orderedSpread.length > 1
+                        ? "max-w-[50vw] h-auto object-contain block m-0 p-0"
+                        : "max-w-screen w-full h-auto object-contain block m-0 p-0"
+                      : "max-w-none max-h-none block m-0 p-0"
+                }
+              />
+            ))}
+          </div>
+        </div>
+      )}
+
+      {/* Visual Page Thumbnail Filmstrip Drawer */}
+      {showFilmstrip && pages.length > 0 && (
+        <div
+          onClick={(e) => e.stopPropagation()}
+          onMouseEnter={() => setEdgeHover(true)}
+          onMouseLeave={() => setEdgeHover(false)}
+          className="animate-fade-soft fixed bottom-18 inset-x-4 z-40 flex justify-center pointer-events-auto"
+        >
+          <div
+            ref={filmstripRef}
+            onWheel={(e) => {
+              if (filmstripRef.current && Math.abs(e.deltaY) > 0) {
+                e.preventDefault();
+                filmstripRef.current.scrollLeft += e.deltaY * 1.4;
+              }
+            }}
+            className="w-full max-w-5xl rounded-2xl bg-neutral-950/90 backdrop-blur-xl border border-white/14 shadow-2xl p-3 flex items-center gap-2.5 overflow-x-auto"
+          >
+            {pages.map((url, idx) => {
+              const active = idx === currentPage;
+              return (
+                <button
+                  key={`${chapter?.id}:thumb:${idx}`}
+                  data-thumb-idx={idx}
+                  onClick={() => {
+                    setCurrentPage(idx);
+                    if (mode === "long-strip") {
+                      pageRefs.current[idx]?.scrollIntoView({
+                        behavior: "auto",
+                        block: "start",
+                      });
+                    }
+                  }}
+                  className={`relative shrink-0 rounded-lg overflow-hidden cursor-pointer transition-all ${
+                    active
+                      ? "ring-2 ring-indigo-400 scale-[1.03]"
+                      : "opacity-65 hover:opacity-100"
+                  }`}
+                >
+                  <img
+                    src={url}
+                    alt={`Page ${idx + 1}`}
+                    loading="lazy"
+                    decoding="async"
+                    className="h-24 w-17 object-cover bg-neutral-900 block"
+                  />
+                  <span
+                    className={`absolute bottom-1 inset-x-1 text-center text-[10px] font-bold rounded py-0.2 tabular-nums ${
+                      active
+                        ? "bg-indigo-500 text-white"
+                        : "bg-black/75 text-white/85"
+                    }`}
+                  >
+                    {idx + 1}
+                  </span>
+                </button>
+              );
+            })}
+          </div>
+        </div>
+      )}
+
+      {/* Floating Translucent Pill Bottom Scrubber HUD */}
+      <div
+        onMouseEnter={() => setEdgeHover(true)}
+        onMouseLeave={() => setEdgeHover(false)}
+        className={`fixed bottom-3 inset-x-3 z-40 flex justify-center transition-all duration-180 ${
+          hudVisible
+            ? "opacity-100 translate-y-0 pointer-events-auto"
+            : "opacity-0 translate-y-3 pointer-events-none"
+        }`}
+      >
+        <div className="w-full max-w-4xl flex items-center gap-3 px-4 py-2.5 rounded-2xl bg-neutral-950/82 text-white backdrop-blur-xl border border-white/12 shadow-2xl text-xs">
+          <button
+            onClick={() => setShowFilmstrip((v) => !v)}
+            className="tabular-nums font-medium shrink-0 px-2 py-0.5 rounded-md bg-white/10 hover:bg-white/20 cursor-pointer"
+            title="Toggle visual page filmstrip"
+          >
+            {pages.length > 0 ? `${currentPage + 1} / ${pages.length}` : "0 / 0"}
+          </button>
+          <input
+            type="range"
+            min={0}
+            max={Math.max(0, pages.length - 1)}
+            value={currentPage}
+            onChange={(e) => {
+              const target = Number(e.target.value);
+              setCurrentPage(target);
+              if (mode === "long-strip") {
+                pageRefs.current[target]?.scrollIntoView({
+                  behavior: "auto",
+                  block: "start",
+                });
+              }
+            }}
+            className="flex-1"
+          />
+          <span className="text-[11px] text-white/60 hidden md:inline shrink-0">
+            {formatKeyLabel(keybinds.toggleHud)} HUD ·{" "}
+            {formatKeyLabel(keybinds.toggleFullscreen)} Full ·{" "}
+            {formatKeyLabel(keybinds.toggleAutoScroll)} Scroll ·{" "}
+            {formatKeyLabel(keybinds.bookmarkPage)} Bookmark · Hold Z Loupe
+          </span>
+        </div>
+      </div>
+    </div>
+  );
+}

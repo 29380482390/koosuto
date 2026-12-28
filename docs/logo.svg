@@ -1,0 +1,32 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" width="256" height="256">
+  <defs>
+    <linearGradient id="base" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#1c1b19"/>
+      <stop offset="100%" stop-color="#0d0d0c"/>
+    </linearGradient>
+    <linearGradient id="accent" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#e5976d"/>
+      <stop offset="100%" stop-color="#c97145"/>
+    </linearGradient>
+    <linearGradient id="ivory" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#f7f4ef"/>
+      <stop offset="100%" stop-color="#ded8cf"/>
+    </linearGradient>
+  </defs>
+
+  <!-- Crisp matte obsidian squircle with subtle machined inner rim -->
+  <rect x="12" y="12" width="232" height="232" rx="56" fill="url(#base)"/>
+  <rect x="14" y="14" width="228" height="228" rx="54" fill="none" stroke="#302e2a" stroke-width="2.5"/>
+
+  <!-- Geometric Manga-Panel 'K' Monogram -->
+  <!-- Left vertical spine pillar -->
+  <rect x="66" y="56" width="32" height="144" rx="10" fill="url(#ivory)"/>
+
+  <!-- Upper-right angled manga slash (signature accent) -->
+  <path d="M 114 114 L 160 60 C 164 56 170 55 175 56 L 194 60 C 199 61 201 67 197 72 L 146 130 C 143 133 138 134 134 132 L 116 124 C 112 122 111 117 114 114 Z"
+        fill="url(#accent)"/>
+
+  <!-- Lower-right crisp diagonal leg separated by clean manga gutter -->
+  <path d="M 140 144 L 154 128 C 157 125 162 125 165 129 L 198 186 C 201 191 198 198 192 199 L 168 200 C 163 200 158 197 156 193 L 138 156 C 136 152 137 147 140 144 Z"
+        fill="url(#ivory)" opacity="0.94"/>
+</svg>

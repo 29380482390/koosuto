@@ -1,0 +1,26 @@
+# Dependencies & build outputs
+node_modules/
+dist/
+src-tauri/target/
+
+# Portable runtime data, user DB, secrets & packaged binaries
+data/
+Koosuto-Portable/
+release/
+.cache/
+*.db
+*.db-wal
+*.db-shm
+*.tachibk
+.env
+.env.*
+
+# Generated local desktop shortcut
+Koosuto.desktop
+
+# OS & editor files
+.DS_Store
+Thumbs.db
+*.log
+.vscode/
+.idea/

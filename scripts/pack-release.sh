@@ -1,0 +1,78 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# Packages clean, shareable Koosuto release artifacts (WITHOUT your personal ./data folder!)
+# and generates latest.json with SHA-256 hashes for GitHub Releases or GitHub Pages in-app updates.
+#
+# Usage:
+#   bash scripts/pack-release.sh [release-notes]
+#   gh release create v1.0.0 release/* --title "Koosuto v1.0.0"
+
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+PORTABLE="$ROOT/Koosuto-Portable"
+OUT="$ROOT/release"
+REPO="${KOOSUTO_GITHUB_REPO:-29380482390/koosuto}"
+VERSION="$(node -p "require('$ROOT/package.json').version")"
+NOTES="${1:-Koosuto v${VERSION} portable release for Linux & Windows.}"
+PUB_DATE="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+
+if [[ ! -f "$PORTABLE/koosuto" || ! -f "$PORTABLE/koosuto.exe" ]]; then
+  echo "Portable binaries missing in $PORTABLE — running scripts/build-portable.sh first..."
+  bash "$ROOT/scripts/build-portable.sh"
+fi
+
+rm -rf "$OUT"
+mkdir -p "$OUT"
+
+echo "==> Packaging clean portable binaries for v${VERSION} (excluding ./data)..."
+cp "$PORTABLE/koosuto" "$OUT/koosuto-linux-x86_64"
+cp "$PORTABLE/koosuto.exe" "$OUT/koosuto-windows-x86_64.exe"
+
+# Clean friend-ready archives (no ./data folder, no AniList token!)
+STAGE_LIN="$OUT/_stage_linux/Koosuto"
+STAGE_WIN="$OUT/_stage_win/Koosuto"
+mkdir -p "$STAGE_LIN" "$STAGE_WIN"
+
+cp "$PORTABLE/koosuto" "$PORTABLE/Launch-Linux.sh" "$STAGE_LIN/"
+chmod +x "$STAGE_LIN/koosuto" "$STAGE_LIN/Launch-Linux.sh"
+tar -C "$OUT/_stage_linux" -czf "$OUT/Koosuto-v${VERSION}-linux-x86_64.tar.gz" Koosuto
+
+cp "$PORTABLE/koosuto.exe" "$PORTABLE/WebView2Loader.dll" "$PORTABLE/Launch-Windows.bat" "$STAGE_WIN/"
+(cd "$OUT/_stage_win" && zip -q -r "$OUT/Koosuto-v${VERSION}-windows-x86_64.zip" Koosuto)
+
+rm -rf "$OUT/_stage_linux" "$OUT/_stage_win"
+
+SHA_LIN="$(sha256sum "$OUT/koosuto-linux-x86_64" | awk '{print $1}')"
+SHA_WIN="$(sha256sum "$OUT/koosuto-windows-x86_64.exe" | awk '{print $1}')"
+SIZE_LIN="$(stat -c%s "$OUT/koosuto-linux-x86_64")"
+SIZE_WIN="$(stat -c%s "$OUT/koosuto-windows-x86_64.exe")"
+
+BASE_URL="https://github.com/${REPO}/releases/download/v${VERSION}"
+
+cat > "$OUT/latest.json" <<EOF
+{
+  "version": "${VERSION}",
+  "notes": $(node -p "JSON.stringify(process.argv[1])" "$NOTES"),
+  "pubDate": "${PUB_DATE}",
+  "releaseUrl": "https://github.com/${REPO}/releases/tag/v${VERSION}",
+  "platforms": {
+    "linux-x86_64": {
+      "url": "${BASE_URL}/koosuto-linux-x86_64",
+      "sha256": "${SHA_LIN}",
+      "sizeBytes": ${SIZE_LIN}
+    },
+    "windows-x86_64": {
+      "url": "${BASE_URL}/koosuto-windows-x86_64.exe",
+      "sha256": "${SHA_WIN}",
+      "sizeBytes": ${SIZE_WIN}
+    }
+  }
+}
+EOF
+
+echo ""
+echo "==> Clean release artifacts ready in: $OUT"
+ls -lh "$OUT"
+echo ""
+echo "Publish to GitHub Releases with:"
+echo "  gh release create v${VERSION} release/* --title \"Koosuto v${VERSION}\" --notes \"${NOTES}\""
