@@ -2726,7 +2726,7 @@ export function App() {
                                   In-App Portable Updates
                                 </h2>
                                 <p className="text-xs text-muted">
-                                  Current: <code>v{appInfo?.version ?? "1.0.0"}</code>{" "}
+                                  Current: <code>v{appInfo?.version ?? "1.1.0"}</code>{" "}
                                   · Swaps the executable in place without
                                   touching <code>./data/</code>.
                                 </p>
