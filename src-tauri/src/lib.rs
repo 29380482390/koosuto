@@ -30,6 +30,12 @@ use std::path::Path;
 use tauri::{Emitter, Manager, RunEvent};
 use trackers::anilist::AniListClient;
 
+const MEDIA_BASE: &str = if cfg!(target_os = "windows") {
+    "http://koosuto-media.localhost"
+} else {
+    "koosuto-media://localhost"
+};
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     updater::cleanup_stale_old_binary();
@@ -47,6 +53,7 @@ pub fn run() {
         paths.downloads_dir.clone(),
         db.clone(),
         flaresolverr.clone(),
+        Some(engine.clone()),
     );
     let anilist = AniListClient::new();
     let discord_rpc = DiscordRpcManager::new();
@@ -121,11 +128,8 @@ pub fn run() {
                                 .await;
                         }
                     } else if cfg.engine_mode == "remote" {
-                        if bg_engine.health_check(&handle).await.is_ok() {
-                            let _ = bg_suwayomi
-                                .apply_flaresolverr_settings(&effective_cfg)
-                                .await;
-                        }
+                        // Remote servers own their proxy and extension configuration.
+                        let _ = bg_engine.health_check(&handle).await;
                     }
                 }
             });
@@ -143,6 +147,8 @@ pub fn run() {
             commands::start_engine,
             commands::stop_engine,
             commands::check_engine_health,
+            commands::suwayomi_login,
+            commands::suwayomi_logout,
             commands::quick_setup_extensions,
             commands::test_flaresolverr,
             commands::get_flaresolverr_status,
@@ -154,6 +160,8 @@ pub fn run() {
             commands::anilist_logout,
             commands::anilist_pull_library,
             commands::get_library_entries,
+            commands::get_suwayomi_library,
+            commands::sync_suwayomi_library,
             commands::update_entry_progress,
             commands::flush_anilist_sync_queue,
             commands::set_entry_private_mode,
@@ -282,7 +290,11 @@ async fn handle_media_request(
         Ok((bytes, mime)) => tauri::http::Response::builder()
             .status(200)
             .header("Content-Type", mime)
-            .header("Cache-Control", "public, max-age=86400")
+            .header("Cache-Control", if path == "/remote" {
+                "no-store"
+            } else {
+                "public, max-age=86400"
+            })
             .header("Access-Control-Allow-Origin", "*")
             .body(bytes)
             .unwrap_or_else(|_| error_response(500, "Failed to build media response")),

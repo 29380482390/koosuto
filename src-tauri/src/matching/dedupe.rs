@@ -65,6 +65,8 @@ mod tests {
             url: format!("/{id}"),
             page_count: Some(18),
             is_downloaded: false,
+            is_read: false,
+            last_page_read: 0,
             alternatives: vec![],
         }
     }

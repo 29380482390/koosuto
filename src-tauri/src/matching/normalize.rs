@@ -16,6 +16,10 @@ pub struct NormalizedChapter {
     pub url: String,
     pub page_count: Option<i32>,
     pub is_downloaded: bool,
+    #[serde(default)]
+    pub is_read: bool,
+    #[serde(default)]
+    pub last_page_read: i32,
     pub alternatives: Vec<NormalizedChapter>,
 }
 
@@ -121,6 +125,8 @@ pub fn normalize_and_validate_chapters(
                 url: c.url.clone(),
                 page_count: c.page_count,
                 is_downloaded: c.is_downloaded,
+                is_read: c.is_read,
+                last_page_read: c.last_page_read,
                 alternatives: Vec::new(),
             }
         })
@@ -215,6 +221,8 @@ mod tests {
             url: format!("/ch/{id}"),
             page_count: Some(20),
             is_downloaded: false,
+            is_read: false,
+            last_page_read: 0,
         }
     }
 

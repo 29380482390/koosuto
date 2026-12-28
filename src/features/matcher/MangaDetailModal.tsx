@@ -49,6 +49,7 @@ import { CoverImage } from "@/components/CoverImage";
 
 interface MangaDetailModalProps {
   entry: LibraryEntry;
+  directAniList: boolean;
   allEntries?: LibraryEntry[];
   initialMode?: "chapters" | "matcher";
   titleLanguage?: string;
@@ -76,6 +77,7 @@ function formatRelativeDate(epochMs: number | null): string {
 
 export function MangaDetailModal({
   entry,
+  directAniList,
   allEntries = [],
   initialMode,
   titleLanguage = "english",
@@ -216,15 +218,15 @@ export function MangaDetailModal({
       await onLibraryChanged();
       showTempNotice(
         next
-          ? "Private / Incognito ON — progress won't sync to AniList"
-          : "Private mode OFF — AniList syncing resumed"
+          ? "Private mode on · Progress stays on this device"
+          : "Private mode off · Progress sync resumed"
       );
     } catch (err) {
       setError(String(err));
     }
   };
 
-  const loadBoundChapters = useCallback(async () => {
+  const loadBoundChapters = useCallback(async (forceRefresh = false) => {
     if (!entry.binding) return;
     setChaptersLoading(true);
     setError(null);
@@ -234,7 +236,8 @@ export function MangaDetailModal({
           entry.binding.mangaId,
           entry.binding.providerType,
           entry.totalChapters,
-          entry.scanlatorPreference
+          entry.scanlatorPreference,
+          forceRefresh
         ),
         api.getEntryChapterHistory(entry.id).catch(() => []),
       ]);
@@ -303,7 +306,7 @@ export function MangaDetailModal({
 
   // Fetch available AniList custom lists for 1-click assignment
   useEffect(() => {
-    if (entry.localOnly) return;
+    if (entry.localOnly || !directAniList) return;
     let active = true;
     api
       .getAnilistCustomLists()
@@ -314,7 +317,7 @@ export function MangaDetailModal({
     return () => {
       active = false;
     };
-  }, [entry.localOnly, entry.id]);
+  }, [entry.localOnly, entry.id, directAniList]);
 
   const handleToggleCustomList = async (listName: string) => {
     const clean = listName.trim();
@@ -465,13 +468,18 @@ export function MangaDetailModal({
     return Array.from(set).sort();
   }, [chapters]);
 
-  // Index of next unread chapter > entry.progress
+  const hasRead = useCallback((ch: NormalizedChapter) =>
+    ch.isRead || ch.alternatives.some((alt) => alt.isRead) ||
+    historyMap[ch.id]?.completed || (ch.chapterNumber !== null && ch.chapterNumber <= entry.progress),
+    [historyMap, entry.progress]);
+
   const targetResumeIndex = useMemo(() => {
     if (chapters.length === 0) return -1;
     for (let i = chapters.length - 1; i >= 0; i--) {
       const ch = chapters[i];
       if (
         !ch.isOutlier &&
+        !hasRead(ch) &&
         ch.chapterNumber !== null &&
         ch.chapterNumber > entry.progress + 0.01
       ) {
@@ -479,7 +487,7 @@ export function MangaDetailModal({
       }
     }
     return 0;
-  }, [chapters, entry.progress]);
+  }, [chapters, entry.progress, hasRead]);
 
   // Auto-scroll chapter list to next unread / latest read chapter
   useEffect(() => {
@@ -498,8 +506,7 @@ export function MangaDetailModal({
     const q = chapterSearch.trim().toLowerCase();
     const indexed = chapters.map((ch, idx) => ({ ch, idx }));
     const filtered = indexed.filter(({ ch }) => {
-      const isRead =
-        ch.chapterNumber !== null && ch.chapterNumber <= entry.progress;
+      const isRead = hasRead(ch);
       if (chapterFilter === "unread" && isRead) return false;
       if (chapterFilter === "downloaded" && !ch.isDownloaded) return false;
       if (q) {
@@ -509,7 +516,7 @@ export function MangaDetailModal({
       return true;
     });
     return sortAsc ? filtered.reverse() : filtered;
-  }, [chapters, chapterSearch, chapterFilter, sortAsc, entry.progress]);
+  }, [chapters, chapterSearch, chapterFilter, sortAsc, hasRead]);
 
   const showTempNotice = (msg: string) => {
     setNotice(msg);
@@ -596,7 +603,8 @@ export function MangaDetailModal({
       const res = await api.updateEntryMetadata(entry.id, nextStatus, nextScore);
       await onLibraryChanged();
       showTempNotice(
-        res.syncedRemote ? "Synced changes to AniList" : "Saved locally"
+        res.syncedRemote ? "Synced changes to AniList" :
+          res.queuedOffline ? "Saved locally · AniList update pending" : "Saved locally"
       );
     } catch (err) {
       setError(String(err));
@@ -857,7 +865,7 @@ export function MangaDetailModal({
                     {entry.pinned ? "Pinned" : "Pin"}
                   </button>
 
-                  {!entry.localOnly && (
+                  {(!entry.localOnly || entry.suwayomi) && (
                     <button
                       onClick={handleTogglePrivate}
                       className={`pill-btn inline-flex items-center gap-1.5 h-9 px-3 text-xs font-medium cursor-pointer ${
@@ -867,7 +875,7 @@ export function MangaDetailModal({
                       }`}
                       title={
                         entry.privateMode
-                          ? "Private mode ON: progress won't sync to AniList"
+                          ? "Private mode ON: progress stays on this device"
                           : "Enable Private / Incognito mode for this manga"
                       }
                     >
@@ -904,7 +912,7 @@ export function MangaDetailModal({
 
                   {entry.binding && mode === "chapters" && (
                     <button
-                      onClick={loadBoundChapters}
+                      onClick={() => loadBoundChapters(true)}
                       disabled={chaptersLoading}
                       className="pill-btn inline-flex items-center justify-center h-9 w-9 px-0 bg-surface/90 text-muted hover:text-fg cursor-pointer"
                       title="Refresh chapter list"
@@ -1566,11 +1574,7 @@ export function MangaDetailModal({
                           setSelectedChapterIds(
                             new Set(
                               displayedChapters
-                                .filter(
-                                  ({ ch }) =>
-                                    ch.chapterNumber === null ||
-                                    ch.chapterNumber > entry.progress
-                                )
+                                .filter(({ ch }) => !hasRead(ch))
                                 .map(({ ch }) => ch.id)
                             )
                           )
@@ -1702,9 +1706,7 @@ export function MangaDetailModal({
                 ) : (
                   <div className="rounded-xl border border-border/80 bg-surface divide-y divide-border/70 overflow-hidden">
                     {displayedChapters.map(({ ch, idx }, pos) => {
-                      const isRead =
-                        ch.chapterNumber !== null &&
-                        ch.chapterNumber <= entry.progress;
+                      const isRead = hasRead(ch);
                       const isResumeTarget = idx === targetResumeIndex;
                       const hist = historyMap[ch.id];
                       const relDate = formatRelativeDate(ch.uploadDate);
@@ -1937,9 +1939,9 @@ export function MangaDetailModal({
             <div className="rounded-xl border border-border bg-surface p-3.5 space-y-3">
               <div className="flex items-center justify-between">
                 <span className="text-[11px] font-semibold uppercase tracking-wide text-muted">
-                  {entry.localOnly ? "Local Progress" : "AniList Tracker"}
+                  {entry.localOnly ? (entry.suwayomi ? "Suwayomi progress" : "Local Progress") : "AniList Tracker"}
                 </span>
-                {!entry.localOnly && (
+                {(!entry.localOnly || entry.suwayomi) && (
                   <button
                     onClick={handleTogglePrivate}
                     className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-md border text-[10px] font-medium cursor-pointer ${
@@ -2069,7 +2071,7 @@ export function MangaDetailModal({
             </div>
 
             {/* Custom AniList Lists Manager */}
-            {!entry.localOnly && (
+            {directAniList && !entry.localOnly && (
               <div className="rounded-xl border border-border bg-surface p-3.5 space-y-2.5">
                 <div className="text-[11px] font-semibold uppercase tracking-wide text-muted">
                   Custom Lists

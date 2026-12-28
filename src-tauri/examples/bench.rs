@@ -41,6 +41,8 @@ async fn main() {
             url: format!("/ch/{i}"),
             page_count: Some(22),
             is_downloaded: false,
+            is_read: false,
+            last_page_read: 0,
         })
         .collect();
 

@@ -29,6 +29,7 @@ import {
   type AppSettings,
   type ContinueReadingItem,
   type LibraryEntry,
+  type SuwayomiLibrary,
   type TrackerAccount,
   type UpdateFeedItem,
 } from "@/api/commands";
@@ -51,6 +52,10 @@ const STATUS_TABS = [
 type SortKey = "updated" | "unread" | "title" | "progress" | "score";
 
 interface LibraryViewProps {
+  remoteConfigured: boolean;
+  serverLibrary: SuwayomiLibrary | null;
+  syncingServer: boolean;
+  onSyncServer: (retry: boolean) => Promise<SuwayomiLibrary>;
   entries: LibraryEntry[];
   continueItems: ContinueReadingItem[];
   account: TrackerAccount | null;
@@ -71,6 +76,10 @@ interface LibraryViewProps {
 }
 
 export function LibraryView({
+  remoteConfigured,
+  serverLibrary,
+  syncingServer,
+  onSyncServer,
   entries,
   continueItems,
   account,
@@ -86,7 +95,32 @@ export function LibraryView({
   onSelectEntry,
   onOpenReader,
 }: LibraryViewProps) {
-  const [activeTab, setActiveTab] = useState<string>("CURRENT");
+  const [groupByServer, setGroupByServer] = useState(() => {
+    try { return localStorage.getItem("koosuto:library-group") !== "anilist"; }
+    catch { return true; }
+  });
+  const useCategories = remoteConfigured && groupByServer;
+  const [statusTab, setStatusTab] = useState("CURRENT");
+  const [categoryTab, setCategoryTab] = useState("ALL");
+  const tabs = useMemo(() => {
+    if (!useCategories) return STATUS_TABS;
+    const categories = serverLibrary?.categories ?? [];
+    const result = [
+      { id: "ALL", label: "All" },
+      ...categories.map((c) => ({
+        id: `category:${c.id}`,
+        label: c.name.trim() || (c.isDefaultCategory ? "Default" : "Untitled"),
+      })),
+    ];
+    if (entries.some((e) => !e.suwayomi)) {
+      result.push({ id: "OTHER", label: "Outside server" });
+    }
+    return result;
+  }, [useCategories, entries, serverLibrary]);
+  const activeTab = useCategories
+    ? (tabs.some((t) => t.id === categoryTab) ? categoryTab : "ALL")
+    : statusTab;
+  const setActiveTab = useCategories ? setCategoryTab : setStatusTab;
   const [customListFilter, setCustomListFilter] = useState<string>("all");
   const [quickFilter, setQuickFilter] = useState<
     "all" | "pinned" | "unbound" | "private" | "adult"
@@ -177,7 +211,7 @@ export function LibraryView({
       setToast(
         next
           ? `Private mode ON for "${pickEntryTitle(entry, titleLang)}".`
-          : `AniList syncing resumed for "${pickEntryTitle(entry, titleLang)}".`
+          : `Progress sync resumed for "${pickEntryTitle(entry, titleLang)}".`
       );
     } catch (err) {
       setToast(String(err));
@@ -221,84 +255,54 @@ export function LibraryView({
   const layout = settings?.libraryLayout ?? "comfortable";
   const titleLang = settings?.titleLanguage ?? "english";
 
-  const totalWithNew = useMemo(
-    () =>
-      Object.values(updatesByEntry).filter((u) => u.unreadCount > 0).length,
-    [updatesByEntry]
-  );
-
   const customLists = useMemo(() => {
     const set = new Set<string>();
     entries.forEach((e) => e.customLists.forEach((l) => set.add(l)));
     return Array.from(set).sort();
   }, [entries]);
 
-  const counts = useMemo(() => {
-    const map: Record<string, number> = {
-      CURRENT: 0,
-      PLANNING: 0,
-      PAUSED: 0,
-      COMPLETED: 0,
-      DROPPED: 0,
-      LOCAL: 0,
+  const groups = useMemo(() => {
+    const byTab = new Map<string, LibraryEntry[]>();
+    const add = (tab: string, entry: LibraryEntry) => {
+      if (!byTab.has(tab)) byTab.set(tab, []);
+      byTab.get(tab)!.push(entry);
     };
     for (const e of entries) {
-      if (e.localOnly) {
-        map.LOCAL += 1;
-      } else if (e.status === "REPEATING") {
-        map.CURRENT += 1;
-      } else if (map[e.status] !== undefined) {
-        map[e.status] += 1;
-      }
+      add("ALL", e);
+      if (!e.suwayomi) add("OTHER", e);
+      e.suwayomi?.categoryIds.forEach((id) => add(`category:${id}`, e));
+      add(e.localOnly ? "LOCAL" : e.status === "REPEATING" ? "CURRENT" : e.status, e);
     }
-    return map;
+    return byTab;
   }, [entries]);
-
-  const unboundInTab = useMemo(() => {
-    return entries.filter((e) => {
-      if (e.binding) return false;
-      if (activeTab === "LOCAL") return e.localOnly;
-      if (e.localOnly) return false;
-      const normalizedStatus = e.status === "REPEATING" ? "CURRENT" : e.status;
-      return normalizedStatus === activeTab;
-    });
-  }, [entries, activeTab]);
+  const inTab = useMemo(() => groups.get(activeTab) ?? [], [groups, activeTab]);
+  const totalWithNew = useMemo(() => inTab.filter((entry) =>
+    (updatesByEntry[entry.id]?.unreadCount ?? entry.suwayomi?.unread ?? 0) > 0
+  ).length, [inTab, updatesByEntry]);
+  const unboundInTab = useMemo(() => inTab.filter((e) => !e.binding), [inTab]);
 
   const quickCounts = useMemo(() => {
-    const inTab = entries.filter((e) => {
-      if (activeTab === "LOCAL") return e.localOnly;
-      if (e.localOnly) return false;
-      const normalizedStatus = e.status === "REPEATING" ? "CURRENT" : e.status;
-      return normalizedStatus === activeTab;
-    });
     return {
       pinned: inTab.filter((e) => e.pinned).length,
       unbound: inTab.filter((e) => !e.binding).length,
       privateCount: inTab.filter((e) => e.privateMode).length,
       adult: inTab.filter((e) => e.isAdult).length,
     };
-  }, [entries, activeTab]);
+  }, [inTab]);
 
   const filtered = useMemo(() => {
     const q = search.trim().toLowerCase();
-    const list = entries.filter((e) => {
-      if (activeTab === "LOCAL") {
-        if (!e.localOnly) return false;
-      } else {
-        if (e.localOnly) return false;
-        const normalizedStatus = e.status === "REPEATING" ? "CURRENT" : e.status;
-        if (normalizedStatus !== activeTab) return false;
-      }
+    const list = inTab.filter((e) => {
       if (quickFilter === "pinned" && !e.pinned) return false;
       if (quickFilter === "unbound" && e.binding) return false;
       if (quickFilter === "private" && !e.privateMode) return false;
       if (quickFilter === "adult" && !e.isAdult) return false;
       if (onlyNewChapters) {
         const upd = updatesByEntry[e.id];
-        if (!upd || upd.unreadCount === 0) return false;
+        if (!(upd?.unreadCount ?? e.suwayomi?.unread)) return false;
       }
       if (
-        customListFilter !== "all" &&
+        !useCategories && customListFilter !== "all" &&
         !e.customLists.includes(customListFilter)
       ) {
         return false;
@@ -329,7 +333,7 @@ export function LibraryView({
 
       if (sortBy === "unread") {
         const unreadOf = (e: LibraryEntry) => {
-          const checked = updatesByEntry[e.id]?.unreadCount;
+          const checked = updatesByEntry[e.id]?.unreadCount ?? e.suwayomi?.unread;
           if (checked !== undefined) return checked;
           if (e.totalChapters && e.totalChapters > e.progress) {
             return e.totalChapters - e.progress;
@@ -353,8 +357,8 @@ export function LibraryView({
       return 0;
     });
   }, [
-    entries,
-    activeTab,
+    inTab,
+    useCategories,
     quickFilter,
     onlyNewChapters,
     customListFilter,
@@ -368,15 +372,19 @@ export function LibraryView({
     setSyncing(true);
     setToast(null);
     try {
-      if (pendingSyncs > 0) {
-        const report = await api.flushAnilistSyncQueue();
-        if (report.flushed > 0) {
-          setToast(`Flushed ${report.flushed} queued update(s) to AniList.`);
-        }
+      const messages: string[] = [];
+      if (remoteConfigured) {
+        const report = await onSyncServer(true);
+        messages.push(`${report.total} server manga · ${report.tracked} linked to AniList`);
+        if (report.pending) messages.push(`${report.pending} AniList updates still pending`);
       }
-      const count = await api.anilistPullLibrary();
-      await onRefresh();
-      setToast(`Synced ${count} AniList manga entries.`);
+      if (account) {
+        if (pendingSyncs > 0 && !settings?.incognitoMode) await api.flushAnilistSyncQueue();
+        const count = await api.anilistPullLibrary();
+        await onRefresh();
+        messages.push(`${count} manga from AniList`);
+      }
+      setToast(messages.join(" · "));
     } catch (err) {
       setToast(`Sync failed: ${err}`);
     } finally {
@@ -397,6 +405,20 @@ export function LibraryView({
         entry.scanlatorPreference
       );
       let idx = chapters.findIndex((c) => c.id === item.chapterId);
+      if (idx < 0) {
+        // The last read scanlation can be a non-primary edition.
+        idx = chapters.findIndex((c) => c.alternatives.some((a) => a.id === item.chapterId));
+        if (idx < 0) {
+          onSelectEntry(entry);
+          return;
+        }
+        const primary = chapters[idx];
+        const edition = primary.alternatives.find((a) => a.id === item.chapterId)!;
+        chapters[idx] = { ...edition, alternatives: [
+          { ...primary, alternatives: [] },
+          ...primary.alternatives.filter((a) => a.id !== item.chapterId),
+        ] };
+      }
       let initialPage: number | undefined = item.completed
         ? 0
         : item.pageIndex;
@@ -404,10 +426,6 @@ export function LibraryView({
       // If the last chapter was completed and a newer chapter exists, jump straight to the next chapter!
       if (item.completed && idx > 0) {
         idx = idx - 1;
-        initialPage = 0;
-      }
-      if (idx < 0) {
-        idx = 0;
         initialPage = 0;
       }
 
@@ -451,7 +469,7 @@ export function LibraryView({
     await api.addLocalLibraryEntry(localTitle.trim());
     setLocalTitle("");
     setShowAddLocal(false);
-    setActiveTab("LOCAL");
+    setActiveTab(useCategories ? "OTHER" : "LOCAL");
     await onRefresh();
   };
 
@@ -518,7 +536,12 @@ export function LibraryView({
               </span>
             )}
           </h1>
-          {!account && (
+          {remoteConfigured && serverLibrary?.connected ? (
+            <span className="text-xs text-muted inline-flex items-center gap-1.5">
+              <CheckCircle2 className="h-3.5 w-3.5 text-success" />
+              AniList via Suwayomi · {serverLibrary.tracked} linked
+            </span>
+          ) : !account && !remoteConfigured && (
             <button
               onClick={onOpenSetup}
               className="text-xs text-accent hover:underline cursor-pointer"
@@ -548,17 +571,17 @@ export function LibraryView({
             )}
           </button>
 
-          {account ? (
+          {account || remoteConfigured ? (
             <button
               onClick={handlePullAndFlush}
-              disabled={syncing}
+              disabled={syncing || syncingServer}
               className="pill-btn inline-flex items-center gap-2 px-4 py-2 bg-accent text-accent-fg !border-accent text-[13px] font-semibold cursor-pointer hover:opacity-92 disabled:opacity-50"
-              title="Pull latest lists & flush offline progress queue to AniList"
+              title={remoteConfigured ? "Sync Suwayomi library, categories and AniList tracking" : "Sync AniList"}
             >
               <RefreshCw
-                className={`h-4 w-4 ${syncing ? "animate-spin" : ""}`}
+                className={`h-4 w-4 ${syncing || syncingServer ? "animate-spin" : ""}`}
               />
-              Sync
+              {syncing || syncingServer ? "Syncing…" : "Sync"}
               {pendingSyncs > 0 && (
                 <span className="inline-flex items-center gap-0.5 ml-0.5 px-1.5 py-0.5 rounded-full bg-window/25 text-[11px] leading-none">
                   <CloudUpload className="h-3 w-3" /> {pendingSyncs}
@@ -730,17 +753,53 @@ export function LibraryView({
       )}
 
       {/* Status Tabs + Sort + Density + Search */}
+      {remoteConfigured && (
+        <div className="flex items-center flex-wrap gap-3 text-xs">
+          <span className="text-muted">Group by</span>
+          <div className="pill-group pill-compact" role="group" aria-label="Library grouping">
+            {["Suwayomi categories", "AniList status"].map((label, index) => {
+              const server = index === 0;
+              return (
+                <button
+                  key={label}
+                  aria-pressed={useCategories === server}
+                  onClick={() => {
+                    setGroupByServer(server);
+                    setOnlyNewChapters(false);
+                    setQuickFilter("all");
+                    setCustomListFilter("all");
+                    try { localStorage.setItem("koosuto:library-group", server ? "server" : "anilist"); }
+                    catch { /* The switch still works without web storage. */ }
+                  }}
+                  className={`pill-btn px-3 py-1.5 font-medium cursor-pointer ${
+                    useCategories === server
+                      ? "bg-accent text-accent-fg !border-accent"
+                      : "bg-surface text-muted hover:text-fg"
+                  }`}
+                >{label}</button>
+              );
+            })}
+          </div>
+          {serverLibrary && (
+            <span className="ml-auto text-muted">
+              {serverLibrary.total} server manga · Last synced {new Date(serverLibrary.syncedAt).toLocaleString()}
+              {serverLibrary.pending > 0 && ` · ${serverLibrary.pending} pending`}
+            </span>
+          )}
+        </div>
+      )}
       <div className="flex flex-wrap items-center justify-between gap-3 border-b border-border/80 pb-3.5">
         <div className="flex flex-wrap items-center gap-2">
           <div className="pill-group flex-wrap">
-            {STATUS_TABS.map((t) => {
+            {tabs.map((t) => {
               const active = activeTab === t.id;
               return (
                 <button
                   key={t.id}
                   onClick={() => {
                     setActiveTab(t.id);
-                    if (t.id !== "CURRENT") setOnlyNewChapters(false);
+                    setQuickFilter("all");
+                    setOnlyNewChapters(false);
                   }}
                   className={`pill-btn px-3.5 py-2 text-[13px] font-medium cursor-pointer ${
                     active
@@ -750,14 +809,14 @@ export function LibraryView({
                 >
                   {t.label}
                   <span className="ml-1.5 opacity-75 tabular-nums">
-                    {counts[t.id] ?? 0}
+                    {groups.get(t.id)?.length ?? 0}
                   </span>
                 </button>
               );
             })}
           </div>
 
-          {activeTab === "CURRENT" && totalWithNew > 0 && (
+          {(remoteConfigured || activeTab === "CURRENT") && (totalWithNew > 0 || onlyNewChapters) && (
             <button
               onClick={() => setOnlyNewChapters((v) => !v)}
               className={`inline-flex items-center gap-1.5 px-3 py-2 rounded-full text-[13px] font-semibold border cursor-pointer transition-colors ${
@@ -765,16 +824,16 @@ export function LibraryView({
                   ? "bg-accent/20 text-accent border-accent/60"
                   : "border-accent/40 text-accent hover:bg-accent/10"
               }`}
-              title="Show only titles with newly released unread chapters"
+              title="Show titles with unread chapters"
             >
               <Sparkles className="h-3.5 w-3.5" />
-              New ({totalWithNew})
+              {remoteConfigured ? "Unread" : "New"} ({totalWithNew})
             </button>
           )}
         </div>
 
         <div className="flex flex-wrap items-center gap-2.5">
-          {customLists.length > 0 && (
+          {!useCategories && customLists.length > 0 && (
             <ThemedSelect
               value={customListFilter}
               onChange={setCustomListFilter}
@@ -927,7 +986,7 @@ export function LibraryView({
       {filtered.length === 0 ? (
         <div className="rounded-xl border border-border/80 bg-surface p-10 text-center space-y-3">
           <div className="text-sm font-medium">
-            {search.trim()
+            {syncingServer && !entries.length ? "Loading your Suwayomi library…" : search.trim()
               ? `No titles matching "${search.trim()}" in this tab`
               : "Nothing here yet"}
           </div>
@@ -1579,8 +1638,7 @@ export function LibraryView({
                 {entry.binding ? "Switch / Migrate Source" : "Match Source"}
               </button>
 
-              {!entry.localOnly && (
-                <>
+              {(!entry.localOnly || entry.suwayomi) && (
                   <button
                     onClick={() => {
                       setContextMenu(null);
@@ -1591,7 +1649,7 @@ export function LibraryView({
                     {entry.privateMode ? (
                       <>
                         <Unlock className="h-3.5 w-3.5 text-success" />
-                        Resume AniList Sync
+                        Resume Progress Sync
                       </>
                     ) : (
                       <>
@@ -1600,7 +1658,8 @@ export function LibraryView({
                       </>
                     )}
                   </button>
-
+              )}
+              {!entry.localOnly && (
                   <div className="border-t border-border/70 pt-1.5 px-2 pb-1 space-y-1.5">
                     <div className="text-[10px] uppercase tracking-wider text-muted font-semibold">
                       Move Status
@@ -1632,7 +1691,6 @@ export function LibraryView({
                       ))}
                     </div>
                   </div>
-                </>
               )}
             </div>
           );

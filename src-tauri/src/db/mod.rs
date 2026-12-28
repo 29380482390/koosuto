@@ -57,7 +57,7 @@ pub struct AppSettings {
     pub engine_mode: String,    // "sidecar" | "remote"
     pub engine_port: u16,
     pub remote_suwayomi_url: String,
-    pub remote_suwayomi_auth_mode: String, // "none" | "basic" | "bearer"
+    pub remote_suwayomi_auth_mode: String, // "none" | "basic" | "bearer" | "ui_login"
     pub remote_suwayomi_username: String,
     pub remote_suwayomi_password: String,
     // FlareSolverr Cloudflare bypass (applied to Suwayomi engine and direct page fetches)
@@ -397,7 +397,7 @@ mod tests {
 
         let db = Database::open(&db_path).expect("open db");
         let health = db.stats().expect("stats");
-        assert_eq!(health.schema_version, 4);
+        assert_eq!(health.schema_version, 5);
 
         let mut cfg = db.get_settings().expect("default settings");
         assert_eq!(cfg.theme_override, "system");

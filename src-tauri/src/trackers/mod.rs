@@ -1,4 +1,5 @@
 pub mod anilist;
+pub mod suwayomi;
 pub mod sync_queue;
 
 use anyhow::Result;
@@ -53,6 +54,8 @@ pub struct LibraryEntry {
     pub anilist_updated_at: Option<i64>,
     pub local_updated_at: String,
     pub binding: Option<SourceBindingInfo>,
+    #[serde(default)]
+    pub suwayomi: Option<suwayomi::Membership>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

@@ -156,6 +156,34 @@ const MIGRATIONS: &[(i64, &str)] = &[(
     ALTER TABLE library_entries ADD COLUMN custom_cover_url TEXT;
     ALTER TABLE chapter_history ADD COLUMN last_page_url TEXT;
     "#,
+), (
+    5,
+    r#"
+    ALTER TABLE library_entries ADD COLUMN suwayomi_only INTEGER NOT NULL DEFAULT 0;
+    ALTER TABLE library_entries ADD COLUMN private_override INTEGER NOT NULL DEFAULT 0;
+    ALTER TABLE source_bindings ADD COLUMN server_scope TEXT;
+    CREATE TABLE suwayomi_libraries (
+        scope TEXT PRIMARY KEY,
+        categories_json TEXT NOT NULL,
+        tracker_id INTEGER,
+        connected INTEGER NOT NULL,
+        synced_at TEXT NOT NULL
+    );
+    CREATE TABLE suwayomi_items (
+        scope TEXT NOT NULL REFERENCES suwayomi_libraries(scope),
+        manga_id INTEGER NOT NULL,
+        entry_id INTEGER NOT NULL REFERENCES library_entries(id) ON DELETE CASCADE,
+        active INTEGER NOT NULL DEFAULT 1,
+        category_ids TEXT NOT NULL,
+        unread INTEGER NOT NULL,
+        record_id INTEGER,
+        anilist_id INTEGER,
+        pending_json TEXT,
+        PRIMARY KEY(scope, manga_id),
+        UNIQUE(scope, entry_id)
+    );
+    CREATE INDEX suwayomi_entry ON suwayomi_items(entry_id);
+    "#,
 )];
 
 pub fn run_migrations(conn: &Connection) -> Result<()> {
@@ -179,13 +207,15 @@ pub fn run_migrations(conn: &Connection) -> Result<()> {
 
     for (version, sql) in MIGRATIONS {
         if *version > current_version {
-            conn.execute_batch(sql)
+            let tx = conn.unchecked_transaction()?;
+            tx.execute_batch(sql)
                 .with_context(|| format!("Failed to apply migration v{version}"))?;
-            conn.execute(
+            tx.execute(
                 "INSERT INTO schema_migrations (version, applied_at) VALUES (?1, ?2)",
                 rusqlite::params![version, chrono::Utc::now().to_rfc3339()],
             )
             .with_context(|| format!("Failed to record migration v{version}"))?;
+            tx.commit()?;
         }
     }
 

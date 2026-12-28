@@ -1,10 +1,12 @@
 pub mod bootstrap;
 pub mod config;
+mod connection;
 
-use crate::db::AppSettings;
+use crate::db::{AppSettings, Database};
 use crate::paths::AppPaths;
 use anyhow::{bail, Context, Result};
-use serde::{Deserialize, Serialize};
+pub(crate) use connection::Connection;
+use serde::Serialize;
 use std::collections::VecDeque;
 use std::process::Stdio;
 use std::sync::Arc;
@@ -30,8 +32,7 @@ struct EngineInner {
     child: Option<Child>,
     state: String,
     mode: String,
-    graphql_url: String,
-    auth_header: Option<String>,
+    connection: Arc<Connection>,
     server_version: Option<String>,
     last_error: Option<String>,
     logs: VecDeque<String>,
@@ -41,14 +42,14 @@ struct EngineInner {
 pub struct EngineManager {
     paths: AppPaths,
     inner: Arc<Mutex<EngineInner>>,
-    http: reqwest::Client,
+    pub(crate) library_sync: Arc<Mutex<()>>,
 }
 
 impl EngineManager {
     pub fn new(paths: AppPaths, settings: &AppSettings) -> Self {
-        let graphql_url = resolve_graphql_url(settings);
-        let auth_header = resolve_auth_header(settings);
-        let initial_state = if settings.engine_mode == "remote" {
+        let mut connection = Connection::new(settings);
+        connection.restore(&paths.root);
+        let initial_state = if settings.engine_mode == "remote" && !connection.requires_login() {
             "remote".to_string()
         } else {
             "stopped".to_string()
@@ -56,20 +57,16 @@ impl EngineManager {
 
         Self {
             paths,
+            library_sync: Arc::default(),
             inner: Arc::new(Mutex::new(EngineInner {
                 child: None,
                 state: initial_state,
                 mode: settings.engine_mode.clone(),
-                graphql_url,
-                auth_header,
+                connection: Arc::new(connection),
                 server_version: None,
                 last_error: None,
                 logs: VecDeque::with_capacity(MAX_LOG_LINES),
             })),
-            http: reqwest::Client::builder()
-                .timeout(std::time::Duration::from_secs(5))
-                .build()
-                .expect("Failed to build HTTP client"),
         }
     }
 
@@ -87,7 +84,7 @@ impl EngineManager {
         EngineStatus {
             state: inner.state.clone(),
             mode: inner.mode.clone(),
-            graphql_url: inner.graphql_url.clone(),
+            graphql_url: inner.connection.url.clone(),
             server_version: inner.server_version.clone(),
             last_error: inner.last_error.clone(),
             assets: bootstrap::inspect_assets(&self.paths),
@@ -98,24 +95,79 @@ impl EngineManager {
         self.inner.lock().await.logs.iter().cloned().collect()
     }
 
-    pub async fn graphql_url(&self) -> String {
-        self.inner.lock().await.graphql_url.clone()
+    pub(crate) async fn connection(&self) -> Arc<Connection> {
+        self.inner.lock().await.connection.clone()
     }
 
-    pub async fn auth_header(&self) -> Option<String> {
-        self.inner.lock().await.auth_header.clone()
-    }
-
-    pub async fn sync_settings(&self, settings: &AppSettings) {
-        let mut inner = self.inner.lock().await;
-        inner.mode = settings.engine_mode.clone();
-        inner.graphql_url = resolve_graphql_url(settings);
-        inner.auth_header = resolve_auth_header(settings);
-        if settings.engine_mode == "remote" && inner.child.is_none() {
-            inner.state = "remote".to_string();
-        } else if settings.engine_mode == "sidecar" && inner.state == "remote" {
-            inner.state = "stopped".to_string();
+    pub async fn login(
+        &self,
+        db: &Database,
+        url: &str,
+        username: &str,
+        password: &str,
+        remember: bool,
+    ) -> Result<AppSettings> {
+        if url.trim().is_empty() {
+            bail!("Enter your Suwayomi server URL.");
         }
+        let configure = |mut settings: AppSettings| {
+            settings.engine_mode = "remote".into();
+            settings.remote_suwayomi_url = url.trim().into();
+            settings.remote_suwayomi_auth_mode = "ui_login".into();
+            settings.remote_suwayomi_username = username.trim().into();
+            settings.remote_suwayomi_password.clear();
+            settings
+        };
+        // Verify a candidate before replacing the working connection or saving anything.
+        let original = self.connection().await;
+        let mut connection = Connection::new(&configure(AppSettings::default()));
+        connection.login(password).await?;
+        let version = connection.about().await?;
+        let mut inner = self.inner.lock().await;
+        if inner.mode != "remote" || !Arc::ptr_eq(&original, &inner.connection) {
+            bail!("Remote server settings changed. Please sign in again.");
+        }
+        let settings = configure(db.get_settings()?);
+        connection.save(&self.paths.root, remember)?;
+        db.save_settings(&settings)?;
+        inner.connection = Arc::new(connection);
+        inner.server_version = Some(version);
+        inner.last_error = None;
+        inner.state = "remote".into();
+        Ok(settings)
+    }
+
+    pub async fn logout(&self, settings: &AppSettings) -> Result<()> {
+        let mut inner = self.inner.lock().await;
+        connection::forget_session(&self.paths.root)?;
+        if settings.engine_mode == "remote" && settings.remote_suwayomi_auth_mode == "ui_login" {
+            inner.connection = Arc::new(Connection::new(settings));
+            inner.state = "stopped".into();
+            inner.server_version = None;
+            inner.last_error = None;
+        }
+        Ok(())
+    }
+
+    pub async fn sync_settings(&self, settings: &AppSettings) -> Result<()> {
+        let mut inner = self.inner.lock().await;
+        let changed = inner.mode != settings.engine_mode || !inner.connection.matches(settings);
+        if !changed {
+            return Ok(());
+        }
+        connection::forget_session(&self.paths.root)?;
+        inner.mode = settings.engine_mode.clone();
+        inner.connection = Arc::new(Connection::new(settings));
+        inner.server_version = None;
+        inner.last_error = None;
+        if inner.connection.requires_login() {
+            inner.state = "stopped".into();
+        } else if settings.engine_mode == "remote" {
+            inner.state = "remote".to_string();
+        } else {
+            inner.state = if inner.child.is_some() { "running" } else { "stopped" }.into();
+        }
+        Ok(())
     }
 
     pub async fn bootstrap(&self, app_handle: &tauri::AppHandle) -> Result<EngineStatus> {
@@ -150,7 +202,7 @@ impl EngineManager {
         settings: &AppSettings,
         app_handle: &tauri::AppHandle,
     ) -> Result<EngineStatus> {
-        self.sync_settings(settings).await;
+        self.sync_settings(settings).await?;
 
         if settings.engine_mode == "remote" {
             return self.health_check(app_handle).await;
@@ -164,6 +216,7 @@ impl EngineManager {
         {
             let inner = self.inner.lock().await;
             if inner.child.is_some() && inner.state == "running" {
+                drop(inner);
                 return Ok(self.status().await);
             }
         }
@@ -242,7 +295,7 @@ impl EngineManager {
         }
 
         // Poll GraphQL health endpoint until Suwayomi is accepting requests (up to 60s)
-        let url = self.graphql_url().await;
+        let connection = self.connection().await;
         for _ in 0..120 {
             {
                 let mut inner = self.inner.lock().await;
@@ -259,7 +312,7 @@ impl EngineManager {
                 }
             }
 
-            if let Ok(version) = self.query_about_server(&url).await {
+            if let Ok(version) = connection.about().await {
                 let mut inner = self.inner.lock().await;
                 inner.state = "running".to_string();
                 inner.server_version = Some(version);
@@ -282,10 +335,15 @@ impl EngineManager {
     }
 
     pub async fn health_check(&self, app_handle: &tauri::AppHandle) -> Result<EngineStatus> {
-        let url = self.graphql_url().await;
-        match self.query_about_server(&url).await {
+        let connection = self.connection().await;
+        let result = connection.about().await;
+        let mut inner = self.inner.lock().await;
+        if !Arc::ptr_eq(&connection, &inner.connection) {
+            drop(inner);
+            return Ok(self.status().await);
+        }
+        match result {
             Ok(version) => {
-                let mut inner = self.inner.lock().await;
                 inner.server_version = Some(version);
                 inner.last_error = None;
                 inner.state = if inner.mode == "remote" {
@@ -295,9 +353,9 @@ impl EngineManager {
                 };
             }
             Err(err) => {
-                let mut inner = self.inner.lock().await;
+                inner.server_version = None;
                 inner.last_error = Some(err.to_string());
-                if inner.child.is_none() {
+                if inner.mode == "remote" || inner.child.is_none() {
                     inner.state = if inner.mode == "remote" {
                         "error".to_string()
                     } else {
@@ -306,6 +364,7 @@ impl EngineManager {
                 }
             }
         }
+        drop(inner);
         let st = self.status().await;
         self.emit_status(app_handle).await;
         Ok(st)
@@ -331,45 +390,13 @@ impl EngineManager {
         Ok(self.status().await)
     }
 
-    async fn query_about_server(&self, url: &str) -> Result<String> {
-        #[derive(Deserialize)]
-        struct GqlResp {
-            data: Option<AboutData>,
-        }
-        #[derive(Deserialize)]
-        struct AboutData {
-            #[serde(rename = "aboutServer")]
-            about_server: AboutServer,
-        }
-        #[derive(Deserialize)]
-        struct AboutServer {
-            name: String,
-            version: String,
-        }
-
-        let mut req = self.http.post(url).json(&serde_json::json!({
-            "query": "{ aboutServer { name version } }"
-        }));
-        if let Some(auth) = self.auth_header().await {
-            req = req.header("Authorization", auth);
-        }
-        let resp = req.send().await?.error_for_status()?;
-
-        let parsed: GqlResp = resp.json().await?;
-        if let Some(data) = parsed.data {
-            Ok(format!("{} {}", data.about_server.name, data.about_server.version))
-        } else {
-            bail!("Unexpected GraphQL response from Suwayomi")
-        }
-    }
-
     async fn emit_status(&self, app_handle: &tauri::AppHandle) {
         let st = self.status().await;
         let _ = app_handle.emit("engine://status", st);
     }
 }
 
-fn resolve_graphql_url(settings: &AppSettings) -> String {
+pub(crate) fn resolve_graphql_url(settings: &AppSettings) -> String {
     if settings.engine_mode == "remote" && !settings.remote_suwayomi_url.trim().is_empty() {
         let base = settings.remote_suwayomi_url.trim().trim_end_matches('/');
         if base.ends_with("/api/graphql") {
