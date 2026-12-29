@@ -1,4 +1,5 @@
 use crate::db::{AppSettings, Database};
+use crate::engine::EngineManager;
 use crate::flaresolverr::{
     is_valid_image_response, looks_like_cloudflare_challenge, Clearance, FlareSolverrClient,
     BROWSER_USER_AGENT,
@@ -49,6 +50,7 @@ pub struct CacheManager {
     db: Database,
     http: reqwest::Client,
     flaresolverr: FlareSolverrClient,
+    engine: Option<EngineManager>,
 }
 
 impl CacheManager {
@@ -57,6 +59,7 @@ impl CacheManager {
         downloads_dir: PathBuf,
         db: Database,
         flaresolverr: FlareSolverrClient,
+        engine: Option<EngineManager>,
     ) -> Self {
         Self {
             cache_dir,
@@ -68,6 +71,7 @@ impl CacheManager {
                 .build()
                 .expect("Failed to create cache HTTP client"),
             flaresolverr,
+            engine,
         }
     }
 
@@ -78,7 +82,21 @@ impl CacheManager {
         library_entry_id: Option<i64>,
         chapter_id: Option<&str>,
     ) -> Result<(Vec<u8>, &'static str)> {
-        let key = hash_key(url);
+        let parsed = Url::parse(url).context("Invalid page image URL")?;
+        let connection = match &self.engine {
+            Some(engine) => Some(engine.connection().await),
+            None => None,
+        };
+        let protected = connection
+            .as_ref()
+            .and_then(|c| c.media_scope(&parsed).map(|scope| (c, scope)));
+        let key = match protected {
+            Some((connection, _)) if connection.requires_login() => {
+                bail!("Sign in to Suwayomi to access this image.");
+            }
+            Some((_, scope)) => hash_key(&format!("{scope}\0{url}")),
+            None => hash_key(url),
+        };
         let rel_path = format!("{}/{}.bin", &key[..2], key);
         let full_path = self.cache_dir.join(&rel_path);
         let now = chrono::Utc::now().to_rfc3339();
@@ -97,7 +115,18 @@ impl CacheManager {
             }
         }
 
-        let bytes = self.fetch_remote_page(url).await?;
+        let bytes = if let Some((connection, _)) = protected {
+            let resp = connection.media(&parsed).await?.error_for_status()?;
+            let status = resp.status().as_u16();
+            let headers = resp.headers().clone();
+            let bytes = resp.bytes().await?.to_vec();
+            if !is_valid_image_response(status, &headers, &bytes) {
+                bail!("Expected a Suwayomi image (HTTP {status})");
+            }
+            bytes
+        } else {
+            self.fetch_remote_page(url, &parsed).await?
+        };
         let mime = sniff_image_mime(&bytes);
 
         if let Some(parent) = full_path.parent() {
@@ -127,15 +156,14 @@ impl CacheManager {
 
     /// Fetch a remote page image, transparently solving Cloudflare challenges with FlareSolverr
     /// when enabled. Direct requests are always attempted first so non-protected hosts stay fast.
-    async fn fetch_remote_page(&self, url: &str) -> Result<Vec<u8>> {
-        let parsed = Url::parse(url).with_context(|| format!("Invalid page image URL: {url}"))?;
+    async fn fetch_remote_page(&self, url: &str, parsed: &Url) -> Result<Vec<u8>> {
         let cf_enabled = self.flaresolverr.is_enabled().await;
 
         // Fast path: reuse a cached FlareSolverr clearance for this host if we already solved it.
         if cf_enabled {
             if let Some(clearance) = self.flaresolverr.cached_clearance(url).await {
                 if let Ok((status, headers, body)) =
-                    self.http_get_with_clearance(url, &parsed, &clearance).await
+                    self.http_get_with_clearance(url, parsed, &clearance).await
                 {
                     if is_valid_image_response(status, &headers, &body) {
                         return Ok(body);
@@ -167,7 +195,7 @@ impl CacheManager {
         // Ask FlareSolverr to solve the challenge and return clearance cookies + browser UA.
         let clearance = self.flaresolverr.ensure_clearance(url).await?;
         let (status, headers, body) = self
-            .http_get_with_clearance(url, &parsed, &clearance)
+            .http_get_with_clearance(url, parsed, &clearance)
             .await?;
         if is_valid_image_response(status, &headers, &body) {
             return Ok(body);
@@ -176,7 +204,7 @@ impl CacheManager {
         // Clearance may have been stale/rejected: force one fresh solve and retry.
         self.flaresolverr.invalidate_clearance(url).await;
         let fresh = self.flaresolverr.ensure_clearance(url).await?;
-        let (status, headers, body) = self.http_get_with_clearance(url, &parsed, &fresh).await?;
+        let (status, headers, body) = self.http_get_with_clearance(url, parsed, &fresh).await?;
         if is_valid_image_response(status, &headers, &body) {
             return Ok(body);
         }
@@ -530,20 +558,16 @@ pub fn sniff_image_mime(bytes: &[u8]) -> &'static str {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::flaresolverr::{FlareSolverrClient, FlareSolverrConfig};
+pub(crate) mod test_http {
     use std::collections::HashMap;
-    use std::sync::atomic::{AtomicUsize, Ordering};
-    use std::sync::Arc;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
-    use tokio::net::{TcpListener, TcpStream};
+    use tokio::net::TcpStream;
 
     fn find_header_end(buf: &[u8]) -> Option<usize> {
         buf.windows(4).position(|w| w == b"\r\n\r\n").map(|p| p + 4)
     }
 
-    async fn read_request(stream: &mut TcpStream) -> (String, HashMap<String, String>, Vec<u8>) {
+    pub async fn read_request(stream: &mut TcpStream) -> (String, HashMap<String, String>, Vec<u8>) {
         let mut buf = Vec::new();
         let mut tmp = [0u8; 2048];
         let header_end = loop {
@@ -580,7 +604,7 @@ mod tests {
         (request_line, headers, body)
     }
 
-    async fn write_response(
+    pub async fn write_response(
         stream: &mut TcpStream,
         status_line: &str,
         headers: &[(&str, &str)],
@@ -598,6 +622,16 @@ mod tests {
         let _ = stream.write_all(body).await;
         let _ = stream.flush().await;
     }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use super::test_http::{read_request, write_response};
+    use crate::flaresolverr::{FlareSolverrClient, FlareSolverrConfig};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+    use tokio::net::TcpListener;
 
     #[tokio::test]
     async fn bypasses_cloudflare_via_flaresolverr_and_reuses_clearance() {
@@ -729,6 +763,7 @@ mod tests {
             dir.join("downloads"),
             db,
             flare,
+            None,
         );
 
         let url1 = format!("http://127.0.0.1:{}/page1.png", image_addr.port());

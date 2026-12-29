@@ -58,11 +58,46 @@ Koosuto/
 
 ## Quick Start
 
-### Run Prebuilt Portable Binaries
-1. Download the latest archive for **Linux** or **Windows** from [Releases](https://github.com/29380482390/koosuto/releases).
-2. Extract anywhere and launch `koosuto` (Linux) or `koosuto.exe` (Windows).
-3. Follow the 3-step Setup Wizard to sign in to AniList and add your preferred extension repository.
-4. *(Optional)* Open **Settings → Updates & Backups** and click **Add to Apps / Add to Start Menu** to register a portable shortcut in your OS launcher.
+1. Download the latest portable archive for **Linux** or **Windows** from [Releases](https://github.com/29380482390/koosuto/releases).
+2. Extract it anywhere and launch `koosuto` (Linux) or `koosuto.exe` (Windows).
+3. Pick the setup path that matches your setup below:
+
+### Scenario A — No Suwayomi Server (Standalone / Local Sidecar)
+
+Best if you want Koosuto to work out of the box on a single machine without hosting a server.
+
+1. In the **Setup Wizard**:
+   - *(Optional)* Sign in to **AniList** to import your lists, progress, scores, and custom lists — or click **Skip for now** to track locally.
+   - Keep **Engine Mode** on **Local Sidecar** (default). Koosuto automatically downloads and manages a portable JRE + Suwayomi-Server inside `./data/engine/`.
+   - Add your preferred Mihon/Keiyoushi `index.pb` extension repository and install the sources you want.
+2. Open **Library** (or press `Ctrl+K` to search extensions), open a title, and click **Match Source** (or paste a manga URL) to bind a source and start reading.
+3. Progress syncs automatically to AniList when signed in (with offline queuing in SQLite). Use per-manga **Private Mode** or global **Incognito** to pause syncing.
+
+### Scenario B — Existing Remote Suwayomi Server
+
+Best if you already run a Suwayomi server (on a NAS, home server, VPS, or another PC) and want to read your existing library from Koosuto.
+
+1. In the **Setup Wizard**, click **Skip for now** on the AniList step. *(No separate AniList login is required — only sign in directly to AniList if you want AniList custom lists or want direct AniList writes to take precedence.)*
+2. Open **Settings → Engine & Storage**, switch **Engine Mode** to **Remote Server**, and enter your server URL. Use **HTTPS**, especially outside a trusted local network.
+3. Choose your server's authentication mode:
+   - **UI Login** *(recommended when the server uses `server.authMode = "ui_login"`)*: enter your Suwayomi username and password and click **Sign in**. Access tokens refresh automatically and your password is never saved. By default, the session ends when Koosuto closes; **Stay signed in** is opt-in and saves an unencrypted refresh token in `data/suwayomi-session.json` (only enable on a trusted device). **Sign out** removes the local session.
+   - **None**, **Basic Auth**, or **Bearer Token**: enter credentials if needed and click **Save & Test**.
+4. Koosuto imports your remote library automatically after connecting:
+   - Use **Library → Group by** to switch between **Suwayomi categories** (including the default category) and **AniList status** (untracked titles appear under **Local / Untracked**).
+   - Click **Sync** to refresh the library and retry any pending tracker edits. Your last successful import stays cached locally for offline browsing, including after sign-out.
+   - If AniList is linked on your Suwayomi server, Koosuto reads existing tracking records and sends progress, status, and score updates through Suwayomi. Reading also saves page position and chapter completion back to the server (unless **Private Mode** or **Incognito** is enabled).
+   - Server library membership and category assignments are imported from Suwayomi — manage them on the server.
+
+### Scenario C — Local `.cbz` / Image Folders Only (Offline)
+
+Best if you already have manga files on disk and do not need extensions or a server.
+
+1. Place `.cbz` archives or folders of images inside `./data/local/` next to the Koosuto binary.
+2. Skip AniList and remote server setup, open **Library**, and start reading — no JRE, Suwayomi server, or internet connection required.
+
+### Optional: OS Launcher Shortcut
+
+Open **Settings → Updates & Backups** and click **Add to Apps / Add to Start Menu** to register a portable shortcut in your OS launcher.
 
 ### Build from Source
 

@@ -27,7 +27,7 @@ use crate::trackers::anilist::{
     await_localhost_oauth_token, AniListClient, AniListMangaStats, AniListMediaDetails,
     ANILIST_OAUTH_REDIRECT_URI, ANILIST_PIN_REDIRECT_URI,
 };
-use crate::trackers::sync_queue;
+use crate::trackers::{suwayomi, sync_queue};
 use crate::trackers::{
     AniListSearchHit, LibraryEntry, QueueFlushReport, SourceBindingInfo, SyncOutcome,
     TrackerAccount, TrackerProgressMutation, TrackerProvider,
@@ -88,8 +88,11 @@ pub fn get_settings(state: State<'_, AppState>) -> Result<AppSettings, String> {
 pub async fn update_settings(
     app: AppHandle,
     state: State<'_, AppState>,
-    settings: AppSettings,
+    mut settings: AppSettings,
 ) -> Result<AppSettings, String> {
+    if settings.remote_suwayomi_auth_mode == "ui_login" {
+        settings.remote_suwayomi_password.clear();
+    }
     state
         .db
         .save_settings(&settings)
@@ -97,7 +100,11 @@ pub async fn update_settings(
     if !settings.discord_rpc_enabled || settings.incognito_mode {
         state.discord_rpc.clear_and_disconnect();
     }
-    state.engine.sync_settings(&settings).await;
+    state
+        .engine
+        .sync_settings(&settings)
+        .await
+        .map_err(|e| e.to_string())?;
 
     // Start or reuse FlareSolverr (bundled copy included) and pick up its effective URL.
     let flare_status = state.flare_manager.ensure_started(&settings).await;
@@ -110,7 +117,7 @@ pub async fn update_settings(
 
     // Live-apply Cloudflare bypass settings when the Suwayomi engine is already running.
     let engine_status = state.engine.status().await;
-    if engine_status.state == "running" || engine_status.state == "remote" {
+    if engine_status.state == "running" {
         let _ = state
             .suwayomi
             .apply_flaresolverr_settings(&effective_settings)
@@ -182,6 +189,9 @@ pub async fn start_engine(
         .map_err(|e| e.to_string())?;
 
     // Auto-apply saved extension repos to Suwayomi once healthy
+    if settings.engine_mode == "remote" {
+        return Ok(status);
+    }
     if !settings.extension_repos.is_empty() {
         let _ = state
             .suwayomi
@@ -260,6 +270,36 @@ pub async fn stop_engine(
 }
 
 #[tauri::command]
+pub async fn suwayomi_login(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    url: String,
+    username: String,
+    password: String,
+    remember: bool,
+) -> Result<AppSettings, String> {
+    let settings = state
+        .engine
+        .login(&state.db, &url, &username, &password, remember)
+        .await
+        .map_err(|e| e.to_string())?;
+    let _ = app.emit("engine://status", state.engine.status().await);
+    Ok(settings)
+}
+
+#[tauri::command]
+pub async fn suwayomi_logout(
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<EngineStatus, String> {
+    let settings = state.db.get_settings().map_err(|e| e.to_string())?;
+    state.engine.logout(&settings).await.map_err(|e| e.to_string())?;
+    let status = state.engine.status().await;
+    let _ = app.emit("engine://status", &status);
+    Ok(status)
+}
+
+#[tauri::command]
 pub async fn check_engine_health(
     app: AppHandle,
     state: State<'_, AppState>,
@@ -278,6 +318,9 @@ pub async fn quick_setup_extensions(
     state: State<'_, AppState>,
 ) -> Result<Vec<ExtensionInfo>, String> {
     let mut settings = state.db.get_settings().map_err(|e| e.to_string())?;
+    if settings.engine_mode == "remote" {
+        return state.suwayomi.list_extensions().await.map_err(|e| e.to_string());
+    }
 
     let st = state.engine.status().await;
     let needs_flare = settings.flaresolverr_enabled
@@ -444,6 +487,19 @@ pub async fn anilist_pull_library(state: State<'_, AppState>) -> Result<usize, S
 }
 
 #[tauri::command]
+pub fn get_suwayomi_library(state: State<'_, AppState>) -> Result<Option<suwayomi::LibraryInfo>, String> {
+    suwayomi::info(&state.db).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub async fn sync_suwayomi_library(state: State<'_, AppState>, retry: bool) -> Result<suwayomi::LibraryInfo, String> {
+    if retry {
+        let _ = suwayomi::retry_pending(&state.db, &state.engine).await;
+    }
+    suwayomi::pull(&state.db, &state.engine).await.map_err(|e| e.to_string())
+}
+
+#[tauri::command]
 pub fn get_library_entries(state: State<'_, AppState>) -> Result<Vec<LibraryEntry>, String> {
     sync_queue::list_library_entries(&state.db).map_err(|e| e.to_string())
 }
@@ -463,6 +519,7 @@ pub async fn update_entry_progress(
         entry_id,
         progress,
         status,
+        Some(&state.engine),
     )
     .await
     .map_err(|e| e.to_string())?;
@@ -504,6 +561,9 @@ pub async fn update_entry_progress(
 pub async fn flush_anilist_sync_queue(
     state: State<'_, AppState>,
 ) -> Result<QueueFlushReport, String> {
+    if state.db.get_settings().map_err(|e| e.to_string())?.incognito_mode {
+        return Err("AniList sync is paused in incognito mode.".into());
+    }
     sync_queue::flush_sync_queue(&state.db, &state.anilist)
         .await
         .map_err(|e| e.to_string())
@@ -843,7 +903,7 @@ pub async fn update_entry_metadata(
     score: Option<f64>,
 ) -> Result<SyncOutcome, String> {
     let settings = state.db.get_settings().map_err(|e| e.to_string())?;
-    sync_queue::update_entry_metadata(&state.db, &state.anilist, &settings, entry_id, status, score)
+    sync_queue::update_entry_metadata(&state.db, &state.anilist, &settings, entry_id, status, score, Some(&state.engine))
         .await
         .map_err(|e| e.to_string())
 }
@@ -1085,16 +1145,18 @@ pub async fn fetch_manga_chapters(
     provider_type: Option<String>,
     known_total: Option<i32>,
     preferred_scanlator: Option<String>,
+    force_refresh: Option<bool>,
 ) -> Result<Vec<NormalizedChapter>, String> {
+    let refresh = force_refresh.unwrap_or(false) || state.engine.status().await.mode != "remote";
     let raw = match provider_type.as_deref() {
         Some(pt) => state
             .composite
-            .fetch_chapters_for_provider(pt, &manga_id, true)
+            .fetch_chapters_for_provider(pt, &manga_id, refresh)
             .await
             .map_err(|e| e.to_string())?,
         None => state
             .composite
-            .fetch_chapters(&manga_id, true)
+            .fetch_chapters(&manga_id, refresh)
             .await
             .map_err(|e| e.to_string())?,
     };
@@ -1258,11 +1320,7 @@ pub async fn fetch_chapter_pages(
         .await
         .map_err(|e| e.to_string())?;
 
-    let base = if cfg!(target_os = "windows") {
-        "http://koosuto-media.localhost"
-    } else {
-        "koosuto-media://localhost"
-    };
+    let base = crate::MEDIA_BASE;
 
     let mut urls = Vec::with_capacity(raw_pages.len());
     for raw in raw_pages {
@@ -1298,7 +1356,7 @@ pub async fn fetch_chapter_pages(
 
 #[tauri::command]
 #[allow(clippy::too_many_arguments)]
-pub fn record_chapter_read_progress(
+pub async fn record_chapter_read_progress(
     state: State<'_, AppState>,
     entry_id: i64,
     source_id: String,
@@ -1404,7 +1462,8 @@ pub fn record_chapter_read_progress(
         }
     }
 
-    Ok(())
+    suwayomi::save_page(&state.db, &state.engine, entry_id, &source_id, &chapter_id, page_index, completed)
+        .await.map_err(|e| e.to_string())
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -1435,6 +1494,7 @@ pub fn get_continue_reading(
     limit: Option<usize>,
 ) -> Result<Vec<ContinueReadingItem>, String> {
     let max_items = limit.unwrap_or(6) as i64;
+    let scope = suwayomi::scope(&state.db.get_settings().map_err(|e| e.to_string())?);
     state
         .db
         .with_conn(|conn| {
@@ -1469,12 +1529,15 @@ pub fn get_continue_reading(
                 INNER JOIN library_entries e ON e.id = h.library_entry_id
                 LEFT JOIN source_bindings b ON b.library_entry_id = e.id
                 WHERE b.manga_id IS NOT NULL
+                  AND (b.server_scope IS NULL OR b.server_scope=?2)
+                  AND (e.suwayomi_only=0 OR EXISTS (SELECT 1 FROM suwayomi_items s
+                       WHERE s.scope=?2 AND s.entry_id=e.id AND s.active=1))
                 ORDER BY h.read_at DESC
                 LIMIT ?1
                 "#,
             )?;
 
-            let rows = stmt.query_map(rusqlite::params![max_items], |r| {
+            let rows = stmt.query_map(rusqlite::params![max_items, scope], |r| {
                 Ok(ContinueReadingItem {
                     entry_id: r.get(0)?,
                     title_romaji: r.get(1)?,
@@ -1506,6 +1569,7 @@ pub fn get_reading_history(
     state: State<'_, AppState>,
     limit: Option<usize>,
 ) -> Result<Vec<ContinueReadingItem>, String> {
+    let scope = suwayomi::scope(&state.db.get_settings().map_err(|e| e.to_string())?);
     let max_items = limit.unwrap_or(100) as i64;
     state
         .db
@@ -1533,12 +1597,15 @@ pub fn get_reading_history(
                 FROM chapter_history h
                 INNER JOIN library_entries e ON e.id = h.library_entry_id
                 LEFT JOIN source_bindings b ON b.library_entry_id = e.id
+                WHERE (b.server_scope IS NULL OR b.server_scope=?2)
+                  AND (e.suwayomi_only=0 OR EXISTS (SELECT 1 FROM suwayomi_items s
+                       WHERE s.scope=?2 AND s.entry_id=e.id AND s.active=1))
                 ORDER BY h.read_at DESC
                 LIMIT ?1
                 "#,
             )?;
 
-            let rows = stmt.query_map(rusqlite::params![max_items], |r| {
+            let rows = stmt.query_map(rusqlite::params![max_items, scope], |r| {
                 Ok(ContinueReadingItem {
                     entry_id: r.get(0)?,
                     title_romaji: r.get(1)?,
@@ -2440,6 +2507,7 @@ pub async fn batch_update_library_entries(
                 id,
                 Some(st.clone()),
                 None,
+                Some(&state.engine),
             )
             .await;
         }

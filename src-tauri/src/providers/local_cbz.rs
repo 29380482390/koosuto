@@ -109,6 +109,8 @@ impl LocalCbzProvider {
                     url: path.to_string_lossy().to_string(),
                     page_count,
                     is_downloaded: true,
+                    is_read: false,
+                    last_page_read: 0,
                 });
             } else if path.is_dir() {
                 let imgs = list_dir_images(&path)?;
@@ -124,6 +126,8 @@ impl LocalCbzProvider {
                         url: path.to_string_lossy().to_string(),
                         page_count: Some(imgs.len() as i32),
                         is_downloaded: true,
+                        is_read: false,
+                        last_page_read: 0,
                     });
                 }
             } else if is_image_file(&path) {
@@ -148,6 +152,8 @@ impl LocalCbzProvider {
                 url: series_dir.to_string_lossy().to_string(),
                 page_count: Some(direct_images.len() as i32),
                 is_downloaded: true,
+                is_read: false,
+                last_page_read: 0,
             });
         }
 
@@ -396,6 +402,8 @@ impl SourceProvider for LocalCbzProvider {
                 url: manga_id.to_string(),
                 page_count,
                 is_downloaded: true,
+                is_read: false,
+                last_page_read: 0,
             }])
         } else {
             Ok(Vec::new())

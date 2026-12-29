@@ -214,6 +214,8 @@ export function MangaReaderView({
     session.initialPage ?? null
   );
   const historyTimerRef = useRef<number | null>(null);
+  const loadedChapter = useRef<string | null>(null);
+  const highestProgress = useRef(session.entry?.progress ?? 0);
 
   const hudVisible =
     hudPinned || edgeHover || showSettings || showBookmarks || showFilmstrip;
@@ -266,6 +268,7 @@ export function MangaReaderView({
   useEffect(() => {
     if (!chapter) return;
     let active = true;
+    loadedChapter.current = null;
     setLoading(true);
     setError(null);
     setPages([]);
@@ -287,7 +290,7 @@ export function MangaReaderView({
           .catch(() => null);
         if (saved && saved > 0) return saved;
       }
-      return 0;
+      return chapter.isRead ? 0 : chapter.lastPageRead ?? 0;
     };
 
     Promise.all([
@@ -304,6 +307,7 @@ export function MangaReaderView({
           Math.max(0, urls.length - 1),
           Math.max(0, resumeIdx)
         );
+        loadedChapter.current = chapter.id;
         setPages(urls);
         setCurrentPage(clamped);
         setLoading(false);
@@ -696,7 +700,7 @@ export function MangaReaderView({
 
   // Debounced exact page progress persistence + AniList auto-sync on threshold
   useEffect(() => {
-    if (!chapter || pages.length === 0 || !session.entry) return;
+    if (!chapter || loadedChapter.current !== chapter.id || pages.length === 0 || !session.entry) return;
     const entry = session.entry;
     const pct = ((currentPage + 1) / pages.length) * 100;
     const reachedThreshold =
@@ -729,7 +733,8 @@ export function MangaReaderView({
           ? Math.floor(chapter.chapterNumber)
           : null;
 
-      if (targetInt !== null && targetInt > entry.progress) {
+      if (targetInt !== null && targetInt > highestProgress.current) {
+        highestProgress.current = targetInt;
         api
           .updateEntryProgress(entry.id, targetInt)
           .then((res) => {

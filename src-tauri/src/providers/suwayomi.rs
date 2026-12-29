@@ -2,7 +2,7 @@ use crate::db::AppSettings;
 use crate::engine::EngineManager;
 use crate::flaresolverr::normalize_base_url;
 use crate::providers::{PagedMangaList, RemoteChapter, RemoteManga, SourceInfo, SourceProvider};
-use anyhow::{bail, Context, Result};
+use anyhow::{Context, Result};
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 use std::time::Duration;
@@ -43,37 +43,19 @@ pub struct ExtensionInfo {
 #[derive(Clone)]
 pub struct SuwayomiProvider {
     engine: EngineManager,
-    http: reqwest::Client,
 }
 
 impl SuwayomiProvider {
     pub fn new(engine: EngineManager) -> Self {
-        Self {
-            engine,
-            http: reqwest::Client::builder()
-                .timeout(std::time::Duration::from_secs(45))
-                .build()
-                .expect("Failed to create Suwayomi HTTP client"),
-        }
+        Self { engine }
     }
 
     async fn base_origin(&self) -> String {
-        let gql = self.engine.graphql_url().await;
-        gql.trim_end_matches("/api/graphql").to_string()
+        self.engine.connection().await.url.trim_end_matches("/api/graphql").to_string()
     }
 
     async fn resolve_asset_url(&self, maybe_rel: Option<String>) -> Option<String> {
-        let raw = maybe_rel?;
-        if raw.starts_with("http://") || raw.starts_with("https://") {
-            Some(raw)
-        } else {
-            let origin = self.base_origin().await;
-            if raw.starts_with('/') {
-                Some(format!("{origin}{raw}"))
-            } else {
-                Some(format!("{origin}/{raw}"))
-            }
-        }
+        self.engine.connection().await.asset_url(&maybe_rel?)
     }
 
     async fn graphql<T: for<'de> Deserialize<'de>>(
@@ -91,49 +73,7 @@ impl SuwayomiProvider {
         variables: serde_json::Value,
         timeout: Duration,
     ) -> Result<T> {
-        let url = self.engine.graphql_url().await;
-        let mut req = self
-            .http
-            .post(&url)
-            .timeout(timeout)
-            .json(&serde_json::json!({
-                "query": query,
-                "variables": variables,
-            }));
-        if let Some(auth) = self.engine.auth_header().await {
-            req = req.header("Authorization", auth);
-        }
-        let resp = req
-            .send()
-            .await
-            .with_context(|| format!("Could not reach Suwayomi GraphQL at {url}"))?;
-
-        let status = resp.status();
-        let body: serde_json::Value = resp
-            .json()
-            .await
-            .context("Failed to decode Suwayomi GraphQL JSON")?;
-
-        if let Some(errors) = body.get("errors").and_then(|e| e.as_array()) {
-            if !errors.is_empty() {
-                let msg = errors
-                    .iter()
-                    .filter_map(|e| e.get("message").and_then(|m| m.as_str()))
-                    .collect::<Vec<_>>()
-                    .join("; ");
-                bail!("Suwayomi GraphQL error ({status}): {msg}");
-            }
-        }
-
-        if !status.is_success() {
-            bail!("Suwayomi GraphQL returned HTTP {status}");
-        }
-
-        let data = body
-            .get("data")
-            .cloned()
-            .context("Suwayomi GraphQL response missing 'data'")?;
-        serde_json::from_value(data).context("Failed to deserialize Suwayomi GraphQL response")
+        self.engine.connection().await.graphql(query, variables, timeout).await
     }
 
     pub async fn get_extension_repos(&self) -> Result<Vec<String>> {
@@ -634,7 +574,19 @@ impl SourceProvider for SuwayomiProvider {
             .await
     }
 
-    async fn fetch_chapters(&self, manga_id: &str, _force_refresh: bool) -> Result<Vec<RemoteChapter>> {
+    async fn fetch_chapters(&self, manga_id: &str, force_refresh: bool) -> Result<Vec<RemoteChapter>> {
+        #[derive(Deserialize)]
+        struct Cached {
+            manga: Manga,
+        }
+        #[derive(Deserialize)]
+        struct Manga {
+            chapters: Chapters,
+        }
+        #[derive(Deserialize)]
+        struct Chapters {
+            nodes: Vec<RawChapter>,
+        }
         #[derive(Deserialize)]
         struct Resp {
             #[serde(rename = "fetchChapters")]
@@ -660,38 +612,35 @@ impl SourceProvider for SuwayomiProvider {
             page_count: Option<i32>,
             #[serde(rename = "isDownloaded")]
             is_downloaded: bool,
+            #[serde(rename = "isRead")]
+            is_read: bool,
+            #[serde(rename = "lastPageRead")]
+            last_page_read: i32,
         }
 
         let numeric_id: i64 = manga_id
             .parse()
             .with_context(|| format!("Invalid Suwayomi mangaId: {manga_id}"))?;
 
-        let resp: Resp = self
-            .graphql(
-                r#"
-                mutation ($mangaId: Int!) {
-                  fetchChapters(input: { mangaId: $mangaId }) {
-                    chapters {
-                      id
-                      mangaId
-                      name
-                      chapterNumber
-                      scanlator
-                      uploadDate
-                      url
-                      pageCount
-                      isDownloaded
-                    }
-                  }
-                }
-                "#,
-                serde_json::json!({ "mangaId": numeric_id }),
-            )
-            .await?;
-
-        Ok(resp
-            .result
-            .chapters
+        let variables = serde_json::json!({ "mangaId": numeric_id });
+        let mut chapters = Vec::new();
+        if !force_refresh {
+            let cached: Cached = self.graphql(
+                "query ($mangaId: Int!) { manga(id:$mangaId) { chapters { nodes {
+                    id mangaId name chapterNumber scanlator uploadDate url pageCount isDownloaded isRead lastPageRead
+                } } } }", variables.clone()
+            ).await?;
+            chapters = cached.manga.chapters.nodes;
+        }
+        if chapters.is_empty() {
+            let resp: Resp = self.graphql(
+                "mutation ($mangaId: Int!) { fetchChapters(input:{mangaId:$mangaId}) { chapters {
+                    id mangaId name chapterNumber scanlator uploadDate url pageCount isDownloaded isRead lastPageRead
+                } } }", variables
+            ).await?;
+            chapters = resp.result.chapters;
+        }
+        Ok(chapters
             .into_iter()
             .map(|c| RemoteChapter {
                 id: c.id.to_string(),
@@ -703,6 +652,8 @@ impl SourceProvider for SuwayomiProvider {
                 url: c.url,
                 page_count: c.page_count,
                 is_downloaded: c.is_downloaded,
+                is_read: c.is_read,
+                last_page_read: c.last_page_read,
             })
             .collect())
     }

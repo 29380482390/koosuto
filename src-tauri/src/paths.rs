@@ -58,6 +58,10 @@ impl AppPaths {
             (true, portable_root)
         };
 
+        Self::at_root(root, portable)
+    }
+
+    pub(crate) fn at_root(root: PathBuf, portable: bool) -> Result<Self> {
         let engine_dir = root.join("engine");
         let jre_dir = engine_dir.join(format!(
             "jre-{}-{}",

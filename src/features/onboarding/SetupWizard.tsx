@@ -159,11 +159,12 @@ export function SetupWizard({
       {step === 1 && (
         <div className="rounded-lg border border-border bg-surface p-5 space-y-4">
           <div className="space-y-1">
-            <h2 className="text-base font-semibold">Connect AniList</h2>
+            <h2 className="text-base font-semibold">Connect AniList (optional)</h2>
             <p className="text-xs text-muted">
-              Uses AniList Implicit Grant OAuth2 (no client secret needed; tokens
-              stay valid for 1 year). Imports Reading, Planning, Paused,
-              Completed, Dropped, and Custom Lists immediately.
+              Using a remote Suwayomi server? Choose “Skip for now” and connect under
+              Settings → Engine &amp; Storage. Your library, categories and any existing
+              AniList tracking will load from the server. A direct AniList login also
+              imports your custom lists.
             </p>
           </div>
 

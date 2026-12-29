@@ -294,7 +294,7 @@ export interface AppSettings {
   engineMode: "sidecar" | "remote";
   enginePort: number;
   remoteSuwayomiUrl: string;
-  remoteSuwayomiAuthMode?: "none" | "basic" | "bearer";
+  remoteSuwayomiAuthMode?: "none" | "basic" | "bearer" | "ui_login";
   remoteSuwayomiUsername?: string;
   remoteSuwayomiPassword?: string;
   flaresolverrEnabled: boolean;
@@ -451,7 +451,17 @@ export interface SourceBindingInfo {
   boundAt: string;
 }
 
+export interface SuwayomiLibrary {
+  categories: { id: number; name: string; order: number; isDefaultCategory: boolean }[];
+  connected: boolean;
+  total: number;
+  tracked: number;
+  pending: number;
+  syncedAt: string;
+}
+
 export interface LibraryEntry {
+  suwayomi?: { categoryIds: number[]; unread: number; tracked: boolean } | null;
   id: number;
   anilistId: number | null;
   localOnly: boolean;
@@ -554,6 +564,8 @@ export interface NormalizedChapter {
   url: string;
   pageCount: number | null;
   isDownloaded: boolean;
+  isRead?: boolean;
+  lastPageRead?: number;
   alternatives: NormalizedChapter[];
 }
 
@@ -690,6 +702,9 @@ export const api = {
   startEngine: () => invoke<EngineStatus>("start_engine"),
   stopEngine: () => invoke<EngineStatus>("stop_engine"),
   checkEngineHealth: () => invoke<EngineStatus>("check_engine_health"),
+  suwayomiLogin: (url: string, username: string, password: string, remember: boolean) =>
+    invoke<AppSettings>("suwayomi_login", { url, username, password, remember }),
+  suwayomiLogout: () => invoke<EngineStatus>("suwayomi_logout"),
   testFlareSolverr: (url: string | null = null) =>
     invoke<FlareSolverrTestResult>("test_flaresolverr", { url }),
   getFlareSolverrStatus: () =>
@@ -708,6 +723,9 @@ export const api = {
   anilistLogout: () => invoke<void>("anilist_logout"),
   anilistPullLibrary: () => invoke<number>("anilist_pull_library"),
   getLibraryEntries: () => invoke<LibraryEntry[]>("get_library_entries"),
+  getSuwayomiLibrary: () => invoke<SuwayomiLibrary | null>("get_suwayomi_library"),
+  syncSuwayomiLibrary: (retry = false) =>
+    invoke<SuwayomiLibrary>("sync_suwayomi_library", { retry }),
   updateEntryProgress: (
     entryId: number,
     progress: number,
@@ -801,13 +819,15 @@ export const api = {
     mangaId: string,
     providerType: string | null = null,
     knownTotal: number | null = null,
-    preferredScanlator: string | null = null
+    preferredScanlator: string | null = null,
+    forceRefresh = false
   ) =>
     invoke<NormalizedChapter[]>("fetch_manga_chapters", {
       mangaId,
       providerType,
       knownTotal,
       preferredScanlator,
+      forceRefresh,
     }),
   findChapterFallback: (entryId: number, targetChapter: number) =>
     invoke<ChapterFallbackHit[]>("find_chapter_fallback", {

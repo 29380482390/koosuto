@@ -59,6 +59,7 @@ import {
   type LibraryEntry,
   type ReaderKeybinds,
   type SecondaryTrackerAccount,
+  type SuwayomiLibrary,
   type SyncHelperStatus,
   type ThemeTokens,
   type TrackerAccount,
@@ -162,6 +163,8 @@ export function App() {
   const [engine, setEngine] = useState<EngineStatus | null>(null);
   const [account, setAccount] = useState<TrackerAccount | null>(null);
   const [library, setLibrary] = useState<LibraryEntry[]>([]);
+  const [serverLibrary, setServerLibrary] = useState<SuwayomiLibrary | null>(null);
+  const [syncingServer, setSyncingServer] = useState(false);
   const [continueItems, setContinueItems] = useState<ContinueReadingItem[]>([]);
   const [selectedEntryId, setSelectedEntryId] = useState<number | null>(null);
   const [selectedEntryInitialMode, setSelectedEntryInitialMode] = useState<
@@ -187,8 +190,9 @@ export function App() {
   const [errorBanner, setErrorBanner] = useState<string | null>(null);
   const [remoteUrlDraft, setRemoteUrlDraft] = useState("");
   const [remoteAuthModeDraft, setRemoteAuthModeDraft] = useState<
-    "none" | "basic" | "bearer"
-  >("none");
+    NonNullable<AppSettings["remoteSuwayomiAuthMode"]>
+  >("ui_login");
+  const [rememberSuwayomi, setRememberSuwayomi] = useState(false);
   const [remoteUserDraft, setRemoteUserDraft] = useState("");
   const [remotePassDraft, setRemotePassDraft] = useState("");
   const [discordClientDraft, setDiscordClientDraft] = useState("");
@@ -282,13 +286,15 @@ export function App() {
   const [checkingUpdates, setCheckingUpdates] = useState(false);
 
   const refreshLibraryAndInfo = useCallback(async () => {
-    const [info, entries, acct, health, cont] = await Promise.all([
+    const [info, entries, acct, health, cont, server] = await Promise.all([
       api.getAppInfo(),
       api.getLibraryEntries(),
       api.getAnilistAccount(),
       api.listExtensionHealth(),
       api.getContinueReading(6),
+      api.getSuwayomiLibrary(),
     ]);
+    setServerLibrary(server);
     setAppInfo(info);
     setLibrary(entries);
     setAccount(acct);
@@ -298,7 +304,7 @@ export function App() {
 
   const loadInitial = useCallback(async () => {
     try {
-      const [info, cfg, tok, eng, acct, entries, health, cont, flare] =
+      const [info, cfg, tok, eng, acct, entries, health, cont, flare, server] =
         await Promise.all([
           api.getAppInfo(),
           api.getSettings(),
@@ -309,13 +315,19 @@ export function App() {
           api.listExtensionHealth(),
           api.getContinueReading(6),
           api.getFlareSolverrStatus().catch(() => null),
+          api.getSuwayomiLibrary(),
         ]);
+      setServerLibrary(server);
       setAppInfo(info);
       setSettings(cfg);
       setRemoteUrlDraft(cfg.remoteSuwayomiUrl);
-      setRemoteAuthModeDraft(cfg.remoteSuwayomiAuthMode ?? "none");
+      setRemoteAuthModeDraft(
+        cfg.remoteSuwayomiUrl ? cfg.remoteSuwayomiAuthMode ?? "none" : "ui_login"
+      );
       setRemoteUserDraft(cfg.remoteSuwayomiUsername ?? "");
-      setRemotePassDraft(cfg.remoteSuwayomiPassword ?? "");
+      setRemotePassDraft(
+        cfg.remoteSuwayomiAuthMode === "ui_login" ? "" : cfg.remoteSuwayomiPassword ?? ""
+      );
       setDiscordClientDraft(cfg.discordClientId ?? "");
       setUpdateManifestDraft(cfg.updateManifestUrl ?? "");
       setFlareUrlDraft(cfg.flaresolverrUrl);
@@ -649,6 +661,40 @@ export function App() {
     }
   };
 
+  const uiLogin = remoteAuthModeDraft === "ui_login";
+  const currentLogin =
+    uiLogin &&
+    settings?.remoteSuwayomiAuthMode === "ui_login" &&
+    settings.remoteSuwayomiUrl === remoteUrlDraft.trim() &&
+    settings.remoteSuwayomiUsername === remoteUserDraft.trim();
+  const testSession =
+    currentLogin && !remotePassDraft && engine?.state === "remote" && !!engine.serverVersion;
+
+  const connectRemote = () => runEngineAction("health", async () => {
+    if (testSession) return api.checkEngineHealth();
+    const base = latestSettingsRef.current;
+    if (!base) throw new Error("Settings are still loading.");
+    const url = remoteUrlDraft.trim();
+    const username = remoteUserDraft.trim();
+    if (uiLogin) {
+      const updated = await api.suwayomiLogin(
+        url, username, remotePassDraft, rememberSuwayomi
+      ).finally(() => setRemotePassDraft(""));
+      setSettings(updated);
+      return api.getEngineStatus();
+    }
+    const updated = await api.updateSettings({
+      ...base,
+      engineMode: "remote",
+      remoteSuwayomiUrl: url,
+      remoteSuwayomiAuthMode: remoteAuthModeDraft,
+      remoteSuwayomiUsername: remoteAuthModeDraft === "basic" ? username : "",
+      remoteSuwayomiPassword: remoteAuthModeDraft === "none" ? "" : remotePassDraft,
+    });
+    setSettings(updated);
+    return api.checkEngineHealth();
+  });
+
   const handleCheckUpdates = useCallback(
     async (checkBetterSources: boolean) => {
       setCheckingUpdates(true);
@@ -691,6 +737,37 @@ export function App() {
     [pushNotification]
   );
 
+  const remoteConfigured = settings?.engineMode === "remote" && !!settings.remoteSuwayomiUrl;
+  const syncServer = useCallback(async (retry = false) => {
+    setSyncingServer(true);
+    try {
+      const report = await api.syncSuwayomiLibrary(retry);
+      await refreshLibraryAndInfo();
+      return report;
+    } finally {
+      setSyncingServer(false);
+    }
+  }, [refreshLibraryAndInfo]);
+
+  // Restore cached entries offline. Pull after the authenticated health check
+  // succeeds, including when the account changes without restarting Koosuto.
+  useEffect(() => {
+    if (!settings) return;
+    setUpdatesByEntry({});
+    refreshLibraryAndInfo().catch((e) => setErrorBanner(String(e)));
+    if (!remoteConfigured || engine?.state !== "remote" || !engine.serverVersion) return;
+    const refresh = () => syncServer().catch((e) => setErrorBanner(`Suwayomi sync: ${e}`));
+    void refresh();
+    if (settings.autoCheckIntervalMinutes > 0) {
+      const timer = window.setInterval(refresh, settings.autoCheckIntervalMinutes * 60_000);
+      return () => window.clearInterval(timer);
+    }
+  }, [remoteConfigured, settings?.engineMode, settings?.remoteSuwayomiUrl,
+    settings?.remoteSuwayomiUsername, settings?.remoteSuwayomiAuthMode,
+    settings?.remoteSuwayomiPassword,
+    settings?.autoCheckIntervalMinutes, engine?.state, engine?.serverVersion,
+    refreshLibraryAndInfo, syncServer]);
+
   // Background auto-check for new chapters + extension updates once engine is online
   const autoCheckedRef = useState(() => ({ done: false }))[0];
   useEffect(() => {
@@ -716,12 +793,12 @@ export function App() {
         })
         .catch(() => {});
 
-      if (settings.autoCheckUpdatesOnLaunch) {
+      if (settings.autoCheckUpdatesOnLaunch && settings.engineMode !== "remote") {
         handleCheckUpdates(false).catch(() => {});
       }
     }
 
-    if (settings.autoCheckIntervalMinutes > 0) {
+    if (settings.engineMode !== "remote" && settings.autoCheckIntervalMinutes > 0) {
       const ms = settings.autoCheckIntervalMinutes * 60 * 1000;
       const timer = window.setInterval(() => {
         handleCheckUpdates(false).catch(() => {});
@@ -730,6 +807,7 @@ export function App() {
     }
   }, [
     engine?.state,
+    settings?.engineMode,
     settings?.autoCheckUpdatesOnLaunch,
     settings?.autoCheckIntervalMinutes,
     handleCheckUpdates,
@@ -1114,6 +1192,10 @@ export function App() {
             <div className="max-w-[1920px] mx-auto">
               <LibraryView
                 entries={library}
+                remoteConfigured={remoteConfigured}
+                serverLibrary={serverLibrary}
+                syncingServer={syncingServer}
+                onSyncServer={syncServer}
                 continueItems={continueItems}
                 account={account}
                 settings={settings}
@@ -2633,6 +2715,7 @@ export function App() {
                         <div className="flex flex-wrap items-center gap-2">
                           <div className="pill-group">
                             <button
+                              disabled={busyAction !== null}
                               onClick={() =>
                                 patchSettings({ engineMode: "sidecar" })
                               }
@@ -2646,6 +2729,7 @@ export function App() {
                               Local Sidecar
                             </button>
                             <button
+                              disabled={busyAction !== null}
                               onClick={() =>
                                 patchSettings({ engineMode: "remote" })
                               }
@@ -2678,46 +2762,46 @@ export function App() {
                         </div>
 
                         {settings.engineMode === "remote" ? (
-                          <div className="rounded-xl border border-border/80 bg-window/75 p-3.5 space-y-3 text-xs">
+                          <form
+                            onSubmit={(event) => {
+                              event.preventDefault();
+                              if (!busyAction) void connectRemote();
+                            }}
+                            className="rounded-xl border border-border/80 bg-window/75 p-3.5 space-y-3 text-xs"
+                          >
                             <div className="flex flex-wrap items-center gap-2">
                               <input
                                 type="url"
+                                disabled={busyAction !== null}
+                                required
+                                aria-label="Suwayomi server URL"
                                 value={remoteUrlDraft}
-                                onChange={(e) =>
-                                  setRemoteUrlDraft(e.target.value)
-                                }
+                                onChange={(e) => {
+                                  setRemoteUrlDraft(e.target.value);
+                                  setRemotePassDraft("");
+                                }}
                                 placeholder="http://192.168.1.50:4567 or https://suwayomi.example.com"
                                 className="flex-1 min-w-[220px] rounded-lg border border-border bg-surface px-3 py-2 text-xs text-fg focus:outline-none focus:border-accent"
                               />
                               <button
-                                onClick={async () => {
-                                  await patchSettings({
-                                    engineMode: "remote",
-                                    remoteSuwayomiUrl: remoteUrlDraft.trim(),
-                                    remoteSuwayomiAuthMode: remoteAuthModeDraft,
-                                    remoteSuwayomiUsername:
-                                      remoteUserDraft.trim(),
-                                    remoteSuwayomiPassword: remotePassDraft,
-                                  });
-                                  await runEngineAction(
-                                    "health",
-                                    api.checkEngineHealth
-                                  );
-                                }}
+                                type="submit"
                                 disabled={busyAction !== null}
                                 className="px-4 py-2 rounded-lg bg-accent text-accent-fg text-xs font-semibold cursor-pointer disabled:opacity-50"
                               >
                                 {busyAction === "health"
                                   ? "Connecting…"
-                                  : "Save & Test"}
+                                  : testSession
+                                    ? "Test connection"
+                                    : uiLogin ? "Sign in" : "Save & Test"}
                               </button>
                             </div>
 
                             <div className="flex flex-wrap items-center gap-2">
                               <span className="text-muted">Auth:</span>
-                              <div className="pill-group">
+                              <div className="pill-group flex-wrap">
                                 {(
                                   [
+                                    ["ui_login", "UI Login"],
                                     ["none", "None"],
                                     ["basic", "Basic Auth"],
                                     ["bearer", "Bearer Token"],
@@ -2725,7 +2809,13 @@ export function App() {
                                 ).map(([m, label]) => (
                                   <button
                                     key={m}
-                                    onClick={() => setRemoteAuthModeDraft(m)}
+                                    type="button"
+                                    disabled={busyAction !== null}
+                                    aria-pressed={remoteAuthModeDraft === m}
+                                    onClick={() => {
+                                      if (remoteAuthModeDraft !== m) setRemotePassDraft("");
+                                      setRemoteAuthModeDraft(m);
+                                    }}
                                     className={`pill-btn px-2.5 py-1 text-xs font-medium cursor-pointer ${
                                       remoteAuthModeDraft === m
                                         ? "bg-accent text-accent-fg !border-accent"
@@ -2738,10 +2828,25 @@ export function App() {
                               </div>
                             </div>
 
-                            {remoteAuthModeDraft === "basic" && (
+                            {uiLogin && (
+                              <p className="text-muted">
+                                Use your Suwayomi account with the server’s <code>ui_login</code> mode.
+                                Koosuto refreshes your session automatically and never saves your password.
+                              </p>
+                            )}
+                            {uiLogin && /^http:\/\//i.test(remoteUrlDraft.trim()) && (
+                              <p role="alert" className="text-warning">
+                                HTTP sends your password and tokens unencrypted. Use HTTPS outside a trusted local network.
+                              </p>
+                            )}
+                            {(uiLogin || remoteAuthModeDraft === "basic") && (
                               <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
                                 <input
                                   type="text"
+                                  aria-label="Suwayomi username"
+                                  disabled={busyAction !== null}
+                                  autoComplete="username"
+                                  required={uiLogin}
                                   value={remoteUserDraft}
                                   onChange={(e) =>
                                     setRemoteUserDraft(e.target.value)
@@ -2751,19 +2856,58 @@ export function App() {
                                 />
                                 <input
                                   type="password"
+                                  aria-label="Suwayomi password"
+                                  disabled={busyAction !== null}
+                                  autoComplete="current-password"
+                                  required={uiLogin && !testSession}
                                   value={remotePassDraft}
                                   onChange={(e) =>
                                     setRemotePassDraft(e.target.value)
                                   }
-                                  placeholder="Password"
+                                  placeholder={testSession ? "Signed in" : "Password"}
                                   className="rounded-lg border border-border bg-surface px-3 py-1.5 text-xs text-fg focus:outline-none focus:border-accent"
                                 />
+                              </div>
+                            )}
+
+                            {uiLogin && (
+                              <div className="flex flex-wrap items-center justify-between gap-2">
+                                {testSession ? (
+                                  <span className="text-success" role="status">
+                                    Signed in as {settings?.remoteSuwayomiUsername}
+                                  </span>
+                                ) : (
+                                  <label className="flex items-center gap-2 text-muted cursor-pointer">
+                                    <input
+                                      type="checkbox"
+                                      disabled={busyAction !== null}
+                                      checked={rememberSuwayomi}
+                                      onChange={(e) => setRememberSuwayomi(e.target.checked)}
+                                    />
+                                    Stay signed in (saves an unencrypted refresh token in the portable data folder)
+                                  </label>
+                                )}
+                                {currentLogin && engine?.state !== "stopped" && (
+                                  <button
+                                    type="button"
+                                    disabled={busyAction !== null}
+                                    onClick={() => {
+                                      setRemotePassDraft("");
+                                      setRememberSuwayomi(false);
+                                      void runEngineAction("logout", api.suwayomiLogout);
+                                    }}
+                                    className="btn-surface rounded-lg border border-border bg-surface px-3 py-1.5 cursor-pointer"
+                                  >
+                                    Sign out
+                                  </button>
+                                )}
                               </div>
                             )}
 
                             {remoteAuthModeDraft === "bearer" && (
                               <input
                                 type="password"
+                                disabled={busyAction !== null}
                                 value={remotePassDraft}
                                 onChange={(e) =>
                                   setRemotePassDraft(e.target.value)
@@ -2772,7 +2916,10 @@ export function App() {
                                 className="w-full rounded-lg border border-border bg-surface px-3 py-1.5 text-xs text-fg focus:outline-none focus:border-accent"
                               />
                             )}
-                          </div>
+                            {engine?.mode === "remote" && engine.lastError && (
+                              <p role="alert" className="text-danger">{engine.lastError}</p>
+                            )}
+                          </form>
                         ) : (
                           <div className="space-y-3">
                             <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5 text-xs">
@@ -3910,6 +4057,7 @@ export function App() {
           return selected ? (
             <MangaDetailModal
               entry={selected}
+              directAniList={!!account}
               allEntries={library}
               initialMode={selectedEntryInitialMode}
               originRect={selectedOriginRect}
@@ -3987,10 +4135,14 @@ export function App() {
           handleCheckUpdates(false).catch(() => {});
         }}
         onSyncAnilist={() => {
-          api
-            .anilistPullLibrary()
-            .then(() => refreshLibraryAndInfo())
-            .catch((e) => setErrorBanner(String(e)));
+          const sync = async () => {
+            if (remoteConfigured) await syncServer(true);
+            if (account || !remoteConfigured) {
+              await api.anilistPullLibrary();
+              await refreshLibraryAndInfo();
+            }
+          };
+          sync().catch((e) => setErrorBanner(String(e)));
         }}
         onToggleIncognito={() =>
           patchSettings({ incognitoMode: !settings?.incognitoMode })
