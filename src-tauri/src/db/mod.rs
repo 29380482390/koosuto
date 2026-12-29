@@ -420,7 +420,7 @@ mod tests {
 
         let db = Database::open(&db_path).expect("open db");
         let health = db.stats().expect("stats");
-        assert_eq!(health.schema_version, 7);
+        assert_eq!(health.schema_version, 8);
 
         let mut cfg = db.get_settings().expect("default settings");
         assert_eq!(cfg.theme_override, "system");

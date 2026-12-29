@@ -214,6 +214,8 @@ export function MangaReaderView({
     session.initialPage ?? null
   );
   const historyTimerRef = useRef<number | null>(null);
+  const pendingHistory = useRef<(() => void) | null>(null);
+  const historyWrite = useRef<Promise<void> | null>(null);
   const loadedChapter = useRef<string | null>(null);
   const highestProgress = useRef(session.entry?.progress ?? 0);
 
@@ -698,19 +700,28 @@ export function MangaReaderView({
     return () => window.cancelAnimationFrame(rafId);
   }, [autoScroll, autoScrollSpeed, mode]);
 
-  // Debounced exact page progress persistence + AniList auto-sync on threshold
+  // Flush the final debounced position on close or chapter change.
+  useEffect(() => () => {
+    if (historyTimerRef.current !== null) window.clearTimeout(historyTimerRef.current);
+    pendingHistory.current?.();
+  }, [chapter?.id]);
+
+  // Both pages of a spread are visible, including the final page.
+  const lastVisible = spreads[currentSpreadIdx]?.at(-1) ?? currentPage;
   useEffect(() => {
     if (!chapter || loadedChapter.current !== chapter.id || pages.length === 0 || !session.entry) return;
     const entry = session.entry;
-    const pct = ((currentPage + 1) / pages.length) * 100;
+    const pct = ((lastVisible + 1) / pages.length) * 100;
     const reachedThreshold =
-      currentPage === pages.length - 1 || pct >= settings.syncTriggerPercent;
+      lastVisible === pages.length - 1 || pct >= settings.syncTriggerPercent;
 
-    if (historyTimerRef.current) window.clearTimeout(historyTimerRef.current);
-    const delay = reachedThreshold ? 0 : 450;
-
-    historyTimerRef.current = window.setTimeout(() => {
-      api
+    if (historyTimerRef.current !== null) window.clearTimeout(historyTimerRef.current);
+    pendingHistory.current = null;
+    if (settings.incognitoMode) return;
+    const save = () => {
+      pendingHistory.current = null;
+      historyTimerRef.current = null;
+      const write = api
         .recordChapterReadProgress({
           entryId: entry.id,
           sourceId: session.sourceId,
@@ -718,13 +729,22 @@ export function MangaReaderView({
           chapterNumber: chapter.chapterNumber,
           chapterTitle: chapter.rawName,
           scanlator: chapter.scanlator,
-          pageIndex: currentPage,
+          pageIndex: lastVisible,
           totalPages: pages.length,
           completed: reachedThreshold,
-          lastPageUrl: pages[currentPage] ?? null,
+          lastPageUrl: pages[lastVisible] ?? null,
         })
         .catch(() => {});
-    }, delay);
+      historyWrite.current = write;
+      write.then(() => {
+        if (historyWrite.current === write) historyWrite.current = null;
+      });
+    };
+    if (reachedThreshold) save();
+    else {
+      pendingHistory.current = save;
+      historyTimerRef.current = window.setTimeout(save, 450);
+    }
 
     if (reachedThreshold && !syncedChaptersRef.current.has(chapter.id)) {
       syncedChaptersRef.current.add(chapter.id);
@@ -762,17 +782,14 @@ export function MangaReaderView({
           .catch(() => {});
       }
     }
-
-    return () => {
-      if (historyTimerRef.current) window.clearTimeout(historyTimerRef.current);
-    };
   }, [
-    currentPage,
+    lastVisible,
     pages.length,
     chapter,
     session.entry,
     session.sourceId,
     settings.syncTriggerPercent,
+    settings.incognitoMode,
   ]);
 
   const goNextChapter = useCallback(() => {
@@ -1183,9 +1200,6 @@ export function MangaReaderView({
       if (syncBadgeTimerRef.current !== null) {
         window.clearTimeout(syncBadgeTimerRef.current);
       }
-      if (historyTimerRef.current !== null) {
-        window.clearTimeout(historyTimerRef.current);
-      }
       for (const img of preloadPoolRef.current) {
         img.src = "";
       }
@@ -1193,7 +1207,9 @@ export function MangaReaderView({
       getCurrentWindow()
         .setFullscreen(false)
         .catch(() => {});
+      // Refresh immediately from SQLite, then reconcile any write racing this close.
       onLibraryUpdated().catch(() => {});
+      historyWrite.current?.then(onLibraryUpdated).catch(() => {});
     };
   }, [onLibraryUpdated]);
 

@@ -1,4 +1,5 @@
 import { useEffect, useState, useCallback } from "react";
+import { hasReadChapter } from "@/features/library/progress";
 import {
   FolderOpen,
   HardDrive,
@@ -144,13 +145,14 @@ export function DownloadsAndLocalView({
             e.totalChapters,
             e.scanlatorPreference
           );
+          const history = Object.fromEntries((await api.getEntryChapterHistory(e.id)).map(h => [h.chapterId, h]));
           const unread = chs
             .filter(
               (c) =>
                 !c.isOutlier &&
                 !c.isDownloaded &&
                 c.chapterNumber !== null &&
-                c.chapterNumber > e.progress + 0.01
+                !hasReadChapter(c, e.progress, history)
             )
             .sort((a, b) => (a.chapterNumber ?? 0) - (b.chapterNumber ?? 0))
             .slice(0, travelCount);
@@ -765,7 +767,8 @@ export function DownloadsAndLocalView({
                 <button
                   onClick={() =>
                     onOpenReader({
-                      entry: null,
+                      entry: entries.find(e => e.binding?.providerType === "local" &&
+                        e.binding.mangaId === selectedLocal.path) ?? null,
                       title: selectedLocal.title,
                       providerType: "local",
                       sourceId: "koosuto-local",

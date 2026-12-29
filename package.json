@@ -5,6 +5,7 @@
   "type": "module",
   "scripts": {
     "dev": "vite",
+    "test": "node --test tests/progress.test.mjs",
     "build": "tsc && vite build",
     "build:portable": "bash scripts/build-portable.sh",
     "preview": "vite preview",

@@ -125,7 +125,9 @@ pub fn normalize_and_validate_chapters(
                 url: c.url.clone(),
                 page_count: c.page_count,
                 is_downloaded: c.is_downloaded,
-                is_read: c.is_read,
+                // Unopened chapters also report page zero, even for one-page releases.
+                is_read: c.is_read || (c.last_page_read > 0
+                    && c.page_count.is_some_and(|p| p > 0 && c.last_page_read >= p - 1)),
                 last_page_read: c.last_page_read,
                 alternatives: Vec::new(),
             }

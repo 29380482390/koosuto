@@ -216,6 +216,11 @@ const MIGRATIONS: &[(i64, &str)] = &[(
         updated_at TEXT NOT NULL
     );
     "#,
+), (
+    8,
+    r#"
+    ALTER TABLE source_bindings ADD COLUMN chapter_index TEXT;
+    "#,
 )];
 
 pub fn run_migrations(conn: &Connection) -> Result<()> {

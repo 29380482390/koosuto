@@ -85,6 +85,7 @@ pub fn bind_source(db: &Database, entry_id: i64, binding: &SourceBindingInfo) ->
                 manga_url = excluded.manga_url,
                 manga_title = excluded.manga_title,
                 server_scope = excluded.server_scope,
+                chapter_index = NULL,
                 bound_at = excluded.bound_at
             "#,
             params![

@@ -461,6 +461,9 @@ export interface SuwayomiLibrary {
 }
 
 export interface LibraryEntry {
+  unreadCount: number | null;
+  latestAvailable: number | null;
+  resume: ContinueReadingItem | null;
   suwayomi?: { categoryIds: number[]; unread: number; tracked: boolean } | null;
   id: number;
   anilistId: number | null;
@@ -663,6 +666,7 @@ export interface BackupImportReport {
 }
 
 export interface ContinueReadingItem {
+  nextUp: boolean;
   entryId: number;
   titleRomaji: string;
   titleEnglish: string | null;

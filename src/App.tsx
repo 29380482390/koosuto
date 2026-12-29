@@ -1,4 +1,5 @@
-import { lazy, Suspense, useEffect, useRef, useState, useCallback } from "react";
+import { lazy, Suspense, useEffect, useRef, useState, useCallback, useMemo } from "react";
+import { continueShelf } from "@/features/library/progress";
 import {
   BookOpen,
   Compass,
@@ -50,7 +51,6 @@ import {
   type AppSettings,
   type AppUpdateCheckResult,
   type BootstrapProgress,
-  type ContinueReadingItem,
   type DbSnapshotInfo,
   type EngineStatus,
   type ExtensionHealthItem,
@@ -165,7 +165,7 @@ export function App() {
   const [library, setLibrary] = useState<LibraryEntry[]>([]);
   const [serverLibrary, setServerLibrary] = useState<SuwayomiLibrary | null>(null);
   const [syncingServer, setSyncingServer] = useState(false);
-  const [continueItems, setContinueItems] = useState<ContinueReadingItem[]>([]);
+  const continueItems = useMemo(() => continueShelf(library), [library]);
   const [selectedEntryId, setSelectedEntryId] = useState<number | null>(null);
   const [selectedEntryInitialMode, setSelectedEntryInitialMode] = useState<
     "chapters" | "matcher" | undefined
@@ -286,12 +286,11 @@ export function App() {
   const [checkingUpdates, setCheckingUpdates] = useState(false);
 
   const refreshLibraryAndInfo = useCallback(async () => {
-    const [info, entries, acct, health, cont, server] = await Promise.all([
+    const [info, entries, acct, health, server] = await Promise.all([
       api.getAppInfo(),
       api.getLibraryEntries(),
       api.getAnilistAccount(),
       api.listExtensionHealth(),
-      api.getContinueReading(6),
       api.getSuwayomiLibrary(),
     ]);
     setServerLibrary(server);
@@ -299,12 +298,11 @@ export function App() {
     setLibrary(entries);
     setAccount(acct);
     setExtHealth(health);
-    setContinueItems(cont);
   }, []);
 
   const loadInitial = useCallback(async () => {
     try {
-      const [info, cfg, tok, eng, acct, entries, health, cont, flare, server] =
+      const [info, cfg, tok, eng, acct, entries, health, flare, server] =
         await Promise.all([
           api.getAppInfo(),
           api.getSettings(),
@@ -313,7 +311,6 @@ export function App() {
           api.getAnilistAccount(),
           api.getLibraryEntries(),
           api.listExtensionHealth(),
-          api.getContinueReading(6),
           api.getFlareSolverrStatus().catch(() => null),
           api.getSuwayomiLibrary(),
         ]);
@@ -339,7 +336,6 @@ export function App() {
       setAccount(acct);
       setLibrary(entries);
       setExtHealth(health);
-      setContinueItems(cont);
       setFlareStatus(flare);
       api
         .getAppLauncherStatus()
@@ -701,6 +697,7 @@ export function App() {
       setErrorBanner(null);
       try {
         const feed = await api.checkReadingUpdates(checkBetterSources);
+        await refreshLibraryAndInfo();
         const map: Record<number, UpdateFeedItem> = {};
         const withNew: UpdateFeedItem[] = [];
         for (const item of feed) {
@@ -734,7 +731,7 @@ export function App() {
         setCheckingUpdates(false);
       }
     },
-    [pushNotification]
+    [pushNotification, refreshLibraryAndInfo]
   );
 
   const remoteConfigured = settings?.engineMode === "remote" && !!settings.remoteSuwayomiUrl;
@@ -4069,6 +4066,7 @@ export function App() {
                 setSelectedEntryId(null);
                 setSelectedEntryInitialMode(undefined);
                 setSelectedOriginRect(null);
+                refreshLibraryAndInfo().catch(() => {});
               }}
               onLibraryChanged={refreshLibraryAndInfo}
               onOpenReader={(

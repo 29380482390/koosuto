@@ -118,6 +118,16 @@ bash scripts/build-portable.sh
 bash scripts/pack-release.sh "Release notes here"
 ```
 
+### Testing reading progress
+
+The regression tests use temporary local files, SQLite fixtures and a mock Suwayomi server.
+They run without a personal library or login. The frontend tests render every library layout using React and Vite.
+
+```bash
+npm test
+TZ=UTC cargo test --manifest-path src-tauri/Cargo.toml
+```
+
 ---
 
 ## Credits & Acknowledgements
