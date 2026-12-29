@@ -43,6 +43,7 @@ import {
   Link2,
   CloudCog,
   AlertTriangle,
+  Wand2,
 } from "lucide-react";
 import {
   api,
@@ -64,6 +65,8 @@ import {
   type ThemeTokens,
   type TrackerAccount,
   type UpdateFeedItem,
+  type UpscalerProgressEvent,
+  type UpscalerStatus,
 } from "@/api/commands";
 import { applyThemeTokens, applyUiPreferences } from "@/theme/applyTheme";
 import { useSmoothScroll } from "@/hooks/useSmoothScroll";
@@ -246,6 +249,12 @@ export function App() {
   const [notifications, setNotifications] = useState<InAppNotification[]>([]);
   const [showNotifs, setShowNotifs] = useState(false);
   const [extHealth, setExtHealth] = useState<ExtensionHealthItem[]>([]);
+  const [upscalerStatus, setUpscalerStatus] = useState<UpscalerStatus | null>(
+    null
+  );
+  const [upscalerBusy, setUpscalerBusy] = useState(false);
+  const [upscalerProgress, setUpscalerProgress] =
+    useState<UpscalerProgressEvent | null>(null);
 
   const pushNotification = useCallback(
     (
@@ -286,36 +295,64 @@ export function App() {
   const [checkingUpdates, setCheckingUpdates] = useState(false);
 
   const refreshLibraryAndInfo = useCallback(async () => {
-    const [info, entries, acct, health, server] = await Promise.all([
-      api.getAppInfo(),
-      api.getLibraryEntries(),
-      api.getAnilistAccount(),
-      api.listExtensionHealth(),
-      api.getSuwayomiLibrary(),
-    ]);
-    setServerLibrary(server);
-    setAppInfo(info);
-    setLibrary(entries);
-    setAccount(acct);
-    setExtHealth(health);
+    const [infoRes, entriesRes, acctRes, healthRes, serverRes] =
+      await Promise.allSettled([
+        api.getAppInfo(),
+        api.getLibraryEntries(),
+        api.getAnilistAccount(),
+        api.listExtensionHealth(),
+        api.getSuwayomiLibrary(),
+      ]);
+    if (infoRes.status === "fulfilled") setAppInfo(infoRes.value);
+    if (entriesRes.status === "fulfilled") setLibrary(entriesRes.value);
+    if (acctRes.status === "fulfilled") setAccount(acctRes.value);
+    if (healthRes.status === "fulfilled") setExtHealth(healthRes.value);
+    if (serverRes.status === "fulfilled") setServerLibrary(serverRes.value);
+    const firstErr = [infoRes, entriesRes, acctRes, healthRes, serverRes].find(
+      (r): r is PromiseRejectedResult => r.status === "rejected"
+    );
+    if (firstErr) {
+      setErrorBanner(String(firstErr.reason));
+    }
   }, []);
 
   const loadInitial = useCallback(async () => {
-    try {
-      const [info, cfg, tok, eng, acct, entries, health, flare, server] =
-        await Promise.all([
-          api.getAppInfo(),
-          api.getSettings(),
-          api.getThemeTokens(),
-          api.getEngineStatus(),
-          api.getAnilistAccount(),
-          api.getLibraryEntries(),
-          api.listExtensionHealth(),
-          api.getFlareSolverrStatus().catch(() => null),
-          api.getSuwayomiLibrary(),
-        ]);
-      setServerLibrary(server);
-      setAppInfo(info);
+    const [
+      infoRes,
+      cfgRes,
+      tokRes,
+      engRes,
+      acctRes,
+      entriesRes,
+      healthRes,
+      flareRes,
+      serverRes,
+    ] = await Promise.allSettled([
+      api.getAppInfo(),
+      api.getSettings(),
+      api.getThemeTokens(),
+      api.getEngineStatus(),
+      api.getAnilistAccount(),
+      api.getLibraryEntries(),
+      api.listExtensionHealth(),
+      api.getFlareSolverrStatus(),
+      api.getSuwayomiLibrary(),
+    ]);
+
+    if (infoRes.status === "fulfilled") setAppInfo(infoRes.value);
+    if (tokRes.status === "fulfilled") {
+      setTheme(tokRes.value);
+      applyThemeTokens(tokRes.value);
+    }
+    if (engRes.status === "fulfilled") setEngine(engRes.value);
+    if (acctRes.status === "fulfilled") setAccount(acctRes.value);
+    if (entriesRes.status === "fulfilled") setLibrary(entriesRes.value);
+    if (healthRes.status === "fulfilled") setExtHealth(healthRes.value);
+    if (flareRes.status === "fulfilled") setFlareStatus(flareRes.value);
+    if (serverRes.status === "fulfilled") setServerLibrary(serverRes.value);
+
+    if (cfgRes.status === "fulfilled") {
+      const cfg = cfgRes.value;
       setSettings(cfg);
       setRemoteUrlDraft(cfg.remoteSuwayomiUrl);
       setRemoteAuthModeDraft(
@@ -329,26 +366,7 @@ export function App() {
       setUpdateManifestDraft(cfg.updateManifestUrl ?? "");
       setFlareUrlDraft(cfg.flaresolverrUrl);
       setFlareTimeoutDraft(cfg.flaresolverrTimeoutSecs);
-      setTheme(tok);
-      applyThemeTokens(tok);
       applyUiPreferences(cfg);
-      setEngine(eng);
-      setAccount(acct);
-      setLibrary(entries);
-      setExtHealth(health);
-      setFlareStatus(flare);
-      api
-        .getAppLauncherStatus()
-        .then(setLauncherStatus)
-        .catch(() => {});
-      api
-        .listSecondaryAccounts()
-        .then(setSecAccounts)
-        .catch(() => {});
-      api
-        .getSyncHelperStatus()
-        .then(setSyncHelperStatus)
-        .catch(() => {});
       if (cfg.autoCheckAppUpdates ?? true) {
         api
           .checkAppUpdate(cfg.updateManifestUrl || null)
@@ -368,8 +386,37 @@ export function App() {
       if (!cfg.onboardingCompleted) {
         setShowWizard(true);
       }
-    } catch (err) {
-      setErrorBanner(String(err));
+    }
+
+    api
+      .getAppLauncherStatus()
+      .then(setLauncherStatus)
+      .catch(() => {});
+    api
+      .listSecondaryAccounts()
+      .then(setSecAccounts)
+      .catch(() => {});
+    api
+      .getSyncHelperStatus()
+      .then(setSyncHelperStatus)
+      .catch(() => {});
+    api
+      .getUpscalerStatus()
+      .then(setUpscalerStatus)
+      .catch(() => {});
+
+    const firstErr = [
+      infoRes,
+      cfgRes,
+      tokRes,
+      engRes,
+      acctRes,
+      entriesRes,
+      healthRes,
+      serverRes,
+    ].find((r): r is PromiseRejectedResult => r.status === "rejected");
+    if (firstErr) {
+      setErrorBanner(String(firstErr.reason));
     }
   }, []);
 
@@ -2121,6 +2168,220 @@ export function App() {
                               Experimental
                             </span>
                           </label>
+                        </div>
+
+                        {/* Manga Upscaler (Per-Manga Toggle in Manga Modal & Reader) */}
+                        <div className="rounded-lg border border-border bg-window p-3.5 sm:col-span-2 space-y-3">
+                          <div className="flex flex-wrap items-center justify-between gap-2">
+                            <div
+                              className="inline-flex items-center gap-2 font-semibold"
+                              title="Toggle Off / Crisp GPU / AI 2× individually per manga inside any manga's popup or reader menu. Hold U in the reader to compare."
+                            >
+                              <Wand2 className="h-3.5 w-3.5 text-accent shrink-0" />
+                              <span>Manga Upscaler</span>
+                              <span className="text-[10px] px-1.5 py-0.5 rounded bg-warning/20 text-warning font-semibold">
+                                Experimental
+                              </span>
+                              <span className="text-[10px] px-1.5 py-0.5 rounded bg-surface border border-border text-muted font-medium">
+                                Per-Manga Toggle
+                              </span>
+                            </div>
+                            <span
+                              className={`text-[11px] font-medium px-2 py-0.5 rounded-full border ${
+                                upscalerStatus?.installed
+                                  ? "border-success/40 bg-success/12 text-success"
+                                  : "border-border bg-surface text-muted"
+                              }`}
+                            >
+                              {upscalerStatus?.installed
+                                ? "Real-CUGAN AI Ready"
+                                : "Crisp GPU Built-In"}
+                            </span>
+                          </div>
+
+                          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                            <div className="space-y-1">
+                              <span
+                                className="text-[11px] text-muted block"
+                                title="Instant 3-pass WebGL2 manga shader (bilateral de-ringing + line reconstruction + screentone-safe CAS)"
+                              >
+                                Crisp GPU Strength
+                              </span>
+                              <div className="pill-group w-full">
+                                {(
+                                  [
+                                    ["subtle", "Subtle"],
+                                    ["balanced", "Balanced"],
+                                    ["strong", "Strong"],
+                                  ] as const
+                                ).map(([s, lbl]) => (
+                                  <button
+                                    key={s}
+                                    type="button"
+                                    onClick={() =>
+                                      patchSettings({
+                                        upscalerShaderStrength: s,
+                                      })
+                                    }
+                                    className={`pill-btn flex-1 px-2 text-[11px] font-medium cursor-pointer ${
+                                      (settings.upscalerShaderStrength ??
+                                        "balanced") === s
+                                        ? "bg-accent text-accent-fg !border-accent"
+                                        : "bg-surface text-muted hover:text-fg"
+                                    }`}
+                                  >
+                                    {lbl}
+                                  </button>
+                                ))}
+                              </div>
+                            </div>
+
+                            <div className="space-y-1">
+                              <span
+                                className="text-[11px] text-muted block"
+                                title="Automatically skip upscaling pages that are already high-resolution to save GPU and battery"
+                              >
+                                Auto-Skip HD Pages
+                              </span>
+                              <div className="pill-group w-full">
+                                {(
+                                  [
+                                    [1400, "1400px"],
+                                    [1600, "1600px"],
+                                    [2000, "2000px"],
+                                    [0, "Never"],
+                                  ] as const
+                                ).map(([w, lbl]) => (
+                                  <button
+                                    key={w}
+                                    type="button"
+                                    onClick={() =>
+                                      patchSettings({
+                                        upscalerMaxInputWidth: w,
+                                      })
+                                    }
+                                    className={`pill-btn flex-1 px-2 text-[11px] font-medium cursor-pointer ${
+                                      (settings.upscalerMaxInputWidth ??
+                                        1600) === w
+                                        ? "bg-accent text-accent-fg !border-accent"
+                                        : "bg-surface text-muted hover:text-fg"
+                                    }`}
+                                  >
+                                    {lbl}
+                                  </button>
+                                ))}
+                              </div>
+                            </div>
+                          </div>
+
+                          <div className="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-border/70">
+                            <div className="flex flex-wrap items-center gap-2">
+                              <span
+                                className="text-[11px] text-muted"
+                                title="Real-CUGAN Pro Conservative preserves B&W manga screentones and small kanji best; Denoise 1×–3× cleans heavy JPEG compression on old scans"
+                              >
+                                Real-CUGAN AI Denoise
+                              </span>
+                              <ThemedSelect
+                                value={
+                                  settings.upscalerAiDenoise ?? "conservative"
+                                }
+                                onChange={(val) =>
+                                  patchSettings({
+                                    upscalerAiDenoise: val as NonNullable<
+                                      AppSettings["upscalerAiDenoise"]
+                                    >,
+                                  })
+                                }
+                                options={[
+                                  {
+                                    value: "conservative",
+                                    label: "Conservative (Best B&W)",
+                                  },
+                                  { value: "no-denoise", label: "No Denoise" },
+                                  { value: "denoise1x", label: "Denoise 1×" },
+                                  { value: "denoise2x", label: "Denoise 2×" },
+                                  { value: "denoise3x", label: "Denoise 3×" },
+                                ]}
+                              />
+                            </div>
+
+                            <div className="flex items-center gap-2">
+                              {upscalerStatus?.installed ? (
+                                <button
+                                  type="button"
+                                  disabled={upscalerBusy}
+                                  onClick={async () => {
+                                    setUpscalerBusy(true);
+                                    try {
+                                      const st = await api.removeAiUpscaler();
+                                      setUpscalerStatus(st);
+                                    } finally {
+                                      setUpscalerBusy(false);
+                                    }
+                                  }}
+                                  className="btn-surface inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg bg-surface text-xs text-danger hover:bg-danger/15 cursor-pointer disabled:opacity-50"
+                                  title="Remove portable Real-CUGAN binary from ./data/engine/upscaler/"
+                                >
+                                  <Trash2 className="h-3.5 w-3.5" /> Remove AI
+                                </button>
+                              ) : (
+                                <button
+                                  type="button"
+                                  disabled={upscalerBusy}
+                                  onClick={async () => {
+                                    setUpscalerBusy(true);
+                                    setUpscalerProgress(null);
+                                    const unlisten = await api
+                                      .onUpscalerProgress(setUpscalerProgress)
+                                      .catch(() => null);
+                                    try {
+                                      const st = await api.installAiUpscaler();
+                                      setUpscalerStatus(st);
+                                    } catch (e) {
+                                      setErrorBanner(String(e));
+                                    } finally {
+                                      unlisten?.();
+                                      setUpscalerProgress(null);
+                                      setUpscalerBusy(false);
+                                    }
+                                  }}
+                                  className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-accent text-accent-fg text-xs font-semibold cursor-pointer disabled:opacity-50"
+                                  title="Downloads portable Real-CUGAN Vulkan (~46 MB) into ./data/engine/upscaler/ for high-quality 2× neural upscaling"
+                                >
+                                  {upscalerBusy ? (
+                                    <>
+                                      <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                                      {upscalerProgress?.percent != null
+                                        ? `${Math.round(upscalerProgress.percent)}%`
+                                        : "Installing…"}
+                                    </>
+                                  ) : (
+                                    <>
+                                      <Download className="h-3.5 w-3.5" />
+                                      Install Real-CUGAN AI (~46 MB)
+                                    </>
+                                  )}
+                                </button>
+                              )}
+                            </div>
+                          </div>
+
+                          {upscalerProgress && (
+                            <div className="space-y-1">
+                              <div className="text-[11px] text-muted">
+                                {upscalerProgress.message}
+                              </div>
+                              <div className="h-1.5 rounded-full bg-surface overflow-hidden">
+                                <div
+                                  className="h-full bg-accent transition-all duration-150"
+                                  style={{
+                                    width: `${Math.round(upscalerProgress.percent ?? 15)}%`,
+                                  }}
+                                />
+                              </div>
+                            </div>
+                          )}
                         </div>
                       </div>
 

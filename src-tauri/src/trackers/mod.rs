@@ -28,6 +28,10 @@ pub struct SourceBindingInfo {
     pub bound_at: String,
 }
 
+fn default_upscale_mode() -> String {
+    "off".to_string()
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct LibraryEntry {
@@ -51,6 +55,8 @@ pub struct LibraryEntry {
     pub pinned: bool,
     pub custom_lists: Vec<String>,
     pub reader_mode_override: Option<String>,
+    #[serde(default = "default_upscale_mode")]
+    pub upscale_mode: String,
     pub scanlator_preference: Option<String>,
     pub anilist_updated_at: Option<i64>,
     pub local_updated_at: String,

@@ -112,6 +112,10 @@ impl AppPaths {
         })
     }
 
+    pub fn upscaler_dir(&self) -> PathBuf {
+        self.engine_dir.join("upscaler")
+    }
+
     pub fn java_binary(&self) -> PathBuf {
         #[cfg(target_os = "windows")]
         let bin = "java.exe";

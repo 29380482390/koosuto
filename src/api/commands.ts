@@ -11,6 +11,7 @@ export interface AppPaths {
   suwayomiDataDir: string;
   suwayomiConf: string;
   flaresolverrDir: string;
+  upscalerDir?: string;
   cacheDir: string;
   downloadsDir: string;
   localLibraryDir: string;
@@ -358,6 +359,14 @@ export interface AppSettings {
   readerWhiteDimStrength?: number;
   readerWhiteDimTint?: "warm" | "neutral" | "sepia";
   experimentalAutoTrimMargins?: boolean;
+  upscalerShaderStrength?: "subtle" | "balanced" | "strong";
+  upscalerAiDenoise?:
+    | "conservative"
+    | "no-denoise"
+    | "denoise1x"
+    | "denoise2x"
+    | "denoise3x";
+  upscalerMaxInputWidth?: number;
   deadSourceAutoHealer?: boolean;
   desktopNotificationsEnabled?: boolean;
   enabledSmartCollections?: string[];
@@ -429,6 +438,24 @@ export interface FlareSolverrRuntimeStatus {
   lastError: string | null;
 }
 
+export interface UpscalerStatus {
+  installed: boolean;
+  binaryPath: string;
+  modelsDir: string;
+  version: string;
+  platformSupported: boolean;
+  downloadSizeMb: number;
+  lastError: string | null;
+}
+
+export interface UpscalerProgressEvent {
+  stage: string;
+  message: string;
+  downloadedBytes: number;
+  totalBytes: number | null;
+  percent: number | null;
+}
+
 export interface BootstrapProgress {
   stage: string;
   message: string;
@@ -487,6 +514,7 @@ export interface LibraryEntry {
   pinned?: boolean;
   customLists: string[];
   readerModeOverride: string | null;
+  upscaleMode?: "off" | "crisp" | "ai";
   scanlatorPreference: string | null;
   anilistUpdatedAt: number | null;
   localUpdatedAt: string;
@@ -744,6 +772,20 @@ export const api = {
     invoke<void>("set_entry_private_mode", { entryId, privateMode }),
   setEntryPinned: (entryId: number, pinned: boolean) =>
     invoke<void>("set_entry_pinned", { entryId, pinned }),
+
+  setEntryUpscaleMode: (entryId: number, upscaleMode: "off" | "crisp" | "ai") =>
+    invoke<string>("set_entry_upscale_mode", { entryId, upscaleMode }),
+
+  getUpscalerStatus: () => invoke<UpscalerStatus>("get_upscaler_status"),
+
+  installAiUpscaler: () => invoke<UpscalerStatus>("install_ai_upscaler"),
+
+  removeAiUpscaler: () => invoke<UpscalerStatus>("remove_ai_upscaler"),
+
+  onUpscalerProgress: (
+    cb: (progress: UpscalerProgressEvent) => void
+  ): Promise<UnlistenFn> =>
+    listen<UpscalerProgressEvent>("upscaler://progress", (e) => cb(e.payload)),
   setEntryCustomCover: (entryId: number, coverUrl: string | null) =>
     invoke<void>("set_entry_custom_cover", { entryId, coverUrl }),
   fetchCoverCandidates: (entryId: number) =>

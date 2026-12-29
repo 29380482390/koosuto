@@ -111,6 +111,9 @@ pub struct AppSettings {
     pub reader_white_dim_strength: u8,
     pub reader_white_dim_tint: String,
     pub experimental_auto_trim_margins: bool,
+    pub upscaler_shader_strength: String, // "subtle" | "balanced" | "strong"
+    pub upscaler_ai_denoise: String,      // "conservative" | "no-denoise" | "denoise1x" | "denoise2x" | "denoise3x"
+    pub upscaler_max_input_width: u32,    // Auto-skip pages already >= this width (0 = always upscale)
     pub dead_source_auto_healer: bool,
     pub desktop_notifications_enabled: bool,
     pub enabled_smart_collections: Vec<String>,
@@ -186,6 +189,9 @@ impl Default for AppSettings {
             reader_white_dim_strength: 24,
             reader_white_dim_tint: "warm".to_string(),
             experimental_auto_trim_margins: false,
+            upscaler_shader_strength: "balanced".to_string(),
+            upscaler_ai_denoise: "conservative".to_string(),
+            upscaler_max_input_width: 1600,
             dead_source_auto_healer: false,
             desktop_notifications_enabled: true,
             enabled_smart_collections: vec![
@@ -366,6 +372,15 @@ pub struct DbHealth {
 fn merge_json(base: &mut serde_json::Value, patch: serde_json::Value) {
     if let (Some(base_obj), Some(patch_obj)) = (base.as_object_mut(), patch.as_object()) {
         for (k, v) in patch_obj {
+            if v.is_null() && base_obj.get(k).is_some_and(|existing| !existing.is_null()) {
+                continue;
+            }
+            if let Some(existing) = base_obj.get_mut(k) {
+                if existing.is_object() && v.is_object() {
+                    merge_json(existing, v.clone());
+                    continue;
+                }
+            }
             base_obj.insert(k.clone(), v.clone());
         }
     }
@@ -448,7 +463,7 @@ mod tests {
 
         let db = Database::open(&db_path).expect("open db");
         let health = db.stats().expect("stats");
-        assert_eq!(health.schema_version, 8);
+        assert_eq!(health.schema_version, 9);
 
         let mut cfg = db.get_settings().expect("default settings");
         assert_eq!(cfg.theme_override, "system");

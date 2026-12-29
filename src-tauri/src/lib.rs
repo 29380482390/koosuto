@@ -16,6 +16,7 @@ pub mod theme;
 pub mod trackers;
 pub mod updater;
 pub mod updates;
+pub mod upscaler;
 
 use cache::CacheManager;
 use commands::AppState;
@@ -32,6 +33,7 @@ use std::collections::HashMap;
 use std::path::Path;
 use tauri::{Emitter, Manager, RunEvent};
 use trackers::anilist::AniListClient;
+use upscaler::UpscalerManager;
 
 const MEDIA_BASE: &str = if cfg!(target_os = "windows") {
     "http://koosuto-media.localhost"
@@ -60,6 +62,11 @@ pub fn run() {
     );
     let anilist = AniListClient::new();
     let discord_rpc = DiscordRpcManager::new();
+    let upscaler = UpscalerManager::new(
+        paths.upscaler_dir(),
+        paths.cache_dir.clone(),
+        db.clone(),
+    );
 
     // Run non-blocking expiring cache pruning + automatic daily portable DB snapshot on launch
     let startup_cache = cache.clone();
@@ -83,17 +90,22 @@ pub fn run() {
         flare_manager: flare_manager.clone(),
         anilist,
         discord_rpc: discord_rpc.clone(),
+        upscaler: upscaler.clone(),
     };
 
     let proto_cache = cache.clone();
+    let proto_upscaler = upscaler.clone();
+    let proto_db = db.clone();
     let app = tauri::Builder::default()
         .plugin(tauri_plugin_opener::init())
         .manage(state)
         .register_asynchronous_uri_scheme_protocol("koosuto-media", move |_ctx, request, responder| {
             let cache = proto_cache.clone();
+            let upscaler = proto_upscaler.clone();
+            let db = proto_db.clone();
             let uri_str = request.uri().to_string();
             tauri::async_runtime::spawn(async move {
-                let response = handle_media_request(&uri_str, &cache).await;
+                let response = handle_media_request(&uri_str, &cache, &upscaler, &db).await;
                 responder.respond(response);
             });
         })
@@ -207,6 +219,10 @@ pub fn run() {
             commands::flush_anilist_sync_queue,
             commands::set_entry_private_mode,
             commands::set_entry_pinned,
+            commands::set_entry_upscale_mode,
+            commands::get_upscaler_status,
+            commands::install_ai_upscaler,
+            commands::remove_ai_upscaler,
             commands::set_entry_custom_cover,
             commands::fetch_cover_candidates,
             commands::search_all_extensions,
@@ -313,6 +329,8 @@ pub fn run() {
 async fn handle_media_request(
     uri_str: &str,
     cache: &CacheManager,
+    upscaler: &UpscalerManager,
+    db: &Database,
 ) -> tauri::http::Response<Vec<u8>> {
     let parsed = match url::Url::parse(uri_str) {
         Ok(u) => u,
@@ -321,6 +339,8 @@ async fn handle_media_request(
 
     let params: HashMap<String, String> = parsed.query_pairs().into_owned().collect();
     let path = parsed.path();
+    let entry_id = params.get("entryId").and_then(|s| s.parse::<i64>().ok());
+    let chapter_id = params.get("chapterId").cloned();
 
     let result: anyhow::Result<(Vec<u8>, &'static str)> = match path {
         "/cbz" => {
@@ -338,8 +358,6 @@ async fn handle_media_request(
         }
         "/remote" => {
             let target_url = params.get("url").cloned().unwrap_or_default();
-            let entry_id = params.get("entryId").and_then(|s| s.parse::<i64>().ok());
-            let chapter_id = params.get("chapterId").cloned();
             cache
                 .get_or_fetch_page(&target_url, entry_id, chapter_id.as_deref())
                 .await
@@ -348,17 +366,59 @@ async fn handle_media_request(
     };
 
     match result {
-        Ok((bytes, mime)) => tauri::http::Response::builder()
-            .status(200)
-            .header("Content-Type", mime)
-            .header("Cache-Control", if path == "/remote" {
-                "no-store"
+        Ok((bytes, mime)) => {
+            let want_ai = params
+                .get("upscale")
+                .map(|v| v.eq_ignore_ascii_case("ai"))
+                .unwrap_or(false);
+
+            let (final_bytes, final_mime, up_header) = if want_ai {
+                let settings = db.get_settings().unwrap_or_default();
+                let denoise = params
+                    .get("denoise")
+                    .map(String::as_str)
+                    .unwrap_or(&settings.upscaler_ai_denoise);
+                let max_w = params
+                    .get("maxw")
+                    .and_then(|s| s.parse::<u32>().ok())
+                    .unwrap_or(settings.upscaler_max_input_width);
+                let out = upscaler
+                    .upscale_page_bytes(
+                        bytes,
+                        mime,
+                        denoise,
+                        max_w,
+                        entry_id,
+                        chapter_id.as_deref(),
+                    )
+                    .await;
+                (out.bytes, out.mime, Some(out.status_header))
             } else {
-                "public, max-age=86400"
-            })
-            .header("Access-Control-Allow-Origin", "*")
-            .body(bytes)
-            .unwrap_or_else(|_| error_response(500, "Failed to build media response")),
+                (bytes, mime, None)
+            };
+
+            let mut builder = tauri::http::Response::builder()
+                .status(200)
+                .header("Content-Type", final_mime)
+                .header(
+                    "Cache-Control",
+                    if path == "/remote" || want_ai {
+                        "no-store"
+                    } else {
+                        "public, max-age=86400"
+                    },
+                )
+                .header("Access-Control-Allow-Origin", "*")
+                .header("Access-Control-Expose-Headers", "X-Koosuto-Upscaled");
+
+            if let Some(hdr) = up_header {
+                builder = builder.header("X-Koosuto-Upscaled", hdr);
+            }
+
+            builder
+                .body(final_bytes)
+                .unwrap_or_else(|_| error_response(500, "Failed to build media response"))
+        }
         Err(err) => error_response(500, &err.to_string()),
     }
 }

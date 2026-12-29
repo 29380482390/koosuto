@@ -43,6 +43,7 @@ import {
   RotateCcw,
   CalendarClock,
   ExternalLink,
+  Wand2,
 } from "lucide-react";
 import {
   api,
@@ -58,6 +59,7 @@ import {
   type SecondaryTrackerAccount,
   type SecondaryTrackerLink,
   type SourceMatchCandidate,
+  type UpscalerStatus,
 } from "@/api/commands";
 import { pickEntryTitle } from "@/presets";
 import { ThemedSelect } from "@/components/ThemedSelect";
@@ -188,6 +190,10 @@ export function MangaDetailModal({
   );
   const [fallbackHits, setFallbackHits] = useState<ChapterFallbackHit[]>([]);
   const [fallbackLoading, setFallbackLoading] = useState(false);
+  const [upscalerStatus, setUpscalerStatus] = useState<UpscalerStatus | null>(
+    null
+  );
+  const [installingUpscaler, setInstallingUpscaler] = useState(false);
   const [notice, setNotice] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
 
@@ -407,6 +413,48 @@ export function MangaDetailModal({
       showTempNotice(next ? "Pinned to top of Library" : "Unpinned");
     } catch (err) {
       setError(String(err));
+    }
+  };
+
+  useEffect(() => {
+    api
+      .getUpscalerStatus()
+      .then(setUpscalerStatus)
+      .catch(() => {});
+  }, []);
+
+  const currentUpscale = entry.upscaleMode ?? "off";
+  const handleCycleUpscale = async () => {
+    const order: Array<"off" | "crisp" | "ai"> = ["off", "crisp", "ai"];
+    const next = order[(order.indexOf(currentUpscale) + 1) % order.length];
+    try {
+      await api.setEntryUpscaleMode(entry.id, next);
+      await onLibraryChanged();
+      showTempNotice(
+        next === "off"
+          ? "Upscaler off for this manga"
+          : next === "crisp"
+            ? "Upscaler: Crisp GPU 2× (instant shader)"
+            : upscalerStatus?.installed
+              ? "Upscaler: Real-CUGAN AI 2× (Vulkan)"
+              : "Upscaler: AI 2× (install Real-CUGAN below or uses Crisp GPU)"
+      );
+    } catch (err) {
+      setError(String(err));
+    }
+  };
+
+  const handleInstallUpscaler = async () => {
+    setInstallingUpscaler(true);
+    setError(null);
+    try {
+      const st = await api.installAiUpscaler();
+      setUpscalerStatus(st);
+      showTempNotice("Real-CUGAN AI 2× installed!");
+    } catch (err) {
+      setError(String(err));
+    } finally {
+      setInstallingUpscaler(false);
     }
   };
 
@@ -1035,6 +1083,29 @@ export function MangaDetailModal({
                     {entry.pinned ? "Pinned" : "Pin"}
                   </button>
 
+                  <button
+                    onClick={handleCycleUpscale}
+                    className={`pill-btn inline-flex items-center gap-1.5 h-9 px-3 text-xs font-medium cursor-pointer ${
+                      currentUpscale !== "off"
+                        ? "!border-accent/55 bg-accent/15 text-accent"
+                        : "bg-surface/90 text-muted hover:text-fg"
+                    }`}
+                    title={
+                      currentUpscale === "off"
+                        ? "Upscaler OFF (Experimental) — Click to enable Crisp GPU 2× or Real-CUGAN AI 2× for this manga"
+                        : currentUpscale === "crisp"
+                          ? "Crisp GPU 2× shader ON (Experimental) — Click to switch to Real-CUGAN AI 2×"
+                          : "Real-CUGAN AI 2× ON (Experimental) — Click to turn off"
+                    }
+                  >
+                    <Wand2 className="h-3.5 w-3.5" />
+                    {currentUpscale === "off"
+                      ? "Upscale"
+                      : currentUpscale === "crisp"
+                        ? "Crisp 2×"
+                        : "AI 2×"}
+                  </button>
+
                   {(!entry.localOnly || entry.suwayomi) && (
                     <button
                       onClick={handleTogglePrivate}
@@ -1108,6 +1179,31 @@ export function MangaDetailModal({
         {error && (
           <div className="px-4 py-2 bg-danger/15 border-b border-danger/30 text-xs text-danger shrink-0">
             {error}
+          </div>
+        )}
+
+        {currentUpscale === "ai" && upscalerStatus && !upscalerStatus.installed && (
+          <div className="px-4 py-2 bg-accent/10 border-b border-accent/25 flex flex-wrap items-center justify-between gap-2 text-xs shrink-0">
+            <span className="inline-flex items-center gap-2 text-fg/90">
+              <Wand2 className="h-3.5 w-3.5 text-accent shrink-0" />
+              Real-CUGAN AI 2× engine isn&apos;t installed yet (using built-in Crisp GPU shader until downloaded).
+            </span>
+            <button
+              type="button"
+              disabled={installingUpscaler}
+              onClick={handleInstallUpscaler}
+              className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full bg-accent text-accent-fg font-semibold text-[11px] cursor-pointer disabled:opacity-50"
+            >
+              {installingUpscaler ? (
+                <>
+                  <Loader2 className="h-3 w-3 animate-spin" /> Installing…
+                </>
+              ) : (
+                <>
+                  <Download className="h-3 w-3" /> Install AI Engine (~{upscalerStatus.downloadSizeMb} MB)
+                </>
+              )}
+            </button>
           </div>
         )}
 

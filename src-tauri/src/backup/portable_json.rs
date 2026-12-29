@@ -66,14 +66,16 @@ pub fn import_portable_json(db: &Database, json_text: &str) -> Result<BackupImpo
                         private_mode = ?2,
                         reader_mode_override = COALESCE(?3, reader_mode_override),
                         scanlator_preference = COALESCE(?4, scanlator_preference),
-                        local_updated_at = ?5
-                    WHERE id = ?6
+                        upscale_mode = CASE WHEN ?5 != '' THEN ?5 ELSE upscale_mode END,
+                        local_updated_at = ?6
+                    WHERE id = ?7
                     "#,
                     params![
                         entry.progress,
                         i32::from(entry.private_mode),
                         entry.reader_mode_override,
                         entry.scanlator_preference,
+                        entry.upscale_mode,
                         now,
                         id,
                     ],
@@ -87,9 +89,9 @@ pub fn import_portable_json(db: &Database, json_text: &str) -> Result<BackupImpo
                         anilist_id, local_only, title_romaji, title_english, title_native,
                         synonyms_json, cover_url, status, progress, total_chapters, score,
                         country_of_origin, is_adult, private_mode, custom_lists_json,
-                        reader_mode_override, scanlator_preference, anilist_updated_at, local_updated_at
+                        reader_mode_override, scanlator_preference, upscale_mode, anilist_updated_at, local_updated_at
                     ) VALUES (
-                        ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19
+                        ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20
                     )
                     "#,
                     params![
@@ -110,6 +112,7 @@ pub fn import_portable_json(db: &Database, json_text: &str) -> Result<BackupImpo
                         custom_lists_json,
                         entry.reader_mode_override,
                         entry.scanlator_preference,
+                        crate::upscaler::normalize_upscale_mode(&entry.upscale_mode),
                         entry.anilist_updated_at,
                         now,
                     ],

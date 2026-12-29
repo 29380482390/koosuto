@@ -26,6 +26,7 @@ import {
   Download,
   Moon,
   FlaskConical,
+  Wand2,
 } from "lucide-react";
 import {
   api,
@@ -33,7 +34,16 @@ import {
   type LibraryEntry,
   type NormalizedChapter,
   type PageBookmark,
+  type UpscalerProgressEvent,
+  type UpscalerStatus,
 } from "@/api/commands";
+import {
+  clearUpscalerMemoryCache,
+  upscaleMangaPage,
+  type ShaderStrength,
+  type UpscaleMode,
+  type UpscaledPageResult,
+} from "@/utils/mangaUpscaler";
 import { READER_PRESETS } from "@/presets";
 import {
   formatKeyLabel,
@@ -150,6 +160,25 @@ export function MangaReaderView({
     settings.experimentalAutoTrimMargins ?? false
   );
   const [trimMap, setTrimMap] = useState<Record<number, TrimInsets>>({});
+
+  // Per-Manga Upscaler ("off" | "crisp" GPU shader | "ai" Real-CUGAN Vulkan 2x)
+  const [upscaleMode, setUpscaleMode] = useState<UpscaleMode>(
+    () => (session.entry?.upscaleMode as UpscaleMode | undefined) ?? "off"
+  );
+  const [upscalerStatus, setUpscalerStatus] = useState<UpscalerStatus | null>(
+    null
+  );
+  const [upscalerInstalling, setUpscalerInstalling] = useState(false);
+  const [upscalerProgress, setUpscalerProgress] =
+    useState<UpscalerProgressEvent | null>(null);
+  const [upscaledPages, setUpscaledPages] = useState<
+    Record<number, UpscaledPageResult>
+  >({});
+  const upscaledPagesRef = useRef<Record<number, UpscaledPageResult>>({});
+  const [upscalingActiveIdx, setUpscalingActiveIdx] = useState<number | null>(
+    null
+  );
+  const [compareOriginal, setCompareOriginal] = useState(false);
 
   // Interactive Panel Crop Box & End-of-Chapter Card (Paged/Spread) + Last Sync Status
   const [cropMode, setCropMode] = useState(false);
@@ -276,6 +305,9 @@ export function MangaReaderView({
     setPages([]);
     setWideFlags({});
     setTrimMap({});
+    upscaledPagesRef.current = {};
+    setUpscaledPages({});
+    setUpscalingActiveIdx(null);
     setShowPagedEndCard(false);
     setLastSyncStatus(null);
     pageRefs.current = {};
@@ -549,12 +581,175 @@ export function MangaReaderView({
     }
   }, [currentPage]);
 
-  // Clear Discord presence when leaving the reader
+  // Clear Discord presence & upscaler blob cache when leaving the reader
   useEffect(() => {
     return () => {
       api.clearDiscordPresence().catch(() => {});
+      clearUpscalerMemoryCache();
     };
   }, []);
+
+  // Load AI upscaler runtime status & listen for download progress
+  useEffect(() => {
+    let unlisten: (() => void) | null = null;
+    api
+      .getUpscalerStatus()
+      .then(setUpscalerStatus)
+      .catch(() => {});
+    api
+      .onUpscalerProgress((ev) => setUpscalerProgress(ev))
+      .then((fn) => {
+        unlisten = fn;
+      })
+      .catch(() => {});
+    return () => {
+      unlisten?.();
+    };
+  }, []);
+
+  // Hold `U` key to flash-compare Original vs. Upscaled page
+  useEffect(() => {
+    if (upscaleMode === "off") {
+      setCompareOriginal(false);
+      return;
+    }
+    const onDown = (e: KeyboardEvent) => {
+      if (
+        e.target instanceof HTMLInputElement ||
+        e.target instanceof HTMLTextAreaElement
+      ) {
+        return;
+      }
+      if (e.key === "u" || e.key === "U") {
+        setCompareOriginal(true);
+      }
+    };
+    const onUp = (e: KeyboardEvent) => {
+      if (e.key === "u" || e.key === "U") {
+        setCompareOriginal(false);
+      }
+    };
+    const onBlur = () => setCompareOriginal(false);
+    window.addEventListener("keydown", onDown);
+    window.addEventListener("keyup", onUp);
+    window.addEventListener("blur", onBlur);
+    return () => {
+      window.removeEventListener("keydown", onDown);
+      window.removeEventListener("keyup", onUp);
+      window.removeEventListener("blur", onBlur);
+    };
+  }, [upscaleMode]);
+
+  const shaderStrength: ShaderStrength =
+    (settings.upscalerShaderStrength as ShaderStrength | undefined) ??
+    "balanced";
+  const aiDenoise = settings.upscalerAiDenoise ?? "conservative";
+  const maxUpscaleWidth = settings.upscalerMaxInputWidth ?? 1600;
+  const aiInstalled = upscalerStatus?.installed ?? false;
+
+  // Clear per-chapter upscaled map when mode or quality preset changes
+  useEffect(() => {
+    upscaledPagesRef.current = {};
+    setUpscaledPages({});
+    setUpscalingActiveIdx(null);
+  }, [upscaleMode, shaderStrength, aiDenoise, maxUpscaleWidth, aiInstalled]);
+
+  // Prioritized progressive upscaler: current page first, then next 2 pages, plus previous page
+  useEffect(() => {
+    if (upscaleMode === "off" || pages.length === 0) return;
+
+    const controller = new AbortController();
+    const candidates = [
+      currentPage,
+      currentPage + 1,
+      currentPage + 2,
+      currentPage - 1,
+    ].filter((i) => i >= 0 && i < pages.length);
+
+    let cancelled = false;
+    (async () => {
+      for (const idx of candidates) {
+        if (cancelled || controller.signal.aborted) break;
+        if (upscaledPagesRef.current[idx]) continue;
+        setUpscalingActiveIdx(idx);
+        const res = await upscaleMangaPage({
+          pageUrl: pages[idx],
+          mode: upscaleMode,
+          shaderStrength,
+          aiDenoise,
+          maxInputWidth: maxUpscaleWidth,
+          aiInstalled,
+          signal: controller.signal,
+        });
+        if (cancelled || controller.signal.aborted) break;
+        upscaledPagesRef.current[idx] = res;
+        setUpscaledPages((prev) =>
+          prev[idx] ? prev : { ...prev, [idx]: res }
+        );
+      }
+      if (!cancelled) setUpscalingActiveIdx(null);
+    })();
+
+    return () => {
+      cancelled = true;
+      controller.abort();
+    };
+  }, [
+    upscaleMode,
+    pages,
+    currentPage,
+    shaderStrength,
+    aiDenoise,
+    maxUpscaleWidth,
+    aiInstalled,
+  ]);
+
+  const getDisplayPageUrl = useCallback(
+    (idx: number): string => {
+      const orig = pages[idx];
+      if (!orig || upscaleMode === "off" || compareOriginal) return orig;
+      return upscaledPages[idx]?.url ?? orig;
+    },
+    [pages, upscaleMode, compareOriginal, upscaledPages]
+  );
+
+  const handleChangeUpscaleMode = useCallback(
+    async (next: UpscaleMode) => {
+      setUpscaleMode(next);
+      if (session.entry) {
+        try {
+          await api.setEntryUpscaleMode(session.entry.id, next);
+          onLibraryUpdated().catch(() => {});
+        } catch {
+          // ignore
+        }
+      }
+      showToast(
+        next === "off"
+          ? "Upscaler off for this manga"
+          : next === "crisp"
+            ? "Crisp GPU 2× upscaler enabled · Hold U to compare"
+            : aiInstalled
+              ? "Real-CUGAN AI 2× enabled · Hold U to compare"
+              : "AI 2× selected (using Crisp GPU until Real-CUGAN is installed)"
+      );
+    },
+    [session.entry, onLibraryUpdated, showToast, aiInstalled]
+  );
+
+  const handleInstallAiUpscaler = useCallback(async () => {
+    setUpscalerInstalling(true);
+    try {
+      const st = await api.installAiUpscaler();
+      setUpscalerStatus(st);
+      setUpscalerProgress(null);
+      showToast("Real-CUGAN AI 2× installed!");
+    } catch (err) {
+      showToast(`AI install failed: ${String(err)}`);
+    } finally {
+      setUpscalerInstalling(false);
+    }
+  }, [showToast]);
 
   // Auto-center active page thumbnail whenever filmstrip opens or currentPage changes
   useEffect(() => {
@@ -1431,6 +1626,25 @@ export function MangaReaderView({
         </div>
       )}
 
+      {/* Floating Compare / Upscaler Indicator when holding U or upscaling current page */}
+      {upscaleMode !== "off" &&
+        (compareOriginal || upscalingActiveIdx === currentPage) && (
+          <div className="pointer-events-none fixed top-16 left-1/2 -translate-x-1/2 z-50 rounded-full border border-white/20 bg-neutral-950/88 px-3.5 py-1 text-xs font-medium text-white shadow-xl backdrop-blur-md inline-flex items-center gap-2">
+            {compareOriginal ? (
+              <>
+                <span className="h-2 w-2 rounded-full bg-amber-400" />
+                Original (Release U for{" "}
+                {upscaleMode === "ai" && aiInstalled ? "AI 2×" : "Crisp GPU"})
+              </>
+            ) : (
+              <>
+                <Loader2 className="h-3.5 w-3.5 animate-spin text-indigo-400" />
+                Upscaling Page {currentPage + 1}…
+              </>
+            )}
+          </div>
+        )}
+
       {/* Floating Translucent Pill Top HUD (Unified Pill-Group Aesthetic) */}
       <div
         onMouseEnter={() => setEdgeHover(true)}
@@ -1958,6 +2172,96 @@ export function MangaReaderView({
                 )}
               </div>
             </div>
+            {/* Per-Manga Upscaler Control */}
+            <div className="rounded-lg border border-white/12 bg-white/5 p-2.5 space-y-2">
+              <div className="flex items-center justify-between gap-2">
+                <span className="inline-flex items-center gap-1.5 font-medium">
+                  <Wand2 className="h-3.5 w-3.5 text-indigo-400" />
+                  Upscaler (This Manga)
+                  <span className="text-[10px] px-1 py-0.2 rounded bg-amber-400/20 text-amber-300">
+                    Exp
+                  </span>
+                </span>
+                {upscaleMode !== "off" && (
+                  <span className="text-[10px] text-white/60">
+                    {upscaledPages[currentPage]?.status === "skipped-hd"
+                      ? "HD skipped"
+                      : upscaledPages[currentPage]?.status === "ai" ||
+                          upscaledPages[currentPage]?.status === "ai-cached"
+                        ? "AI 2×"
+                        : upscaledPages[currentPage]?.status === "crisp"
+                          ? "Crisp GPU"
+                          : "Working…"}
+                  </span>
+                )}
+              </div>
+              <div className="flex gap-1">
+                {(
+                  [
+                    ["off", "Off"],
+                    ["crisp", "Crisp GPU"],
+                    ["ai", "AI 2×"],
+                  ] as const
+                ).map(([m, lbl]) => (
+                  <button
+                    key={m}
+                    onClick={() => handleChangeUpscaleMode(m)}
+                    className={`flex-1 py-1 rounded text-[11px] cursor-pointer transition-colors ${
+                      upscaleMode === m
+                        ? "bg-indigo-500 text-white font-semibold"
+                        : "bg-white/10 text-white/75 hover:bg-white/15"
+                    }`}
+                  >
+                    {lbl}
+                  </button>
+                ))}
+              </div>
+              {upscaleMode !== "off" && (
+                <div className="flex items-center justify-between text-[11px] text-white/65">
+                  <span>
+                    Hold <code className="text-white/90">U</code> to compare
+                  </span>
+                  <button
+                    type="button"
+                    onMouseDown={() => setCompareOriginal(true)}
+                    onMouseUp={() => setCompareOriginal(false)}
+                    onMouseLeave={() => setCompareOriginal(false)}
+                    className="px-2 py-0.5 rounded bg-white/10 hover:bg-white/20 text-white/90 cursor-pointer"
+                  >
+                    Hold Original
+                  </button>
+                </div>
+              )}
+              {upscaleMode === "ai" && !aiInstalled && (
+                <div className="pt-1 space-y-1.5 border-t border-white/10">
+                  <div className="text-[11px] text-amber-300/90">
+                    Real-CUGAN AI isn&apos;t downloaded yet (using Crisp GPU for
+                    now).
+                  </div>
+                  <button
+                    type="button"
+                    disabled={upscalerInstalling}
+                    onClick={handleInstallAiUpscaler}
+                    className="w-full py-1.5 rounded bg-indigo-500 hover:bg-indigo-400 text-white text-[11px] font-semibold cursor-pointer disabled:opacity-50 inline-flex items-center justify-center gap-1.5"
+                  >
+                    {upscalerInstalling ? (
+                      <>
+                        <Loader2 className="h-3 w-3 animate-spin" />
+                        {upscalerProgress?.percent != null
+                          ? `Downloading ${Math.round(upscalerProgress.percent)}%…`
+                          : "Installing Real-CUGAN…"}
+                      </>
+                    ) : (
+                      <>
+                        <Download className="h-3 w-3" />
+                        Install Real-CUGAN AI (~46 MB)
+                      </>
+                    )}
+                  </button>
+                </div>
+              )}
+            </div>
+
             {/* Smart White-Page Dimming (Opt-In Night Paper Softener) */}
             <div className="rounded-lg border border-white/12 bg-white/5 p-2.5 space-y-2">
               <label className="flex items-center justify-between gap-2 cursor-pointer">
@@ -2118,7 +2422,7 @@ export function MangaReaderView({
               gap: `${pageGapPx}px`,
             }}
           >
-            {pages.map((url, idx) => {
+            {pages.map((_url, idx) => {
               const isWide = Boolean(wideFlags[idx]);
               if (splitWideSpreads && isWide) {
                 // Render right half then left half (JP manga RTL) or left then right (KR/CN)
@@ -2141,7 +2445,7 @@ export function MangaReaderView({
                         className="w-full overflow-hidden relative"
                       >
                         <img
-                          src={url}
+                          src={getDisplayPageUrl(idx)}
                           crossOrigin="anonymous"
                           alt={`Page ${idx + 1} (${side})`}
                           loading={idx < 4 ? "eager" : "lazy"}
@@ -2166,7 +2470,7 @@ export function MangaReaderView({
                   ref={(el) => {
                     pageRefs.current[idx] = el;
                   }}
-                  src={url}
+                  src={getDisplayPageUrl(idx)}
                   crossOrigin="anonymous"
                   alt={`Page ${idx + 1}`}
                   loading={idx < 4 ? "eager" : "lazy"}
@@ -2345,7 +2649,7 @@ export function MangaReaderView({
                 ref={(el) => {
                   pageRefs.current[pageIdx] = el;
                 }}
-                src={pages[pageIdx]}
+                src={getDisplayPageUrl(pageIdx)}
                 crossOrigin="anonymous"
                 alt={`Page ${pageIdx + 1}`}
                 decoding="async"

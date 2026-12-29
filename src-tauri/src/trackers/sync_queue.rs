@@ -218,7 +218,8 @@ pub fn list_library_entries(db: &Database) -> Result<Vec<LibraryEntry>> {
                 e.country_of_origin, e.is_adult, e.private_mode, e.custom_lists_json,
                 e.reader_mode_override, e.scanlator_preference, e.anilist_updated_at, e.local_updated_at,
                 b.provider_type, b.source_id, b.source_name, b.manga_id, b.manga_url, b.manga_title, b.bound_at,
-                e.pinned, e.custom_cover_url, s.category_ids, s.unread, s.record_id IS NOT NULL
+                e.pinned, e.custom_cover_url, s.category_ids, s.unread, s.record_id IS NOT NULL,
+                e.upscale_mode
             FROM library_entries e
             LEFT JOIN source_bindings b ON b.library_entry_id = e.id
                 AND (b.server_scope IS NULL OR b.server_scope=?1)
@@ -271,6 +272,10 @@ pub fn list_library_entries(db: &Database) -> Result<Vec<LibraryEntry>> {
                 pinned: r.get::<_, i32>(27).unwrap_or(0) != 0,
                 custom_lists: serde_json::from_str(&custom_lists_raw).unwrap_or_default(),
                 reader_mode_override: r.get(16)?,
+                upscale_mode: r
+                    .get::<_, Option<String>>(32)
+                    .unwrap_or(None)
+                    .unwrap_or_else(|| "off".to_string()),
                 scanlator_preference: r.get(17)?,
                 anilist_updated_at: r.get(18)?,
                 local_updated_at: r.get(19)?,
@@ -313,6 +318,18 @@ pub fn set_entry_pinned(db: &Database, entry_id: i64, pinned: bool) -> Result<()
         )?;
         Ok(())
     })
+}
+
+pub fn set_entry_upscale_mode(db: &Database, entry_id: i64, upscale_mode: &str) -> Result<String> {
+    let normalized = crate::upscaler::normalize_upscale_mode(upscale_mode);
+    db.with_conn(|conn| {
+        conn.execute(
+            "UPDATE library_entries SET upscale_mode = ?1 WHERE id = ?2",
+            params![normalized, entry_id],
+        )?;
+        Ok(())
+    })?;
+    Ok(normalized.to_string())
 }
 
 pub fn set_entry_custom_cover(

@@ -34,6 +34,7 @@ use crate::trackers::{
     TrackerAccount, TrackerProgressMutation, TrackerProvider,
 };
 use crate::updates::{self, ExtensionHealthItem, UpdateFeedItem};
+use crate::upscaler::{UpscalerManager, UpscalerStatus};
 use serde::Serialize;
 use tauri::{AppHandle, Emitter, Manager, State, WebviewUrl, WebviewWindowBuilder};
 use tauri_plugin_opener::OpenerExt;
@@ -50,6 +51,7 @@ pub struct AppState {
     pub flare_manager: FlareSolverrManager,
     pub anilist: AniListClient,
     pub discord_rpc: DiscordRpcManager,
+    pub upscaler: UpscalerManager,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -586,6 +588,34 @@ pub fn set_entry_pinned(
     pinned: bool,
 ) -> Result<(), String> {
     sync_queue::set_entry_pinned(&state.db, entry_id, pinned).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub fn set_entry_upscale_mode(
+    state: State<'_, AppState>,
+    entry_id: i64,
+    upscale_mode: String,
+) -> Result<String, String> {
+    sync_queue::set_entry_upscale_mode(&state.db, entry_id, &upscale_mode)
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub async fn get_upscaler_status(state: State<'_, AppState>) -> Result<UpscalerStatus, String> {
+    Ok(state.upscaler.status().await)
+}
+
+#[tauri::command]
+pub async fn install_ai_upscaler(
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<UpscalerStatus, String> {
+    state.upscaler.install(&app).await.map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub async fn remove_ai_upscaler(state: State<'_, AppState>) -> Result<UpscalerStatus, String> {
+    state.upscaler.remove().await.map_err(|e| e.to_string())
 }
 
 #[tauri::command]
