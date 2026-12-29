@@ -235,6 +235,7 @@ pub fn run() {
             commands::update_entry_metadata,
             commands::get_entry_chapter_history,
             commands::add_local_library_entry,
+            commands::remove_local_library_entries,
             commands::search_anilist_manga,
             commands::get_extension_repos,
             commands::set_extension_repos,

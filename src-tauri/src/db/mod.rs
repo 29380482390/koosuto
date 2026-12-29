@@ -234,6 +234,29 @@ impl Database {
         })
     }
 
+    pub fn remove_local_entries(&self, ids: &[i64]) -> Result<()> {
+        anyhow::ensure!(!ids.is_empty(), "Select a local title first.");
+        self.with_conn(|conn| {
+            let tx = conn.unchecked_transaction()?;
+            // A source binding is fine, but a server library owns its own membership.
+            for id in ids {
+                let changed = tx.execute(
+                    "DELETE FROM library_entries
+                     WHERE id = ?1 AND local_only = 1 AND anilist_id IS NULL
+                       AND suwayomi_only = 0
+                       AND NOT EXISTS (SELECT 1 FROM suwayomi_items WHERE entry_id = ?1)",
+                    [id],
+                )?;
+                anyhow::ensure!(
+                    changed == 1,
+                    "A title is missing or managed by a tracker or server. Nothing was removed."
+                );
+            }
+            tx.commit()?;
+            Ok(())
+        })
+    }
+
     pub fn with_conn<F, T>(&self, f: F) -> Result<T>
     where
         F: FnOnce(&Connection) -> Result<T>,
@@ -452,6 +475,46 @@ mod tests {
         assert!(!saved.show_country_badges && !saved.show_adult_badges);
         assert!(saved.show_increment_button && saved.show_unread_badges);
         Ok(())
+    }
+
+    #[test]
+    fn remove_local_entries_is_atomic_and_retains_files() -> Result<()> {
+        let db = Database::open(Path::new(":memory:"))?;
+        db.with_conn(|conn| {
+            conn.execute_batch(
+                "INSERT INTO library_entries (id, title_romaji, local_only, anilist_id, local_updated_at)
+                 VALUES (1,'Bound',1,NULL,'now'),(2,'Unbound',1,NULL,'now'),
+                        (3,'Tracked',0,123,'now'),(4,'Server',1,NULL,'now'),
+                        (5,'Linked',1,456,'now'),(6,'Other',0,NULL,'now');
+                 INSERT INTO suwayomi_libraries (scope,categories_json,connected,synced_at)
+                 VALUES ('server','[]',1,'now');
+                 INSERT INTO suwayomi_items (scope,manga_id,entry_id,category_ids,unread)
+                 VALUES ('server',10,4,'[]',0);
+                 INSERT INTO source_bindings (library_entry_id,source_id,source_name,manga_id,manga_url,manga_title,bound_at)
+                 VALUES (1,'a','Source','1','url','Bound','now');
+                 INSERT INTO cache_entries (cache_key,kind,library_entry_id,rel_path,last_accessed_at,created_at)
+                 VALUES ('key','cbz',1,'downloads/one.cbz','now','now');"
+            )?;
+            Ok(())
+        })?;
+        assert!(db.remove_local_entries(&[]).is_err());
+        for invalid in [1, 3, 4, 5, 6, 99] {
+            assert!(db.remove_local_entries(&[1, invalid]).is_err());
+        }
+        db.with_conn(|conn| {
+            assert_eq!(conn.query_row("SELECT count(*) FROM library_entries", [], |r| r.get::<_, i64>(0))?, 6);
+            assert_eq!(conn.query_row("SELECT count(*) FROM source_bindings", [], |r| r.get::<_, i64>(0))?, 1);
+            Ok(())
+        })?;
+        db.remove_local_entries(&[1, 2])?;
+        db.with_conn(|conn| {
+            assert_eq!(conn.query_row("SELECT count(*) FROM library_entries WHERE id IN (1,2)", [], |r| r.get::<_, i64>(0))?, 0);
+            assert_eq!(conn.query_row("SELECT count(*) FROM library_entries", [], |r| r.get::<_, i64>(0))?, 4);
+            assert_eq!(conn.query_row("SELECT count(*) FROM source_bindings", [], |r| r.get::<_, i64>(0))?, 0);
+            let path: String = conn.query_row("SELECT rel_path FROM cache_entries WHERE library_entry_id IS NULL", [], |r| r.get(0))?;
+            assert_eq!(path, "downloads/one.cbz");
+            Ok(())
+        })
     }
 
     #[test]

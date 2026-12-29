@@ -824,6 +824,8 @@ export const api = {
   ) => invoke<SyncOutcome>("update_entry_metadata", { entryId, status, score }),
   getEntryChapterHistory: (entryId: number) =>
     invoke<ChapterHistoryState[]>("get_entry_chapter_history", { entryId }),
+  removeLocalLibraryEntries: (entryIds: number[]) =>
+    invoke<void>("remove_local_library_entries", { entryIds }),
   addLocalLibraryEntry: (
     title: string,
     coverUrl: string | null = null,

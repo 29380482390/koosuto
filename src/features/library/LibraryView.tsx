@@ -28,6 +28,7 @@ import {
   CheckSquare,
   Square,
   Download,
+  Trash2,
   AlertTriangle,
   SlidersHorizontal,
   Layers,
@@ -50,6 +51,16 @@ import { CoverImage } from "@/components/CoverImage";
 import { AutoMatchModal } from "@/features/matcher/AutoMatchModal";
 import { useFlipLayout } from "@/hooks/useFlipLayout";
 import { extractCoverPalette, type CoverPalette } from "@/utils/coverPalette";
+
+function canRemoveLocal(entry: LibraryEntry) {
+  return entry.localOnly && entry.anilistId == null && !entry.suwayomi;
+}
+
+export function removableSelection(visible: LibraryEntry[], ids: Set<number>) {
+  if (!ids.size) return [];
+  const selected = visible.filter((entry) => ids.has(entry.id));
+  return selected.length === ids.size && selected.every(canRemoveLocal) ? selected : [];
+}
 
 const STATUS_TABS = [
   { id: "CURRENT", label: "Reading" },
@@ -172,6 +183,11 @@ export function LibraryView({
   const [selectedIds, setSelectedIds] = useState<Set<number>>(() => new Set());
   const [lastSelectedIdx, setLastSelectedIdx] = useState<number | null>(null);
   const [batchBusy, setBatchBusy] = useState(false);
+  const [removal, setRemoval] = useState<LibraryEntry[]>([]);
+  const removalDialog = useRef<HTMLDialogElement>(null);
+  useEffect(() => {
+    if (removal.length) removalDialog.current?.showModal();
+  }, [removal]);
   const [continuePalettes, setContinuePalettes] = useState<
     Record<number, CoverPalette>
   >({});
@@ -521,6 +537,25 @@ export function LibraryView({
     sortBy,
     titleLang,
   ]);
+
+  const removable = removableSelection(filtered, selectedIds);
+  const confirmRemoval = async () => {
+    if (batchBusy || !removal.length) return;
+    setBatchBusy(true);
+    try {
+      await api.removeLocalLibraryEntries(removal.map((entry) => entry.id));
+      setSelectedIds(new Set());
+      setLastSelectedIdx(null);
+      setBatchMode(false);
+      await onRefresh();
+      setToast(removal.length === 1 ? "Removed 1 title from Library." : "Removed " + removal.length + " titles from Library.");
+    } catch (err) {
+      setToast(String(err));
+    } finally {
+      setRemoval([]);
+      setBatchBusy(false);
+    }
+  };
 
   // Unified card click: Ctrl/Cmd+Click toggles selection, Shift+Click selects range,
   // regular click captures cover DOMRect for Shared-Element Cover Morph into MangaDetailModal!
@@ -2127,6 +2162,18 @@ export function LibraryView({
                     )}
                   </button>
               )}
+              {canRemoveLocal(entry) && (
+                <button
+                  disabled={batchBusy}
+                  onClick={() => {
+                    setContextMenu(null);
+                    setRemoval([entry]);
+                  }}
+                  className="flex w-full items-center gap-2 rounded-lg px-2.5 py-2 text-danger hover:bg-danger/10 cursor-pointer"
+                >
+                  <Trash2 className="h-3.5 w-3.5" /> Remove from Library
+                </button>
+              )}
               {!entry.localOnly && (
                   <div className="border-t border-border/70 pt-1.5 px-2 pb-1 space-y-1.5">
                     <div className="text-[10px] uppercase tracking-wider text-muted font-semibold">
@@ -2193,6 +2240,16 @@ export function LibraryView({
             </button>
           </div>
 
+          {removable.length > 0 && (
+            <button
+              disabled={batchBusy}
+              onClick={() => setRemoval(removable)}
+              className="inline-flex items-center gap-1.5 rounded-lg px-2.5 py-2 bg-danger/10 text-danger hover:bg-danger/20 cursor-pointer disabled:opacity-45"
+              title="Remove selected titles from Library"
+            >
+              <Trash2 className="h-3.5 w-3.5" /> Remove
+            </button>
+          )}
           <div className="pill-group pill-compact flex-wrap">
             {(
               [
@@ -2247,6 +2304,49 @@ export function LibraryView({
             </button>
           </div>
         </div>
+      )}
+
+      {removal.length > 0 && (
+        <dialog
+          ref={removalDialog}
+          aria-labelledby="remove-local-heading"
+          aria-describedby="remove-local-warning"
+          onKeyDown={(event) => event.stopPropagation()}
+          onCancel={(event) => {
+            event.preventDefault();
+            if (!batchBusy) setRemoval([]);
+          }}
+          className="m-auto w-[min(26rem,92vw)] rounded-2xl border border-border bg-surface p-5 text-fg shadow-2xl backdrop:bg-black/60"
+        >
+          <h2 id="remove-local-heading" className="text-base font-bold">
+            Remove {removal.length === 1 ? "this title" : removal.length + " titles"} from Library?
+          </h2>
+          <ul className="my-3 max-h-[30vh] overflow-y-auto rounded-lg bg-window px-3 py-2 text-sm font-semibold space-y-1">
+            {removal.map((entry) => (
+              <li key={entry.id} className="break-words">{pickEntryTitle(entry, titleLang)}</li>
+            ))}
+          </ul>
+          <p id="remove-local-warning" className="text-sm text-muted">
+            This removes local progress, reading history, bookmarks and source links for the listed titles.
+            Downloads and local files stay on disk.
+          </p>
+          <div className="mt-5 flex justify-end gap-2 text-sm">
+            <button
+              disabled={batchBusy}
+              onClick={() => setRemoval([])}
+              className="rounded-lg border border-border px-3 py-2 hover:bg-window cursor-pointer"
+            >
+              Cancel
+            </button>
+            <button
+              disabled={batchBusy}
+              onClick={confirmRemoval}
+              className="rounded-lg bg-danger/15 text-danger px-3 py-2 font-semibold hover:bg-danger/25 cursor-pointer disabled:opacity-50"
+            >
+              {batchBusy ? "Removing..." : "Remove from Library"}
+            </button>
+          </div>
+        </dialog>
       )}
 
       <AutoMatchModal

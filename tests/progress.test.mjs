@@ -125,3 +125,17 @@ test("all library layouts discard stale +1 badges and show a real next chapter",
     assert.match(partial, /25%/);
   }
 });
+
+test("local removal excludes hidden, remote, tracked and empty selections", async () => {
+  const { removableSelection } = await vite.ssrLoadModule("/src/features/library/LibraryView.tsx");
+  const local = { id: 1, localOnly: true, anilistId: null };
+  const bound = { ...local, id: 2, binding: { providerType: "suwayomi" } };
+  const visible = [local, bound];
+  assert.deepEqual(removableSelection(visible, new Set([2])), [bound]);
+  assert.deepEqual(removableSelection(visible, new Set([1, 2])), visible);
+  assert.deepEqual(removableSelection(visible, new Set([1, 3])), []);
+  assert.deepEqual(removableSelection(visible, new Set()), []);
+  for (const props of [{localOnly: false}, {anilistId: 42}, {suwayomi: {categoryIds: []}}]) {
+    assert.deepEqual(removableSelection([local, { ...bound, ...props }], new Set([1, 2])), []);
+  }
+});

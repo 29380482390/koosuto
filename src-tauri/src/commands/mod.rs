@@ -980,6 +980,14 @@ pub fn get_entry_chapter_history(
 }
 
 #[tauri::command]
+pub fn remove_local_library_entries(
+    state: State<'_, AppState>,
+    entry_ids: Vec<i64>,
+) -> Result<(), String> {
+    state.db.remove_local_entries(&entry_ids).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
 pub fn add_local_library_entry(
     state: State<'_, AppState>,
     title: String,
