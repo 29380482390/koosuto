@@ -53,6 +53,44 @@ test("caught-up titles do not displace older resumable titles from the shelf", (
   assert.deepEqual(continueShelf(entries).map(i => i.entryId), [6, 5, 4, 3, 2, 1]);
 });
 
+const layouts = ["list", "poster", "detailed", "comfortable", "large", "compact"];
+
+test("badge preferences are independent and preserve unread filtering in every layout", async () => {
+  const { LibraryView } = await vite.ssrLoadModule("/src/features/library/LibraryView.tsx");
+  const entry = {
+    id: 1, titleRomaji: "Fixture", customLists: [], synonyms: [], status: "CURRENT",
+    binding: { providerType: "local", sourceName: "Folder" },
+    isAdult: true, countryOfOrigin: "JP", progress: 10, latestAvailable: 12, unreadCount: 2,
+  };
+  for (const libraryLayout of layouts) {
+    const render = overrides => renderToStaticMarkup(createElement(LibraryView, {
+      entries: [entry], continueItems: [], updatesByEntry: {},
+      settings: { libraryLayout, ...overrides },
+    }));
+    const defaults = render({});
+    // The toolbar's 18+ filter stays available when the label on a card is hidden.
+    const card = html => {
+      const start = html.indexOf('data-flip-id="1"');
+      assert.notEqual(start, -1);
+      return html.slice(start);
+    };
+    assert.match(defaults, /Filter library.*aria-label="Cover badges"/);
+    assert.match(card(defaults), /\+2 UNREAD/);
+    assert.doesNotMatch(card(defaults), /Mark next chapter read/);
+    if (libraryLayout !== "list") assert.match(card(defaults), />18\+</);
+
+    const custom = render({
+      showIncrementButton: true, showUnreadBadges: false,
+      showAdultBadges: false, showCountryBadges: false,
+    });
+    assert.match(card(custom), /Mark next chapter read/);
+    assert.doesNotMatch(card(custom), /\+2 UNREAD|>18\+<|JP/);
+    assert.match(custom, />18\+</);
+    assert.match(custom, /Show titles with unread chapters[^>]*>.*New \(1\)/);
+    assert.match(render({ showAdultBadges: false }), /\+2 UNREAD/);
+  }
+});
+
 test("all library layouts discard stale +1 badges and show a real next chapter", async () => {
   const { LibraryView } = await vite.ssrLoadModule("/src/features/library/LibraryView.tsx");
   const entry = {
@@ -61,9 +99,9 @@ test("all library layouts discard stale +1 badges and show a real next chapter",
     progress: 10, totalChapters: null, latestAvailable: 10, unreadCount: 0, resume: null,
     suwayomi: { categoryIds: [], unread: 1 },
   };
-  for (const libraryLayout of ["list", "poster", "detailed", "comfortable", "large", "compact"]) {
+  for (const libraryLayout of layouts) {
     const render = row => renderToStaticMarkup(createElement(LibraryView, {
-      entries: [row], continueItems: continueShelf([row]), settings: { libraryLayout },
+      entries: [row], continueItems: continueShelf([row]), settings: { libraryLayout, showIncrementButton: true },
       updatesByEntry: { 1: { unreadCount: 1, latestValidatedChapter: 11 } },
     }));
     const finished = render(entry);

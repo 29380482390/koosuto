@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { canIncrement, hasReadChapter, nextUnreadIndex, progressPercent } from "./progress";
+import { BadgePicker } from "./BadgePicker";
 import {
   RefreshCw,
   Search,
@@ -409,6 +410,9 @@ export function LibraryView({
   }, []);
 
   const layout = settings?.libraryLayout ?? "comfortable";
+  const showUnread = settings?.showUnreadBadges ?? true;
+  const showAdult = settings?.showAdultBadges ?? true;
+  const showIncrement = settings?.showIncrementButton ?? false;
   const titleLang = settings?.titleLanguage ?? "english";
 
   const customLists = useMemo(() => {
@@ -1190,16 +1194,19 @@ export function LibraryView({
             </span>
           </button>
 
-          <div className="relative">
-            <Search className="h-4 w-4 text-muted absolute left-3.5 top-1/2 -translate-y-1/2 pointer-events-none" />
-            <input
-              ref={searchInputRef}
-              type="text"
-              value={search}
-              onChange={(e) => setSearch(e.target.value)}
-              placeholder="Filter library (/)..."
-              className="h-9 w-48 sm:w-64 rounded-full border border-border/80 bg-surface pl-9.5 pr-4 text-[13px] text-fg focus:outline-none focus:border-accent/70 transition-colors"
-            />
+          <div className="flex items-center gap-2 min-w-0">
+            <div className="relative w-48 sm:w-64 min-w-0">
+              <Search className="h-4 w-4 text-muted absolute left-3.5 top-1/2 -translate-y-1/2 pointer-events-none" />
+              <input
+                ref={searchInputRef}
+                type="text"
+                value={search}
+                onChange={(e) => setSearch(e.target.value)}
+                placeholder="Filter library (/)..."
+                className="h-9 w-full rounded-full border border-border/80 bg-surface pl-9.5 pr-4 text-[13px] text-fg focus:outline-none focus:border-accent/70 transition-colors"
+              />
+            </div>
+            <BadgePicker settings={settings} onChange={onUpdateSettings} />
           </div>
         </div>
       </div>
@@ -1370,7 +1377,7 @@ export function LibraryView({
         <div className="rounded-xl border border-border bg-surface divide-y divide-border overflow-hidden">
           {filtered.map((entry, idx) => {
             const displayTitle = pickEntryTitle(entry, titleLang);
-            const hasNew = (entry.unreadCount ?? 0) > 0;
+            const hasNew = showUnread && (entry.unreadCount ?? 0) > 0;
             const totalCap = entry.latestAvailable ?? entry.totalChapters;
             const isSelected = selectedIds.has(entry.id);
             const isBroken =
@@ -1457,7 +1464,7 @@ export function LibraryView({
                     Ch. {entry.progress}
                     {totalCap ? ` / ${totalCap}` : ""}
                   </span>
-                  {canIncrement(entry) && <button
+                  {showIncrement && canIncrement(entry) && <button
                     title="Mark next chapter read"
                     onClick={(ev) => {
                       ev.stopPropagation();
@@ -1477,7 +1484,7 @@ export function LibraryView({
         <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-4 xl:grid-cols-5 2xl:grid-cols-6 min-[1960px]:grid-cols-7 gap-4">
           {filtered.map((entry, idx) => {
             const displayTitle = pickEntryTitle(entry, titleLang);
-            const hasNew = (entry.unreadCount ?? 0) > 0;
+            const hasNew = showUnread && (entry.unreadCount ?? 0) > 0;
             const isSelected = selectedIds.has(entry.id);
             const totalCap = entry.latestAvailable ?? entry.totalChapters;
             const progressPct = progressPercent(entry.progress, totalCap);
@@ -1540,7 +1547,7 @@ export function LibraryView({
                         {entry.countryOfOrigin}
                       </span>
                     )}
-                  {entry.isAdult && (
+                  {showAdult && entry.isAdult && (
                     <span className="px-1.5 py-0.5 rounded bg-danger/90 text-white text-[10px] font-semibold">
                       18+
                     </span>
@@ -1548,7 +1555,7 @@ export function LibraryView({
                 </div>
 
                 {/* Hover +1 Quick Action (top-right, unobtrusive) */}
-                {canIncrement(entry) && <button
+                {showIncrement && canIncrement(entry) && <button
                   onClick={(ev) => {
                     ev.stopPropagation();
                     handleIncrementProgress(entry);
@@ -1604,7 +1611,7 @@ export function LibraryView({
                 ? entry.titleRomaji
                 : entry.titleNative;
             const upd = updatesByEntry[entry.id];
-            const hasNew = (entry.unreadCount ?? 0) > 0;
+            const hasNew = showUnread && (entry.unreadCount ?? 0) > 0;
             const isSelected = selectedIds.has(entry.id);
             const isBroken =
               Boolean(settings?.deadSourceAutoHealer) &&
@@ -1729,7 +1736,7 @@ export function LibraryView({
                           <AlertTriangle className="h-2.5 w-2.5" /> Source down
                         </button>
                       )}
-                      {entry.isAdult && (
+                      {showAdult && entry.isAdult && (
                         <span className="px-1.5 py-0.2 rounded bg-danger/20 text-danger font-semibold">
                           18+
                         </span>
@@ -1779,7 +1786,7 @@ export function LibraryView({
                         </span>
                       )}
                       <div className="pill-group pill-compact shrink-0">
-                        {canIncrement(entry) && <button
+                        {showIncrement && canIncrement(entry) && <button
                           onClick={(ev) => {
                             ev.stopPropagation();
                             handleIncrementProgress(entry);
@@ -1789,7 +1796,7 @@ export function LibraryView({
                         >
                           +1
                         </button>}
-                        {hasNew && (
+                        {(entry.unreadCount ?? 0) > 0 && (
                           <button
                             onClick={(ev) => {
                               ev.stopPropagation();
@@ -1813,7 +1820,7 @@ export function LibraryView({
           {filtered.map((entry, idx) => {
             const displayTitle = pickEntryTitle(entry, titleLang);
             const upd = updatesByEntry[entry.id];
-            const hasNew = (entry.unreadCount ?? 0) > 0;
+            const hasNew = showUnread && (entry.unreadCount ?? 0) > 0;
             const isSelected = selectedIds.has(entry.id);
             const isBroken =
               Boolean(settings?.deadSourceAutoHealer) &&
@@ -1897,7 +1904,7 @@ export function LibraryView({
                         <AlertTriangle className="h-3 w-3" /> Down
                       </button>
                     )}
-                    {entry.isAdult && (
+                    {showAdult && entry.isAdult && (
                       <span className="px-1.5 py-0.5 rounded bg-danger/90 text-white text-[10px] font-semibold">
                         18+
                       </span>
@@ -1910,7 +1917,7 @@ export function LibraryView({
                       Ch. {entry.progress}
                       {totalCap ? ` / ${totalCap}` : ""}
                     </span>
-                    {canIncrement(entry) && <button
+                    {showIncrement && canIncrement(entry) && <button
                       onClick={(ev) => {
                         ev.stopPropagation();
                         handleIncrementProgress(entry);

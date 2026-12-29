@@ -85,6 +85,9 @@ pub struct AppSettings {
     pub title_language: String,     // "english" | "romaji" | "native"
     pub show_continue_shelf: bool,
     pub show_country_badges: bool,
+    pub show_adult_badges: bool,
+    pub show_unread_badges: bool,
+    pub show_increment_button: bool,
     pub show_progress_bars: bool,
     // Reader Defaults & Presets
     pub reader_default_mode: String, // "long-strip" | "single-ltr" | "spread-ltr" | "single-rtl" | "spread-rtl"
@@ -158,6 +161,9 @@ impl Default for AppSettings {
             title_language: "english".to_string(),
             show_continue_shelf: true,
             show_country_badges: true,
+            show_adult_badges: true,
+            show_unread_badges: true,
+            show_increment_button: false,
             show_progress_bars: true,
             reader_default_mode: "long-strip".to_string(),
             reader_default_zoom: "fit-height".to_string(),
@@ -410,6 +416,28 @@ pub fn list_db_snapshots_in_dir(backups_dir: &Path) -> Vec<DbSnapshotInfo> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn older_settings_get_badge_defaults_and_save_independent_choices() -> Result<()> {
+        let db = Database::open(Path::new(":memory:"))?;
+        db.with_conn(|conn| {
+            conn.execute(
+                "INSERT INTO settings (key, value_json, updated_at) VALUES ('app', ?1, '2026-01-01')",
+                [r#"{"showCountryBadges":false}"#],
+            )?;
+            Ok(())
+        })?;
+        let mut settings = db.get_settings()?;
+        assert!(!settings.show_country_badges && !settings.show_increment_button);
+        assert!(settings.show_adult_badges && settings.show_unread_badges);
+        settings.show_adult_badges = false;
+        settings.show_increment_button = true;
+        db.save_settings(&settings)?;
+        let saved = db.get_settings()?;
+        assert!(!saved.show_country_badges && !saved.show_adult_badges);
+        assert!(saved.show_increment_button && saved.show_unread_badges);
+        Ok(())
+    }
 
     #[test]
     fn opens_migrates_saves_settings_and_checkpoints() {

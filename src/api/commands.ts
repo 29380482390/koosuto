@@ -327,6 +327,9 @@ export interface AppSettings {
   titleLanguage: "english" | "romaji" | "native";
   showContinueShelf: boolean;
   showCountryBadges: boolean;
+  showAdultBadges: boolean;
+  showUnreadBadges: boolean;
+  showIncrementButton: boolean;
   showProgressBars: boolean;
   // Reader Defaults & Presets
   readerDefaultMode:

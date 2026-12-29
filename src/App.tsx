@@ -583,10 +583,13 @@ export function App() {
     if (!base) return;
     setErrorBanner(null);
     const optimistic = { ...base, ...patch };
+    latestSettingsRef.current = optimistic;
     setSettings(optimistic);
     applyUiPreferences(optimistic);
     try {
       const updated = await api.updateSettings(optimistic);
+      // Earlier writes may finish after another badge or layout change.
+      if (latestSettingsRef.current !== optimistic) return;
       setSettings(updated);
       applyUiPreferences(updated);
     } catch (err) {
@@ -3397,7 +3400,7 @@ export function App() {
                                   In-App Portable Updates
                                 </h2>
                                 <p className="text-xs text-muted">
-                                  Current: <code>v{appInfo?.version ?? "1.2.0"}</code>{" "}
+                                  Current: <code>v{appInfo?.version ?? "1.3.0"}</code>{" "}
                                   · Swaps the executable in place without
                                   touching <code>./data/</code>.
                                 </p>
