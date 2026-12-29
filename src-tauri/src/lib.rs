@@ -10,6 +10,7 @@ pub mod notifications;
 pub mod os_integration;
 pub mod paths;
 pub mod providers;
+pub mod reading;
 pub mod sync_helper;
 pub mod theme;
 pub mod trackers;

@@ -1,6 +1,8 @@
 //! Mirror the signed-in Suwayomi library. Only the server talks to its linked AniList account.
 use crate::db::{AppSettings, Database};
 use crate::engine::{resolve_graphql_url, Connection, EngineManager};
+use crate::providers::RemoteChapter;
+use crate::reading::{cache_source, ChapterIndex};
 use anyhow::{ensure, Context, Result};
 use rusqlite::{params, OptionalExtension, Transaction};
 use serde::{Deserialize, Serialize};
@@ -144,6 +146,24 @@ struct ReadChapter {
 }
 
 #[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ChapterList {
+    total_count: usize,
+    nodes: Vec<Chapter>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Chapter {
+    id: i64,
+    name: String,
+    chapter_number: Option<f64>,
+    is_read: bool,
+    last_page_read: i32,
+    page_count: i32,
+}
+
+#[derive(Deserialize)]
 struct CategoryId {
     id: i64,
 }
@@ -159,6 +179,7 @@ struct Manga {
     thumbnail_url: Option<String>,
     categories: Nodes<CategoryId>,
     unread_count: usize,
+    chapters: Option<ChapterList>,
     latest_read_chapter: Option<ReadChapter>,
     last_read_chapter: Option<LastChapter>,
     track_records: Option<Nodes<Track>>,
@@ -188,12 +209,13 @@ struct MangaPage {
 
 const LIBRARY: &str = r#"
     query Library($offset: Int!) {
-      mangas(condition: {inLibrary: true}, first: 100, offset: $offset) {
+      mangas(condition: {inLibrary: true}, first: 25, offset: $offset) {
         totalCount
         nodes {
           id title url thumbnailUrl sourceId source { name isNsfw }
           categories { nodes { id } }
           unreadCount
+          chapters { totalCount nodes { id name chapterNumber isRead lastPageRead pageCount } }
           latestReadChapter { chapterNumber }
           lastReadChapter { id name chapterNumber isRead lastPageRead pageCount lastReadAt }
           #TRACKS
@@ -417,6 +439,24 @@ fn merge(
                 if let Some(last) = &m.last_read_chapter {
                     import_history(&tx,entry_id,m,last)?;
                 }
+            }
+            // A raw unreadCount includes alternate uploads and chapters covered by tracker
+            // progress. Only replace the offline index with a complete chapter list.
+            if let Some(list) = m.chapters.as_ref().filter(|l| l.nodes.len() == l.total_count) {
+                let raw: Vec<_> = list.nodes.iter().map(|ch| RemoteChapter {
+                    id: ch.id.to_string(),
+                    manga_id: m.id.to_string(),
+                    name: ch.name.clone(),
+                    chapter_number: ch.chapter_number,
+                    scanlator: None,
+                    upload_date: None,
+                    url: String::new(),
+                    page_count: Some(ch.page_count),
+                    is_downloaded: false,
+                    is_read: ch.is_read,
+                    last_page_read: ch.last_page_read,
+                }).collect();
+                cache_source(&tx, &key, &m.id.to_string(), &ChapterIndex::from_source(&raw, total))?;
             }
         }
         tx.commit()?;
@@ -735,6 +775,48 @@ mod tests {
             is_logged_in: true,
             is_token_expired: false,
         }
+    }
+
+    #[tokio::test]
+    async fn reading_shelf_reconciles_tracker_editions_and_server_changes() -> Result<()> {
+        let (db, cfg, engine) = fixture("https://example.org");
+        let connection = engine.connection().await;
+        let chapter = |id, n: f64, read| json!({
+            "id":id, "name":format!("Ch. {n}"), "chapterNumber":n,
+            "isRead":read, "pageCount":20, "lastPageRead":0
+        });
+        let mut m = manga(1);
+        m["trackRecords"]["nodes"][1]["lastChapterRead"] = json!(3);
+        m["lastReadChapter"]["isRead"] = json!(true);
+        m["chapters"] = json!({"totalCount":5, "nodes":[
+            chapter(40, 3., false), chapter(42, 4., false), chapter(43, 4., false),
+            chapter(44, 4.5, true), chapter(45, 4.5, false)
+        ]});
+        let pull_row = |doc: &Value| -> Result<Value> {
+            let rows = [serde_json::from_value(doc.clone())?];
+            merge(&db, &cfg, &connection, &[], Some(&anilist()), &rows)?;
+            Ok(serde_json::to_value(crate::reading::library(&db)?.remove(0))?)
+        };
+        let caught_up = pull_row(&m)?;
+        assert_eq!(caught_up["unreadCount"], 0);
+        assert!(caught_up["resume"].is_null());
+        m["chapters"]["nodes"].as_array_mut().unwrap().push(chapter(46, 6., false));
+        m["chapters"]["totalCount"] = json!(6);
+        let updated = pull_row(&m)?;
+        assert_eq!(updated["unreadCount"], 1);
+        assert_eq!(updated["resume"]["chapterNumber"], 6.0);
+        assert_eq!(updated["resume"]["nextUp"], true);
+        m["lastReadChapter"] = json!({"id":46,"name":"Six","chapterNumber":6,
+            "lastReadAt":"1700000001","lastPageRead":8,"pageCount":20,"isRead":false});
+        let partial = pull_row(&m)?;
+        assert_eq!(partial["resume"]["pageIndex"], 8);
+        assert_eq!(partial["resume"]["nextUp"], false);
+        m["chapters"]["nodes"][5]["isRead"] = json!(true);
+        m["unreadCount"] = json!(0);
+        let finished = pull_row(&m)?;
+        assert_eq!(finished["unreadCount"], 0);
+        assert!(finished["resume"].is_null());
+        Ok(())
     }
 
     #[tokio::test]

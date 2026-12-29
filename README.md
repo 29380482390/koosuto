@@ -3,7 +3,7 @@
   <h1>Koosuto</h1>
   <p><strong>A fast, 100% portable, AniList-first desktop manga reader for Linux &amp; Windows.</strong></p>
   <p>
-    <a href="https://github.com/29380482390/koosuto/releases"><img src="https://img.shields.io/badge/version-1.2.0-d4845a?style=flat-square" alt="Version 1.2.0" /></a>
+    <a href="https://github.com/29380482390/koosuto/releases"><img src="https://img.shields.io/badge/version-1.3.0-d4845a?style=flat-square" alt="Version 1.3.0" /></a>
     <img src="https://img.shields.io/badge/platform-Linux%20%7C%20Windows-1f1b18?style=flat-square" alt="Linux & Windows" />
     <img src="https://img.shields.io/badge/stack-Tauri%20v2%20%C2%B7%20Rust%20%C2%B7%20React-322c26?style=flat-square" alt="Tauri v2, Rust, React" />
     <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-6fa87a?style=flat-square" alt="MIT License" /></a>
@@ -29,6 +29,7 @@ Koosuto syncs natively with your **Linux GTK / Matugen** palette (with optional 
 
 ## Features
 
+- **Library badges:** Open **Badges** beside **Filter library** to show or hide unread counts, the 18+ label, country of origin, and the **+1** shortcut. The shortcut marks the next chapter read and is hidden by default. You can also right-click a manga to mark the next chapter read.
 - **100% Portable & Cloud-Sync Friendly:** Drop the executable anywhere — everything lives inside `./data/` beside the binary. Includes a 1-click **Syncthing `.stignore` generator** (syncs only `app.db` ~1–2 MB across Linux & Windows) and an automatic **Conflict DB Merger** if cloud sync creates a conflicted copy.
 - **AniList-First + Secondary Trackers:** Bi-directional AniList OAuth2 sync (custom lists, scores, start/finish dates, offline SQLite sync queue) plus optional **MyAnimeList** & **MangaUpdates** progress mirroring, global **Incognito**, and per-manga **Private / Do Not Sync** controls.
 - **Cross-Extension Matcher & Source Resilience:** Managed portable **Suwayomi-Server** sidecar (or remote Suwayomi with Basic/Bearer auth) supporting Mihon/Keiyoushi `index.pb` repos. Features parallel multi-source search, **Direct URL / Paste-to-Bind**, 1-click **Per-Chapter Fallback**, speculative **Release Cadence Predictor**, opt-in **Dead-Source Auto-Healer**, and a **Bulk Source Migration Wizard**.
@@ -116,6 +117,16 @@ bash scripts/build-portable.sh
 
 # Package clean shareable archives + latest.json with SHA-256 checksums (outputs to release/)
 bash scripts/pack-release.sh "Release notes here"
+```
+
+### Testing reading progress
+
+The regression tests use temporary local files, SQLite fixtures and a mock Suwayomi server.
+They run without a personal library or login. The frontend tests render every library layout using React and Vite.
+
+```bash
+npm test
+TZ=UTC cargo test --manifest-path src-tauri/Cargo.toml
 ```
 
 ---

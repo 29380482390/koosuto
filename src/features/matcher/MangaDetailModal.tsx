@@ -7,6 +7,7 @@ import {
   useCallback,
 } from "react";
 import { createPortal } from "react-dom";
+import { hasReadChapter, nextUnreadIndex, progressPercent } from "@/features/library/progress";
 import {
   X,
   Search,
@@ -513,25 +514,11 @@ export function MangaDetailModal({
   }, [chapters]);
 
   const hasRead = useCallback((ch: NormalizedChapter) =>
-    ch.isRead || ch.alternatives.some((alt) => alt.isRead) ||
-    historyMap[ch.id]?.completed || (ch.chapterNumber !== null && ch.chapterNumber <= entry.progress),
-    [historyMap, entry.progress]);
-
-  const targetResumeIndex = useMemo(() => {
-    if (chapters.length === 0) return -1;
-    for (let i = chapters.length - 1; i >= 0; i--) {
-      const ch = chapters[i];
-      if (
-        !ch.isOutlier &&
-        !hasRead(ch) &&
-        ch.chapterNumber !== null &&
-        ch.chapterNumber > entry.progress + 0.01
-      ) {
-        return i;
-      }
-    }
-    return 0;
-  }, [chapters, entry.progress, hasRead]);
+    hasReadChapter(ch, entry.progress, historyMap), [historyMap, entry.progress]);
+  const targetResumeIndex = useMemo(
+    () => nextUnreadIndex(chapters, entry.progress, historyMap),
+    [chapters, entry.progress, historyMap]
+  );
 
   // Auto-scroll chapter list to next unread / latest read chapter
   useEffect(() => {
@@ -656,15 +643,14 @@ export function MangaDetailModal({
   };
 
   const latestKnownTotal =
-    entry.totalChapters ??
     (chapters.length > 0
       ? Math.max(
           0,
           ...chapters
             .filter((c) => !c.isOutlier && c.chapterNumber !== null)
-            .map((c) => Math.floor(c.chapterNumber!))
+            .map((c) => c.chapterNumber!)
         )
-      : null);
+      : entry.latestAvailable ?? entry.totalChapters);
 
   // Speculative Release Cadence Predictor (computed strictly from previous upload dates)
   const cadence = useMemo(
@@ -772,10 +758,7 @@ export function MangaDetailModal({
     }
   };
 
-  const progressPct =
-    latestKnownTotal && latestKnownTotal > 0
-      ? Math.min(100, Math.round((entry.progress / latestKnownTotal) * 100))
-      : 0;
+  const progressPct = progressPercent(entry.progress, latestKnownTotal);
 
   return (
     <div
@@ -959,6 +942,10 @@ export function MangaDetailModal({
                           : `Start · Ch. ${chapters[targetResumeIndex].chapterNumber}`
                         : "Continue"}
                     </button>
+                  ) : entry.binding ? (
+                    <span className="pill-btn inline-flex items-center gap-2 h-9 px-4 text-xs font-semibold">
+                      {chaptersLoading ? "Loading…" : chapters.length ? "Caught up" : "No chapters"}
+                    </span>
                   ) : (
                     <button
                       onClick={() => setMode("matcher")}
@@ -1934,13 +1921,8 @@ export function MangaDetailModal({
                       const showAlts = expandedAltId === ch.id;
                       const isChecked = selectedChapterIds.has(ch.id);
                       const inProgressPct =
-                        hist && !hist.completed && hist.totalPages > 0
-                          ? Math.min(
-                              100,
-                              Math.round(
-                                ((hist.pageIndex + 1) / hist.totalPages) * 100
-                              )
-                            )
+                        hist && !isRead && hist.totalPages > 0
+                          ? progressPercent(hist.pageIndex + 1, hist.totalPages)
                           : 0;
 
                       return (
@@ -2004,10 +1986,9 @@ export function MangaDetailModal({
                                 <span className="text-muted font-normal truncate">
                                   {ch.rawName}
                                 </span>
-                                {hist && !hist.completed && hist.pageIndex > 0 && (
+                                {hist && !isRead && hist.pageIndex > 0 && (
                                   <span className="px-1.5 py-0.2 rounded bg-accent/15 text-accent text-[10px] font-medium shrink-0">
-                                    Page {hist.pageIndex + 1}/
-                                    {Math.max(1, hist.totalPages)}
+                                    Page {hist.pageIndex + 1}{hist.totalPages > 0 ? `/${hist.totalPages}` : ""}
                                   </span>
                                 )}
                                 {ch.isOutlier && (
@@ -2202,7 +2183,8 @@ export function MangaDetailModal({
                     </span>
                     <button
                       onClick={() => handleSetProgress(entry.progress + 1)}
-                      className="p-1 rounded border border-border bg-window hover:border-accent cursor-pointer"
+                      disabled={latestKnownTotal != null && entry.progress + 1 > latestKnownTotal}
+                      className="p-1 rounded border border-border bg-window hover:border-accent cursor-pointer disabled:opacity-40"
                     >
                       <Plus className="h-3 w-3" />
                     </button>

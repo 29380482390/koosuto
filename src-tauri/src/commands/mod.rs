@@ -22,6 +22,7 @@ use crate::providers::suwayomi::{
     DownloadQueueStatus, ExtensionInfo, SuwayomiProvider,
 };
 use crate::providers::{PagedMangaList, RemoteManga, SourceInfo, SourceProvider};
+use crate::reading::{self, ChapterIndex};
 use crate::theme::{resolve_theme_from_settings, ThemeTokens};
 use crate::trackers::anilist::{
     await_localhost_oauth_token, AniListClient, AniListMangaStats, AniListMediaDetails,
@@ -29,7 +30,7 @@ use crate::trackers::anilist::{
 };
 use crate::trackers::{suwayomi, sync_queue};
 use crate::trackers::{
-    AniListSearchHit, LibraryEntry, QueueFlushReport, SourceBindingInfo, SyncOutcome,
+    AniListSearchHit, QueueFlushReport, SourceBindingInfo, SyncOutcome,
     TrackerAccount, TrackerProgressMutation, TrackerProvider,
 };
 use crate::updates::{self, ExtensionHealthItem, UpdateFeedItem};
@@ -500,8 +501,8 @@ pub async fn sync_suwayomi_library(state: State<'_, AppState>, retry: bool) -> R
 }
 
 #[tauri::command]
-pub fn get_library_entries(state: State<'_, AppState>) -> Result<Vec<LibraryEntry>, String> {
-    sync_queue::list_library_entries(&state.db).map_err(|e| e.to_string())
+pub async fn get_library_entries(state: State<'_, AppState>) -> Result<Vec<reading::LibraryRow>, String> {
+    reading::library(&state.db).map_err(|e| e.to_string())
 }
 
 #[tauri::command]
@@ -928,9 +929,10 @@ pub fn get_entry_chapter_history(
         .with_conn(|conn| {
             let mut stmt = conn.prepare(
                 r#"
-                SELECT chapter_id, page_index, total_pages, completed, read_at
-                FROM chapter_history
-                WHERE library_entry_id = ?1
+                SELECT h.chapter_id, h.page_index, h.total_pages,
+                       h.completed OR (h.total_pages > 0 AND h.page_index >= h.total_pages - 1), h.read_at
+                FROM chapter_history h JOIN source_bindings b ON b.library_entry_id=h.library_entry_id
+                WHERE h.library_entry_id = ?1 AND h.source_id=b.source_id
                 "#,
             )?;
             let rows = stmt.query_map(rusqlite::params![entry_id], |r| {
@@ -1148,6 +1150,7 @@ pub async fn fetch_manga_chapters(
     force_refresh: Option<bool>,
 ) -> Result<Vec<NormalizedChapter>, String> {
     let refresh = force_refresh.unwrap_or(false) || state.engine.status().await.mode != "remote";
+    let scope = suwayomi::scope(&state.db.get_settings().map_err(|e| e.to_string())?);
     let raw = match provider_type.as_deref() {
         Some(pt) => state
             .composite
@@ -1161,10 +1164,13 @@ pub async fn fetch_manga_chapters(
             .map_err(|e| e.to_string())?,
     };
     let normalized = normalize_and_validate_chapters(&raw, known_total);
-    Ok(deduplicate_chapters(
-        normalized,
-        preferred_scanlator.as_deref(),
-    ))
+    let chapters = deduplicate_chapters(normalized, preferred_scanlator.as_deref());
+    if provider_type.as_deref() != Some("local") && manga_id.parse::<i64>().is_ok() {
+        let index = ChapterIndex::new(&chapters);
+        state.db.with_conn(|conn| reading::cache_source(conn, &scope, &manga_id, &index))
+            .map_err(|e| e.to_string())?;
+    }
+    Ok(chapters)
 }
 
 #[tauri::command]
@@ -1469,6 +1475,7 @@ pub async fn record_chapter_read_progress(
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ContinueReadingItem {
+    pub next_up: bool,
     pub entry_id: i64,
     pub title_romaji: String,
     pub title_english: Option<String>,
@@ -1489,79 +1496,15 @@ pub struct ContinueReadingItem {
 }
 
 #[tauri::command]
-pub fn get_continue_reading(
+pub async fn get_continue_reading(
     state: State<'_, AppState>,
     limit: Option<usize>,
 ) -> Result<Vec<ContinueReadingItem>, String> {
-    let max_items = limit.unwrap_or(6) as i64;
-    let scope = suwayomi::scope(&state.db.get_settings().map_err(|e| e.to_string())?);
-    state
-        .db
-        .with_conn(|conn| {
-            let mut stmt = conn.prepare(
-                r#"
-                SELECT
-                    h.library_entry_id,
-                    e.title_romaji,
-                    e.title_english,
-                    e.title_native,
-                    COALESCE(NULLIF(e.custom_cover_url, ''), e.cover_url),
-                    COALESCE(b.provider_type, 'suwayomi'),
-                    h.source_id,
-                    COALESCE(b.source_name, 'Source'),
-                    COALESCE(b.manga_id, ''),
-                    h.chapter_id,
-                    h.chapter_number,
-                    h.chapter_title,
-                    h.page_index,
-                    h.total_pages,
-                    h.completed,
-                    h.read_at,
-                    h.last_page_url
-                FROM chapter_history h
-                INNER JOIN (
-                    SELECT library_entry_id, MAX(read_at) AS max_read_at
-                    FROM chapter_history
-                    GROUP BY library_entry_id
-                ) latest
-                    ON latest.library_entry_id = h.library_entry_id
-                    AND latest.max_read_at = h.read_at
-                INNER JOIN library_entries e ON e.id = h.library_entry_id
-                LEFT JOIN source_bindings b ON b.library_entry_id = e.id
-                WHERE b.manga_id IS NOT NULL
-                  AND (b.server_scope IS NULL OR b.server_scope=?2)
-                  AND (e.suwayomi_only=0 OR EXISTS (SELECT 1 FROM suwayomi_items s
-                       WHERE s.scope=?2 AND s.entry_id=e.id AND s.active=1))
-                ORDER BY h.read_at DESC
-                LIMIT ?1
-                "#,
-            )?;
-
-            let rows = stmt.query_map(rusqlite::params![max_items, scope], |r| {
-                Ok(ContinueReadingItem {
-                    entry_id: r.get(0)?,
-                    title_romaji: r.get(1)?,
-                    title_english: r.get(2)?,
-                    title_native: r.get(3)?,
-                    cover_url: r.get(4)?,
-                    last_page_url: r.get(16).unwrap_or(None),
-                    provider_type: r.get(5)?,
-                    source_id: r.get(6)?,
-                    source_name: r.get(7)?,
-                    manga_id: r.get(8)?,
-                    chapter_id: r.get(9)?,
-                    chapter_number: r.get(10)?,
-                    chapter_title: r.get(11)?,
-                    page_index: r.get(12)?,
-                    total_pages: r.get(13)?,
-                    completed: r.get::<_, i32>(14)? != 0,
-                    read_at: r.get(15)?,
-                })
-            })?;
-
-            Ok(rows.filter_map(Result::ok).collect())
-        })
-        .map_err(|e| e.to_string())
+    let mut items: Vec<_> = reading::library(&state.db).map_err(|e| e.to_string())?
+        .into_iter().filter_map(|row| row.resume).collect();
+    items.sort_by(|a, b| b.read_at.cmp(&a.read_at));
+    items.truncate(limit.unwrap_or(6));
+    Ok(items)
 }
 
 #[tauri::command]
@@ -1607,6 +1550,7 @@ pub fn get_reading_history(
 
             let rows = stmt.query_map(rusqlite::params![max_items, scope], |r| {
                 Ok(ContinueReadingItem {
+                    next_up: false,
                     entry_id: r.get(0)?,
                     title_romaji: r.get(1)?,
                     title_english: r.get(2)?,
@@ -2141,7 +2085,9 @@ pub fn get_chapter_resume_page(
         .with_conn(|conn| {
             let page: Option<(i32, i32)> = conn
                 .query_row(
-                    "SELECT page_index, completed FROM chapter_history WHERE library_entry_id = ?1 AND chapter_id = ?2 ORDER BY read_at DESC LIMIT 1",
+                    "SELECT h.page_index, h.completed OR (h.total_pages>0 AND h.page_index>=h.total_pages-1)
+                     FROM chapter_history h JOIN source_bindings b ON b.library_entry_id=h.library_entry_id
+                     WHERE h.library_entry_id=?1 AND h.chapter_id=?2 AND h.source_id=b.source_id",
                     rusqlite::params![entry_id, chapter_id],
                     |r| Ok((r.get(0)?, r.get(1)?)),
                 )
@@ -2846,6 +2792,8 @@ pub fn match_local_series_to_anilist(
                 VALUES (?1, 'local', 'koosuto-local', 'Local CBZ', ?2, ?2, ?3, ?4)
                 ON CONFLICT(library_entry_id) DO UPDATE SET
                     provider_type = 'local',
+                    server_scope = NULL,
+                    chapter_index = NULL,
                     source_id = 'koosuto-local',
                     source_name = 'Local CBZ',
                     manga_id = excluded.manga_id,

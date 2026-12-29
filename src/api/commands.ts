@@ -327,6 +327,9 @@ export interface AppSettings {
   titleLanguage: "english" | "romaji" | "native";
   showContinueShelf: boolean;
   showCountryBadges: boolean;
+  showAdultBadges: boolean;
+  showUnreadBadges: boolean;
+  showIncrementButton: boolean;
   showProgressBars: boolean;
   // Reader Defaults & Presets
   readerDefaultMode:
@@ -461,6 +464,9 @@ export interface SuwayomiLibrary {
 }
 
 export interface LibraryEntry {
+  unreadCount: number | null;
+  latestAvailable: number | null;
+  resume: ContinueReadingItem | null;
   suwayomi?: { categoryIds: number[]; unread: number; tracked: boolean } | null;
   id: number;
   anilistId: number | null;
@@ -663,6 +669,7 @@ export interface BackupImportReport {
 }
 
 export interface ContinueReadingItem {
+  nextUp: boolean;
   entryId: number;
   titleRomaji: string;
   titleEnglish: string | null;

@@ -5,7 +5,8 @@ use crate::matching::normalize::{
     max_validated_chapter, normalize_and_validate_chapters, NormalizedChapter,
 };
 use crate::providers::SourceProvider;
-use crate::trackers::sync_queue;
+use crate::reading::{cache_source, count_unread, ChapterIndex};
+use crate::trackers::{suwayomi, sync_queue};
 use anyhow::Result;
 use futures_util::future::join_all;
 use serde::Serialize;
@@ -57,13 +58,14 @@ pub async fn check_reading_updates<P: SourceProvider + 'static>(
     check_better_sources: bool,
 ) -> Result<Vec<UpdateFeedItem>> {
     let entries = sync_queue::list_library_entries(db)?;
+    let scope = suwayomi::scope(&db.get_settings()?);
     let reading_bound: Vec<_> = entries
         .into_iter()
         .filter(|e| {
             (e.status == "CURRENT" || e.status == "REPEATING")
                 && e.binding
                     .as_ref()
-                    .map(|b| b.provider_type == "suwayomi")
+                    .map(|b| matches!(b.provider_type.as_str(), "suwayomi" | "local"))
                     .unwrap_or(false)
         })
         .collect();
@@ -76,6 +78,7 @@ pub async fn check_reading_updates<P: SourceProvider + 'static>(
     let tasks = reading_bound.into_iter().map(|entry| {
         let sem = sem.clone();
         let db = db.clone();
+        let scope = &scope;
         async move {
             let _permit = sem.acquire_owned().await.ok()?;
             let binding = entry.binding.clone()?;
@@ -113,20 +116,16 @@ pub async fn check_reading_updates<P: SourceProvider + 'static>(
             let deduped = deduplicate_chapters(normalized, entry.scanlator_preference.as_deref());
             let latest_val = max_validated_chapter(&deduped);
 
-            let unread_count = deduped
-                .iter()
-                .filter(|c| {
-                    !c.is_outlier
-                        && c.chapter_number
-                            .map(|n| n > entry.progress as f64 + 0.01)
-                            .unwrap_or(false)
-                })
-                .count();
+            let index = ChapterIndex::new(&deduped);
+            if binding.provider_type == "suwayomi" {
+                db.with_conn(|conn| cache_source(conn, scope, &binding.manga_id, &index)).ok()?;
+            }
+            let unread_count = count_unread(&db, &entry, &index).ok()?;
 
             let latest_chapter = deduped.iter().find(|c| !c.is_outlier).cloned();
 
             let mut better_source_hint = None;
-            if check_better_sources {
+            if check_better_sources && binding.provider_type != "local" {
                 if let Ok(cands) =
                     matcher::search_sources_for_entry(provider, &db, &entry, None).await
                 {

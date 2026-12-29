@@ -47,7 +47,7 @@ impl LocalCbzProvider {
             }
 
             if path.is_dir() {
-                let chapters = self.scan_chapters_in_dir(&path)?;
+                let chapters = Self::scan_chapters_in_dir(&path, false)?;
                 if !chapters.is_empty() {
                     list.push(LocalSeriesSummary {
                         id: path.to_string_lossy().to_string(),
@@ -77,7 +77,36 @@ impl LocalCbzProvider {
         Ok(list)
     }
 
-    fn scan_chapters_in_dir(&self, series_dir: &Path) -> Result<Vec<RemoteChapter>> {
+    // A library refresh only needs filenames; avoid opening every CBZ.
+    pub fn chapter_index(path: &Path) -> Result<Vec<RemoteChapter>> {
+        if path.is_dir() {
+            Self::scan_chapters_in_dir(path, false)
+        } else if path.is_file() && is_cbz_archive(path) {
+            Ok(vec![Self::single_archive(path, None)])
+        } else {
+            Ok(Vec::new())
+        }
+    }
+
+    fn single_archive(path: &Path, page_count: Option<i32>) -> RemoteChapter {
+        let name = path.file_stem().and_then(|s| s.to_str()).unwrap_or("Chapter 1");
+        let id = path.to_string_lossy().to_string();
+        RemoteChapter {
+            id: id.clone(),
+            manga_id: id.clone(),
+            name: name.into(),
+            chapter_number: parse_chapter_number(name, None).or(Some(1.0)),
+            scanlator: Some("Local CBZ".into()),
+            upload_date: None,
+            url: id,
+            page_count,
+            is_downloaded: true,
+            is_read: false,
+            last_page_read: 0,
+        }
+    }
+
+    fn scan_chapters_in_dir(series_dir: &Path, count_pages: bool) -> Result<Vec<RemoteChapter>> {
         let mut chapters = Vec::new();
         let mut direct_images = Vec::new();
 
@@ -98,7 +127,11 @@ impl LocalCbzProvider {
                     .unwrap_or(name)
                     .to_string();
                 let ch_num = parse_chapter_number(&stem, None);
-                let page_count = count_cbz_images(&path).ok().map(|c| c as i32);
+                let page_count = if count_pages {
+                    count_cbz_images(&path).ok().map(|c| c as i32)
+                } else {
+                    None
+                };
                 chapters.push(RemoteChapter {
                     id: path.to_string_lossy().to_string(),
                     manga_id: series_dir.to_string_lossy().to_string(),
@@ -384,27 +417,10 @@ impl SourceProvider for LocalCbzProvider {
     async fn fetch_chapters(&self, manga_id: &str, _force_refresh: bool) -> Result<Vec<RemoteChapter>> {
         let path = Path::new(manga_id);
         if path.is_dir() {
-            self.scan_chapters_in_dir(path)
+            Self::scan_chapters_in_dir(path, true)
         } else if is_cbz_archive(path) {
-            let name = path
-                .file_stem()
-                .and_then(|s| s.to_str())
-                .unwrap_or("Chapter 1")
-                .to_string();
             let page_count = count_cbz_images(path).ok().map(|c| c as i32);
-            Ok(vec![RemoteChapter {
-                id: manga_id.to_string(),
-                manga_id: manga_id.to_string(),
-                name: name.clone(),
-                chapter_number: parse_chapter_number(&name, None).or(Some(1.0)),
-                scanlator: Some("Local CBZ".to_string()),
-                upload_date: None,
-                url: manga_id.to_string(),
-                page_count,
-                is_downloaded: true,
-                is_read: false,
-                last_page_read: 0,
-            }])
+            Ok(vec![Self::single_archive(path, page_count)])
         } else {
             Ok(Vec::new())
         }

@@ -1,4 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from "react";
+import { canIncrement, hasReadChapter, nextUnreadIndex, progressPercent } from "./progress";
+import { BadgePicker } from "./BadgePicker";
 import {
   RefreshCw,
   Search,
@@ -283,7 +285,7 @@ export function LibraryView({
 
   const smartCollectionMatches = (e: LibraryEntry, id: string): boolean => {
     if (id === "unread-updates") {
-      return (updatesByEntry[e.id]?.unreadCount ?? 0) > 0;
+      return (e.unreadCount ?? 0) > 0;
     }
     if (id === "downloaded") {
       return (
@@ -315,7 +317,7 @@ export function LibraryView({
       ).length;
     }
     return out;
-  }, [entries, updatesByEntry, downloadedEntryIds]);
+  }, [entries, downloadedEntryIds]);
 
   // Close right-click context menu on Escape, click-outside, or scroll
   useEffect(() => {
@@ -408,6 +410,9 @@ export function LibraryView({
   }, []);
 
   const layout = settings?.libraryLayout ?? "comfortable";
+  const showUnread = settings?.showUnreadBadges ?? true;
+  const showAdult = settings?.showAdultBadges ?? true;
+  const showIncrement = settings?.showIncrementButton ?? false;
   const titleLang = settings?.titleLanguage ?? "english";
 
   const customLists = useMemo(() => {
@@ -432,8 +437,8 @@ export function LibraryView({
   }, [entries]);
   const inTab = useMemo(() => groups.get(activeTab) ?? [], [groups, activeTab]);
   const totalWithNew = useMemo(() => inTab.filter((entry) =>
-    (updatesByEntry[entry.id]?.unreadCount ?? entry.suwayomi?.unread ?? 0) > 0
-  ).length, [inTab, updatesByEntry]);
+    (entry.unreadCount ?? 0) > 0
+  ).length, [inTab]);
   const unboundInTab = useMemo(() => inTab.filter((e) => !e.binding), [inTab]);
 
   const quickCounts = useMemo(() => {
@@ -455,10 +460,7 @@ export function LibraryView({
       if (quickFilter === "unbound" && e.binding) return false;
       if (quickFilter === "private" && !e.privateMode) return false;
       if (quickFilter === "adult" && !e.isAdult) return false;
-      if (onlyNewChapters) {
-        const upd = updatesByEntry[e.id];
-        if (!(upd?.unreadCount ?? e.suwayomi?.unread)) return false;
-      }
+      if (onlyNewChapters && !e.unreadCount) return false;
       if (
         !useCategories && customListFilter !== "all" &&
         !e.customLists.includes(customListFilter)
@@ -485,20 +487,12 @@ export function LibraryView({
         return b.pinned ? 1 : -1;
       }
       // Float newly updated chapters to top next
-      const ua = updatesByEntry[a.id]?.unreadCount ?? 0;
-      const ub = updatesByEntry[b.id]?.unreadCount ?? 0;
+      const ua = a.unreadCount ?? 0;
+      const ub = b.unreadCount ?? 0;
       if ((ub > 0) !== (ua > 0)) return ub > 0 ? 1 : -1;
 
       if (sortBy === "unread") {
-        const unreadOf = (e: LibraryEntry) => {
-          const checked = updatesByEntry[e.id]?.unreadCount ?? e.suwayomi?.unread;
-          if (checked !== undefined) return checked;
-          if (e.totalChapters && e.totalChapters > e.progress) {
-            return e.totalChapters - e.progress;
-          }
-          return 0;
-        };
-        const diff = unreadOf(b) - unreadOf(a);
+        const diff = ub - ua;
         if (diff !== 0) return diff;
       }
       if (sortBy === "title") {
@@ -524,7 +518,6 @@ export function LibraryView({
     onlyNewChapters,
     customListFilter,
     search,
-    updatesByEntry,
     sortBy,
     titleLang,
   ]);
@@ -613,13 +606,14 @@ export function LibraryView({
             e.totalChapters,
             e.scanlatorPreference
           );
+          const history = Object.fromEntries((await api.getEntryChapterHistory(e.id)).map(h => [h.chapterId, h]));
           const unread = chs
             .filter(
               (c) =>
                 !c.isOutlier &&
                 !c.isDownloaded &&
                 c.chapterNumber !== null &&
-                c.chapterNumber > e.progress + 0.01
+                !hasReadChapter(c, e.progress, history)
             )
             .sort((a, b) => (a.chapterNumber ?? 0) - (b.chapterNumber ?? 0))
             .slice(0, 5);
@@ -667,49 +661,46 @@ export function LibraryView({
     }
   };
 
-  const handleResumeContinue = async (item: ContinueReadingItem) => {
-    const entry = entries.find((e) => e.id === item.entryId) ?? null;
-    if (!entry) return;
-    setResumingId(item.entryId);
+  const openUnread = async (entry: LibraryEntry, item?: ContinueReadingItem) => {
+    const binding = entry.binding;
+    if (!binding) return;
+    setResumingId(entry.id);
     setToast(null);
     try {
-      const chapters = await api.fetchMangaChapters(
-        item.mangaId,
-        item.providerType,
-        entry.totalChapters,
-        entry.scanlatorPreference
-      );
-      let idx = chapters.findIndex((c) => c.id === item.chapterId);
-      if (idx < 0) {
+      const [chapters, saved] = await Promise.all([
+        api.fetchMangaChapters(binding.mangaId, binding.providerType, entry.totalChapters, entry.scanlatorPreference),
+        api.getEntryChapterHistory(entry.id),
+      ]);
+      const history = Object.fromEntries(saved.map(h => [h.chapterId, h]));
+      let idx = nextUnreadIndex(chapters, entry.progress, history);
+      let initialPage: number | undefined;
+      if (item && !item.nextUp) {
         // The last read scanlation can be a non-primary edition.
-        idx = chapters.findIndex((c) => c.alternatives.some((a) => a.id === item.chapterId));
-        if (idx < 0) {
-          onSelectEntry(entry);
-          return;
+        const partial = chapters.findIndex(c => !c.isOutlier && !hasReadChapter(c, entry.progress, history) &&
+          (c.id === item.chapterId || c.alternatives.some(a => a.id === item.chapterId)));
+        if (partial >= 0) {
+          idx = partial;
+          initialPage = item.pageIndex;
+          const primary = chapters[idx];
+          const edition = primary.alternatives.find(a => a.id === item.chapterId);
+          if (edition) chapters[idx] = { ...edition, alternatives: [
+            { ...primary, alternatives: [] },
+            ...primary.alternatives.filter(a => a.id !== item.chapterId),
+          ] };
         }
-        const primary = chapters[idx];
-        const edition = primary.alternatives.find((a) => a.id === item.chapterId)!;
-        chapters[idx] = { ...edition, alternatives: [
-          { ...primary, alternatives: [] },
-          ...primary.alternatives.filter((a) => a.id !== item.chapterId),
-        ] };
       }
-      let initialPage: number | undefined = item.completed
-        ? 0
-        : item.pageIndex;
-
-      // If the last chapter was completed and a newer chapter exists, jump straight to the next chapter!
-      if (item.completed && idx > 0) {
-        idx = idx - 1;
-        initialPage = 0;
+      if (idx < 0) {
+        await onRefresh();
+        setToast("You're caught up.");
+        return;
       }
 
       onOpenReader({
         entry,
         title: pickEntryTitle(entry, titleLang),
-        providerType: item.providerType === "local" ? "local" : "suwayomi",
-        sourceId: item.sourceId,
-        sourceName: item.sourceName,
+        providerType: binding.providerType === "local" ? "local" : "suwayomi",
+        sourceId: binding.sourceId,
+        sourceName: binding.sourceName,
         chapters,
         chapterIndex: idx,
         initialPage,
@@ -722,6 +713,7 @@ export function LibraryView({
   };
 
   const handleIncrementProgress = async (entry: LibraryEntry) => {
+    if (!canIncrement(entry)) return;
     try {
       const res = await api.updateEntryProgress(entry.id, entry.progress + 1);
       await onRefresh();
@@ -746,38 +738,6 @@ export function LibraryView({
     setShowAddLocal(false);
     setActiveTab(useCategories ? "OTHER" : "LOCAL");
     await onRefresh();
-  };
-
-  const openNextUnreadFromUpdate = (
-    entry: LibraryEntry,
-    upd: UpdateFeedItem
-  ) => {
-    if (!upd.allChapters.length) {
-      onSelectEntry(entry);
-      return;
-    }
-    let targetIdx = 0;
-    for (let i = upd.allChapters.length - 1; i >= 0; i--) {
-      const ch = upd.allChapters[i];
-      if (
-        !ch.isOutlier &&
-        ch.chapterNumber !== null &&
-        ch.chapterNumber > entry.progress + 0.01
-      ) {
-        targetIdx = i;
-        break;
-      }
-    }
-    onOpenReader({
-      entry,
-      title: pickEntryTitle(entry, titleLang),
-      providerType:
-        entry.binding?.providerType === "local" ? "local" : "suwayomi",
-      sourceId: entry.binding?.sourceId ?? "suwayomi",
-      sourceName: upd.boundSourceName,
-      chapters: upd.allChapters,
-      chapterIndex: targetIdx,
-    });
   };
 
   const gridClass =
@@ -915,13 +875,7 @@ export function LibraryView({
           >
             {continueItems.slice(0, 3).map((item) => {
               const title = pickEntryTitle(item, titleLang);
-              const pct =
-                item.totalPages > 0
-                  ? Math.min(
-                      100,
-                      Math.round(((item.pageIndex + 1) / item.totalPages) * 100)
-                    )
-                  : 0;
+              const pct = progressPercent(item.pageIndex + 1, item.totalPages);
               const isBusy = resumingId === item.entryId;
               const pal = settings?.coverPaletteTinting
                 ? continuePalettes[item.entryId]
@@ -929,7 +883,10 @@ export function LibraryView({
               return (
                 <button
                   key={`${item.entryId}:${item.chapterId}`}
-                  onClick={() => handleResumeContinue(item)}
+                  onClick={() => {
+                    const entry = entries.find(e => e.id === item.entryId);
+                    if (entry) openUnread(entry, item);
+                  }}
                   disabled={isBusy}
                   style={
                     pal
@@ -994,23 +951,21 @@ export function LibraryView({
                           ? `Ch. ${item.chapterNumber}`
                           : item.chapterTitle}
                         {" · "}
-                        {item.completed
-                          ? "Finished — Next Ch."
-                          : `Page ${item.pageIndex + 1} / ${Math.max(1, item.totalPages)}`}
+                        {item.nextUp ? "Next up" : `Page ${item.pageIndex + 1}${item.totalPages > 0 ? ` / ${item.totalPages}` : ""}`}
                       </div>
                     </div>
 
-                    <div className="flex items-center gap-2.5">
+                    {item.totalPages > 0 && <div className="flex items-center gap-2.5">
                       <div className="h-1.5 flex-1 rounded-full bg-window/85 overflow-hidden">
                         <div
                           className="h-full bg-accent rounded-full transition-all"
-                          style={{ width: `${item.completed ? 100 : pct}%` }}
+                          style={{ width: `${pct}%` }}
                         />
                       </div>
                       <span className="text-[11px] font-semibold tabular-nums text-fg/75 shrink-0">
-                        {item.completed ? "100%" : `${pct}%`}
+                        {pct}%
                       </span>
-                    </div>
+                    </div>}
                   </div>
 
                   <div className="relative z-10 px-4 py-2.5 rounded-full bg-accent text-accent-fg text-xs font-semibold inline-flex items-center gap-1.5 shadow-md group-hover:brightness-108 transition-all shrink-0">
@@ -1239,16 +1194,19 @@ export function LibraryView({
             </span>
           </button>
 
-          <div className="relative">
-            <Search className="h-4 w-4 text-muted absolute left-3.5 top-1/2 -translate-y-1/2 pointer-events-none" />
-            <input
-              ref={searchInputRef}
-              type="text"
-              value={search}
-              onChange={(e) => setSearch(e.target.value)}
-              placeholder="Filter library (/)..."
-              className="h-9 w-48 sm:w-64 rounded-full border border-border/80 bg-surface pl-9.5 pr-4 text-[13px] text-fg focus:outline-none focus:border-accent/70 transition-colors"
-            />
+          <div className="flex items-center gap-2 min-w-0">
+            <div className="relative w-48 sm:w-64 min-w-0">
+              <Search className="h-4 w-4 text-muted absolute left-3.5 top-1/2 -translate-y-1/2 pointer-events-none" />
+              <input
+                ref={searchInputRef}
+                type="text"
+                value={search}
+                onChange={(e) => setSearch(e.target.value)}
+                placeholder="Filter library (/)..."
+                className="h-9 w-full rounded-full border border-border/80 bg-surface pl-9.5 pr-4 text-[13px] text-fg focus:outline-none focus:border-accent/70 transition-colors"
+              />
+            </div>
+            <BadgePicker settings={settings} onChange={onUpdateSettings} />
           </div>
         </div>
       </div>
@@ -1419,8 +1377,8 @@ export function LibraryView({
         <div className="rounded-xl border border-border bg-surface divide-y divide-border overflow-hidden">
           {filtered.map((entry, idx) => {
             const displayTitle = pickEntryTitle(entry, titleLang);
-            const upd = updatesByEntry[entry.id];
-            const hasNew = (upd?.unreadCount ?? 0) > 0;
+            const hasNew = showUnread && (entry.unreadCount ?? 0) > 0;
+            const totalCap = entry.latestAvailable ?? entry.totalChapters;
             const isSelected = selectedIds.has(entry.id);
             const isBroken =
               Boolean(settings?.deadSourceAutoHealer) &&
@@ -1477,15 +1435,15 @@ export function LibraryView({
                           <AlertTriangle className="h-2.5 w-2.5" /> Source down
                         </button>
                       )}
-                      {hasNew && upd && (
+                      {hasNew && (
                         <button
                           onClick={(ev) => {
                             ev.stopPropagation();
-                            openNextUnreadFromUpdate(entry, upd);
+                            openUnread(entry);
                           }}
                           className="px-1.5 py-0.2 rounded bg-accent text-accent-fg text-[10px] font-bold shrink-0 cursor-pointer"
                         >
-                          +{upd.unreadCount} NEW
+                          +{entry.unreadCount} UNREAD
                         </button>
                       )}
                     </div>
@@ -1504,13 +1462,10 @@ export function LibraryView({
                 <div className="flex items-center gap-2 shrink-0 text-xs">
                   <span className="tabular-nums font-medium">
                     Ch. {entry.progress}
-                    {upd?.latestValidatedChapter
-                      ? ` / ${upd.latestValidatedChapter}`
-                      : entry.totalChapters
-                        ? ` / ${entry.totalChapters}`
-                        : ""}
+                    {totalCap ? ` / ${totalCap}` : ""}
                   </span>
-                  <button
+                  {showIncrement && canIncrement(entry) && <button
+                    title="Mark next chapter read"
                     onClick={(ev) => {
                       ev.stopPropagation();
                       handleIncrementProgress(entry);
@@ -1518,7 +1473,7 @@ export function LibraryView({
                     className="px-2 py-1 rounded bg-accent text-accent-fg text-[10px] font-semibold cursor-pointer"
                   >
                     +1
-                  </button>
+                  </button>}
                 </div>
               </div>
             );
@@ -1529,15 +1484,10 @@ export function LibraryView({
         <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-4 xl:grid-cols-5 2xl:grid-cols-6 min-[1960px]:grid-cols-7 gap-4">
           {filtered.map((entry, idx) => {
             const displayTitle = pickEntryTitle(entry, titleLang);
-            const upd = updatesByEntry[entry.id];
-            const hasNew = (upd?.unreadCount ?? 0) > 0;
+            const hasNew = showUnread && (entry.unreadCount ?? 0) > 0;
             const isSelected = selectedIds.has(entry.id);
-            const totalCap =
-              upd?.latestValidatedChapter ?? entry.totalChapters ?? null;
-            const progressPct =
-              totalCap && totalCap > 0
-                ? Math.min(100, Math.round((entry.progress / totalCap) * 100))
-                : 0;
+            const totalCap = entry.latestAvailable ?? entry.totalChapters;
+            const progressPct = progressPercent(entry.progress, totalCap);
 
             return (
               <div
@@ -1579,16 +1529,16 @@ export function LibraryView({
                       <Pin className="h-3 w-3 fill-current" />
                     </span>
                   )}
-                  {hasNew && upd && (
+                  {hasNew && (
                     <button
                       onClick={(ev) => {
                         ev.stopPropagation();
-                        openNextUnreadFromUpdate(entry, upd);
+                        openUnread(entry);
                       }}
-                      title={`Read next new chapter (${upd.unreadCount} unread)`}
+                      title={`Read next chapter (${entry.unreadCount} unread)`}
                       className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-accent text-accent-fg text-[11px] font-bold shadow-md cursor-pointer hover:opacity-90"
                     >
-                      <BookOpen className="h-3 w-3" />+{upd.unreadCount} NEW
+                      <BookOpen className="h-3 w-3" />+{entry.unreadCount} UNREAD
                     </button>
                   )}
                   {(settings?.showCountryBadges ?? true) &&
@@ -1597,7 +1547,7 @@ export function LibraryView({
                         {entry.countryOfOrigin}
                       </span>
                     )}
-                  {entry.isAdult && (
+                  {showAdult && entry.isAdult && (
                     <span className="px-1.5 py-0.5 rounded bg-danger/90 text-white text-[10px] font-semibold">
                       18+
                     </span>
@@ -1605,7 +1555,7 @@ export function LibraryView({
                 </div>
 
                 {/* Hover +1 Quick Action (top-right, unobtrusive) */}
-                <button
+                {showIncrement && canIncrement(entry) && <button
                   onClick={(ev) => {
                     ev.stopPropagation();
                     handleIncrementProgress(entry);
@@ -1614,7 +1564,7 @@ export function LibraryView({
                   title="Mark next chapter read"
                 >
                   +1
-                </button>
+                </button>}
 
                 {/* Seamless Bottom Vignette with Title, Source & Progress */}
                 <div className="absolute inset-x-0 bottom-0 bg-gradient-to-t from-black/92 via-black/65 to-transparent px-3 pt-12 pb-3 text-white space-y-1.5">
@@ -1661,19 +1611,15 @@ export function LibraryView({
                 ? entry.titleRomaji
                 : entry.titleNative;
             const upd = updatesByEntry[entry.id];
-            const hasNew = (upd?.unreadCount ?? 0) > 0;
+            const hasNew = showUnread && (entry.unreadCount ?? 0) > 0;
             const isSelected = selectedIds.has(entry.id);
             const isBroken =
               Boolean(settings?.deadSourceAutoHealer) &&
               Boolean(
                 entry.binding && brokenSourceIds.has(entry.binding.sourceId)
               );
-            const totalCap =
-              upd?.latestValidatedChapter ?? entry.totalChapters ?? null;
-            const progressPct =
-              totalCap && totalCap > 0
-                ? Math.min(100, Math.round((entry.progress / totalCap) * 100))
-                : 0;
+            const totalCap = entry.latestAvailable ?? entry.totalChapters;
+            const progressPct = progressPercent(entry.progress, totalCap);
 
             return (
               <div
@@ -1713,15 +1659,15 @@ export function LibraryView({
                       <Pin className="h-2.5 w-2.5 fill-current" />
                     </span>
                   )}
-                  {hasNew && upd && (
+                  {hasNew && (
                     <button
                       onClick={(ev) => {
                         ev.stopPropagation();
-                        openNextUnreadFromUpdate(entry, upd);
+                        openUnread(entry);
                       }}
                       className="absolute top-1.5 left-1.5 px-1.5 py-0.5 rounded bg-accent text-accent-fg text-[10px] font-bold shadow cursor-pointer"
                     >
-                      +{upd.unreadCount} NEW
+                      +{entry.unreadCount} UNREAD
                     </button>
                   )}
                 </div>
@@ -1790,7 +1736,7 @@ export function LibraryView({
                           <AlertTriangle className="h-2.5 w-2.5" /> Source down
                         </button>
                       )}
-                      {entry.isAdult && (
+                      {showAdult && entry.isAdult && (
                         <span className="px-1.5 py-0.2 rounded bg-danger/20 text-danger font-semibold">
                           18+
                         </span>
@@ -1840,7 +1786,7 @@ export function LibraryView({
                         </span>
                       )}
                       <div className="pill-group pill-compact shrink-0">
-                        <button
+                        {showIncrement && canIncrement(entry) && <button
                           onClick={(ev) => {
                             ev.stopPropagation();
                             handleIncrementProgress(entry);
@@ -1849,12 +1795,12 @@ export function LibraryView({
                           title="Mark next chapter read"
                         >
                           +1
-                        </button>
-                        {hasNew && upd && (
+                        </button>}
+                        {(entry.unreadCount ?? 0) > 0 && (
                           <button
                             onClick={(ev) => {
                               ev.stopPropagation();
-                              openNextUnreadFromUpdate(entry, upd);
+                              openUnread(entry);
                             }}
                             className="pill-btn inline-flex items-center gap-1 px-3 py-1 bg-accent text-accent-fg !border-accent text-xs font-semibold cursor-pointer"
                           >
@@ -1874,19 +1820,15 @@ export function LibraryView({
           {filtered.map((entry, idx) => {
             const displayTitle = pickEntryTitle(entry, titleLang);
             const upd = updatesByEntry[entry.id];
-            const hasNew = (upd?.unreadCount ?? 0) > 0;
+            const hasNew = showUnread && (entry.unreadCount ?? 0) > 0;
             const isSelected = selectedIds.has(entry.id);
             const isBroken =
               Boolean(settings?.deadSourceAutoHealer) &&
               Boolean(
                 entry.binding && brokenSourceIds.has(entry.binding.sourceId)
               );
-            const totalCap =
-              upd?.latestValidatedChapter ?? entry.totalChapters ?? null;
-            const progressPct =
-              totalCap && totalCap > 0
-                ? Math.min(100, Math.round((entry.progress / totalCap) * 100))
-                : 0;
+            const totalCap = entry.latestAvailable ?? entry.totalChapters;
+            const progressPct = progressPercent(entry.progress, totalCap);
 
             return (
               <div
@@ -1932,16 +1874,16 @@ export function LibraryView({
                         <Pin className="h-3 w-3 fill-current" />
                       </span>
                     )}
-                    {hasNew && upd && (
+                    {hasNew && (
                       <button
                         onClick={(ev) => {
                           ev.stopPropagation();
-                          openNextUnreadFromUpdate(entry, upd);
+                          openUnread(entry);
                         }}
-                        title={`Read next new chapter (${upd.unreadCount} unread)`}
+                        title={`Read next chapter (${entry.unreadCount} unread)`}
                         className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-accent text-accent-fg text-[11px] font-bold shadow-md cursor-pointer hover:opacity-90"
                       >
-                        <BookOpen className="h-3 w-3" />+{upd.unreadCount} NEW
+                        <BookOpen className="h-3 w-3" />+{entry.unreadCount} UNREAD
                       </button>
                     )}
                     {(settings?.showCountryBadges ?? true) &&
@@ -1962,7 +1904,7 @@ export function LibraryView({
                         <AlertTriangle className="h-3 w-3" /> Down
                       </button>
                     )}
-                    {entry.isAdult && (
+                    {showAdult && entry.isAdult && (
                       <span className="px-1.5 py-0.5 rounded bg-danger/90 text-white text-[10px] font-semibold">
                         18+
                       </span>
@@ -1975,7 +1917,7 @@ export function LibraryView({
                       Ch. {entry.progress}
                       {totalCap ? ` / ${totalCap}` : ""}
                     </span>
-                    <button
+                    {showIncrement && canIncrement(entry) && <button
                       onClick={(ev) => {
                         ev.stopPropagation();
                         handleIncrementProgress(entry);
@@ -1984,7 +1926,7 @@ export function LibraryView({
                       title="Mark next chapter read"
                     >
                       +1
-                    </button>
+                    </button>}
                   </div>
                 </div>
 
@@ -2082,7 +2024,6 @@ export function LibraryView({
       {contextMenu &&
         (() => {
           const entry = contextMenu.entry;
-          const upd = updatesByEntry[entry.id];
           const title = pickEntryTitle(entry, titleLang);
           return (
             <div
@@ -2110,20 +2051,20 @@ export function LibraryView({
                 Open Details &amp; Chapters
               </button>
 
-              {upd && upd.unreadCount > 0 && (
+              {(entry.unreadCount ?? 0) > 0 && (
                 <button
                   onClick={() => {
                     setContextMenu(null);
-                    openNextUnreadFromUpdate(entry, upd);
+                    openUnread(entry);
                   }}
                   className="w-full px-2.5 py-2 rounded-lg hover:bg-window flex items-center gap-2 text-left text-accent font-medium cursor-pointer"
                 >
                   <Play className="h-3.5 w-3.5" />
-                  Read Next New Chapter (+{upd.unreadCount})
+                  Read Next Chapter (+{entry.unreadCount})
                 </button>
               )}
 
-              <button
+              {canIncrement(entry) && <button
                 onClick={() => {
                   setContextMenu(null);
                   handleIncrementProgress(entry);
@@ -2132,7 +2073,7 @@ export function LibraryView({
               >
                 <Plus className="h-3.5 w-3.5 text-accent" />
                 Mark Ch. {entry.progress + 1} Read (+1)
-              </button>
+              </button>}
 
               <button
                 onClick={() => {
