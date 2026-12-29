@@ -126,5 +126,107 @@ async fn main() {
         rss_after_theme as f64 / 1024.0
     );
 
+    // 4. Bogus-Data Stress Check: Secondary Trackers + Syncthing Conflict DB Merge (200 entries)
+    let t6 = Instant::now();
+    koosuto_lib::trackers::secondary::save_account(&db, "mal", "bogus_tok", "bench_user", true)
+        .expect("save mal");
+    let entries = sync_queue::list_library_entries(&db).expect("list");
+    for e in entries.iter().take(200) {
+        koosuto_lib::trackers::secondary::upsert_entry_link(
+            &db,
+            e.id,
+            "mal",
+            &format!("{}", 1000 + e.id),
+            &e.title_romaji,
+            None,
+            Some(12),
+        )
+        .expect("link");
+    }
+    let sec_ms = t6.elapsed().as_secs_f64() * 1000.0;
+
+    let conflict_path = tmp_dir.join("app.sync-conflict-20261229-114500-BOGUS.db");
+    let conflict_db = Database::open(&conflict_path).expect("open bogus conflict db");
+    for i in 0..200 {
+        let ce_id = sync_queue::create_local_entry(
+            &conflict_db,
+            &format!("Benchmark Manga Series #{i}"),
+            None,
+            false,
+        )
+        .expect("insert conflict");
+        conflict_db
+            .with_conn(|c| {
+                c.execute(
+                    "UPDATE library_entries SET progress = 42 WHERE id = ?1",
+                    rusqlite::params![ce_id],
+                )?;
+                Ok(())
+            })
+            .unwrap();
+    }
+    conflict_db.checkpoint().expect("checkpoint conflict");
+    drop(conflict_db);
+
+    let t7 = Instant::now();
+    let _ = koosuto_lib::sync_helper::generate_stignore(&tmp_dir).expect("stignore");
+    let merge_rep =
+        koosuto_lib::sync_helper::merge_conflict_db(&db, &tmp_dir, &conflict_path)
+            .expect("merge conflict");
+    let merge_ms = t7.elapsed().as_secs_f64() * 1000.0;
+    assert_eq!(merge_rep.entries_updated, 200);
+    let rss_end = read_rss_kb();
+
+    println!(
+        "[4] Bogus-Data Secondary Links (200x): {:.2} ms | Syncthing Conflict Merge (200 entries): {:.2} ms ({} updated) | RSS: {:.2} MB",
+        sec_ms,
+        merge_ms,
+        merge_rep.entries_updated,
+        rss_end as f64 / 1024.0
+    );
+
+    // 5. Schema v6 Reading Sessions (365-day seed + 50x full-year aggregation)
+    let t8 = Instant::now();
+    let today = chrono::Local::now().date_naive();
+    db.with_conn(|conn| {
+        let now_str = chrono::Utc::now().to_rfc3339();
+        for d in 0..365 {
+            let date = (today - chrono::Duration::days(d))
+                .format("%Y-%m-%d")
+                .to_string();
+            conn.execute(
+                "INSERT OR REPLACE INTO reading_sessions (date, active_seconds, pages_turned, updated_at) VALUES (?1, ?2, ?3, ?4)",
+                rusqlite::params![date, 900 + (d % 1200), 28 + (d % 40), now_str],
+            )?;
+        }
+        Ok(())
+    })
+    .expect("seed 365 reading sessions");
+    let seed_ms = t8.elapsed().as_secs_f64() * 1000.0;
+
+    let t9 = Instant::now();
+    for _ in 0..50 {
+        let total: i64 = db
+            .with_conn(|conn| {
+                let s: i64 = conn.query_row(
+                    "SELECT COALESCE(SUM(active_seconds), 0) FROM reading_sessions",
+                    [],
+                    |r| r.get(0),
+                )?;
+                Ok(s)
+            })
+            .expect("sum");
+        assert!(total > 300_000);
+    }
+    let agg_ms = t9.elapsed().as_secs_f64() * 1000.0;
+    let rss_final = read_rss_kb();
+    println!(
+        "[5] 365-Day Reading Sessions seed: {:.2} ms | 50x full-year aggregate: {:.2} ms ({:.3} ms/query) | Final RSS: {:.2} MB",
+        seed_ms,
+        agg_ms,
+        agg_ms / 50.0,
+        rss_final as f64 / 1024.0
+    );
+
     let _ = fs::remove_dir_all(&tmp_dir);
 }

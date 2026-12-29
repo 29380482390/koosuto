@@ -102,6 +102,15 @@ pub struct AppSettings {
     pub auto_preload_next_chapters: u8,
     pub auto_delete_read_downloads: bool,
     pub smooth_scroll_enabled: bool,
+    pub custom_titlebar: bool,
+    pub cover_palette_tinting: bool,
+    pub reader_white_dim_enabled: bool,
+    pub reader_white_dim_strength: u8,
+    pub reader_white_dim_tint: String,
+    pub experimental_auto_trim_margins: bool,
+    pub dead_source_auto_healer: bool,
+    pub desktop_notifications_enabled: bool,
+    pub enabled_smart_collections: Vec<String>,
     pub auto_check_app_updates: bool,
     pub update_manifest_url: String,
     pub reader_keybinds: ReaderKeybinds,
@@ -165,6 +174,20 @@ impl Default for AppSettings {
             auto_preload_next_chapters: 0,
             auto_delete_read_downloads: false,
             smooth_scroll_enabled: true,
+            custom_titlebar: cfg!(target_os = "windows"),
+            cover_palette_tinting: false,
+            reader_white_dim_enabled: false,
+            reader_white_dim_strength: 24,
+            reader_white_dim_tint: "warm".to_string(),
+            experimental_auto_trim_margins: false,
+            dead_source_auto_healer: false,
+            desktop_notifications_enabled: true,
+            enabled_smart_collections: vec![
+                "unread-updates".to_string(),
+                "downloaded".to_string(),
+                "quick-reads".to_string(),
+                "manhwa".to_string(),
+            ],
             auto_check_app_updates: true,
             update_manifest_url: crate::updater::DEFAULT_UPDATE_MANIFEST_URL.to_string(),
             reader_keybinds: ReaderKeybinds::default(),
@@ -397,7 +420,7 @@ mod tests {
 
         let db = Database::open(&db_path).expect("open db");
         let health = db.stats().expect("stats");
-        assert_eq!(health.schema_version, 4);
+        assert_eq!(health.schema_version, 6);
 
         let mut cfg = db.get_settings().expect("default settings");
         assert_eq!(cfg.theme_override, "system");

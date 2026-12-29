@@ -3,7 +3,7 @@
   <h1>Koosuto</h1>
   <p><strong>A fast, 100% portable, AniList-first desktop manga reader for Linux &amp; Windows.</strong></p>
   <p>
-    <a href="https://github.com/29380482390/koosuto/releases"><img src="https://img.shields.io/badge/version-1.0.0-d4845a?style=flat-square" alt="Version 1.0.0" /></a>
+    <a href="https://github.com/29380482390/koosuto/releases"><img src="https://img.shields.io/badge/version-1.2.0-d4845a?style=flat-square" alt="Version 1.2.0" /></a>
     <img src="https://img.shields.io/badge/platform-Linux%20%7C%20Windows-1f1b18?style=flat-square" alt="Linux & Windows" />
     <img src="https://img.shields.io/badge/stack-Tauri%20v2%20%C2%B7%20Rust%20%C2%B7%20React-322c26?style=flat-square" alt="Tauri v2, Rust, React" />
     <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-6fa87a?style=flat-square" alt="MIT License" /></a>
@@ -29,13 +29,13 @@ Koosuto syncs natively with your **Linux GTK / Matugen** palette (with optional 
 
 ## Features
 
-- **100% Portable by Design:** Drop the executable in any folder or USB drive — everything lives inside `./data/` next to the binary. Zero installer, zero AppData/Registry clutter.
-- **AniList-First Library & Offline Sync:** Bi-directional AniList OAuth2 sync (including custom lists, scores, start/finish dates, and an offline SQLite sync queue), plus global **Incognito** and per-manga **Private / Do Not Sync** controls.
-- **Cross-Extension Source Matcher:** Runs a managed portable **Suwayomi-Server** sidecar (or connects to your remote Suwayomi instance) supporting Mihon/Keiyoushi `index.pb` extension repos. Features parallel multi-source matching, **Direct URL / Paste-to-Bind**, 1-click **Per-Chapter Fallback**, scanlator deduplication, and outlier-resistant chapter normalization.
-- **Widescreen Desktop Reader:** Edge-to-edge zero-padding viewport with auto-hiding floating pill HUD, Long-Strip / Single / Smart Double-Page Spread modes, **Hold-Z 2.3× Loupe Zoom**, horizontal thumbnail filmstrip, smooth auto-scroll, page bookmarks, image adjustments, and rebindable keyboard shortcuts.
-- **6 Library Layouts & Discovery:** Switch live between *Comfortable*, *Compact*, *Large*, *Cover Wall*, *Wide Cards*, and *List* views with GPU FLIP transitions, per-tab sort memory, pinned favorites, `Ctrl+K` quick-jump & global extension search, reading streaks, and a 14-day activity sparkline.
-- **Downloads, Expiring Cache & Local `.cbz`:** Downloads chapters uniformly as `.cbz`, reads local `.cbz` archives & image folders directly in Rust, prunes unpinned cache by TTL/size, optionally auto-deletes finished chapters, and creates automatic rolling daily SQLite snapshots.
-- **In-App Portable Updates & OS Launcher Integration:** Self-updates in place from GitHub Releases (or a custom `latest.json` feed) with SHA-256 verification without touching `./data/`, and includes a 1-click **Add to Apps / Start Menu** toggle in Settings.
+- **100% Portable & Cloud-Sync Friendly:** Drop the executable anywhere — everything lives inside `./data/` beside the binary. Includes a 1-click **Syncthing `.stignore` generator** (syncs only `app.db` ~1–2 MB across Linux & Windows) and an automatic **Conflict DB Merger** if cloud sync creates a conflicted copy.
+- **AniList-First + Secondary Trackers:** Bi-directional AniList OAuth2 sync (custom lists, scores, start/finish dates, offline SQLite sync queue) plus optional **MyAnimeList** & **MangaUpdates** progress mirroring, global **Incognito**, and per-manga **Private / Do Not Sync** controls.
+- **Cross-Extension Matcher & Source Resilience:** Managed portable **Suwayomi-Server** sidecar (or remote Suwayomi with Basic/Bearer auth) supporting Mihon/Keiyoushi `index.pb` repos. Features parallel multi-source search, **Direct URL / Paste-to-Bind**, 1-click **Per-Chapter Fallback**, speculative **Release Cadence Predictor**, opt-in **Dead-Source Auto-Healer**, and a **Bulk Source Migration Wizard**.
+- **Widescreen Desktop Reader:** Edge-to-edge zero-padding viewport with refreshed auto-hiding pill HUD, YouTube-style **Hover Scrubber Thumbnail**, Long-Strip / Single / Smart Double-Page Spread modes, **Hold-Z 2.3× Loupe Zoom**, opt-in **Smart White-Page Dimming**, experimental **Auto-Trim Scanner Margins**, **Copy / Save / Drag-Crop Panel** (`Ctrl+C` / `Ctrl+S`), End-of-Chapter Transition Cards, smooth auto-scroll, page bookmarks, and rebindable shortcuts.
+- **6 Library Layouts, Smart Collections & Stats:** Switch live between *Comfortable*, *Compact*, *Large*, *Cover Wall*, *Wide Cards*, and *List* with GPU FLIP animations, **Shared-Element Cover Morph**, opt-in **Per-Manga Cover Palette Tinting**, **Integrated Window Titlebar** (default ON on Windows, opt-in on Linux), **Live Theme Studio** preview, **Smart Dynamic Collections**, `Ctrl+Click` / `Shift+Click` **Multi-Select Batch Bar**, `Ctrl+K` global search, **Active Reading-Time Tracker**, and a **365-Day Reading Heatmap**.
+- **Downloads, Offline Travel Pack & Local `.cbz`:** Uniform `.cbz` downloads, **Offline Travel Pack** (*Download Next 3/5/10 across all Reading* with size estimate), expiring TTL cache with Pin protection, **Auto-Delete Read `.cbz`**, automatic `./data/local/` folder watcher with 1-click **AniList Metadata Matcher**, and automatic rolling daily SQLite snapshots.
+- **In-App Updates, Desktop Notifications & OS Launcher Integration:** Self-updates in place from GitHub Releases (or custom `latest.json` feed) with SHA-256 verification without touching `./data/`, native OS desktop notifications + bell center for new chapters/extensions/app updates, and a 1-click **Add to Apps / Start Menu** toggle.
 
 ---
 
@@ -48,6 +48,7 @@ Koosuto/
     ├── app.db             # SQLite (AniList cache, bindings, history, bookmarks, settings)
     ├── backups/           # Automatic daily rolling SQLite snapshots (last 5 days)
     ├── cache/             # Expiring page/chapter cache (TTL & size cap)
+    ├── clips/             # Saved & cropped manga panels (Ctrl+S / Scissors)
     ├── downloads/         # Pinned & offline .cbz chapters
     ├── engine/            # Portable JRE, Suwayomi-Server, extensions & FlareSolverr
     └── local/             # Drop local .cbz archives or manga folders here

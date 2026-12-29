@@ -102,6 +102,12 @@ export interface DailyActivityPoint {
   chapters: number;
 }
 
+export interface HeatmapDay {
+  date: string;
+  chapters: number;
+  activeMinutes: number;
+}
+
 export interface LocalReadingStats {
   chaptersLogged: number;
   chaptersCompleted: number;
@@ -109,7 +115,11 @@ export interface LocalReadingStats {
   bookmarksCount: number;
   currentStreakDays: number;
   longestStreakDays: number;
+  totalReadingSeconds: number;
+  readingSecondsLast7Days: number;
+  avgPagesPerMinute: number;
   dailyActivity: DailyActivityPoint[];
+  heatmap365: HeatmapDay[];
 }
 
 export interface DbSnapshotInfo {
@@ -136,6 +146,65 @@ export interface AppLauncherStatus {
   platform: string;
   shortcutPath: string;
   executablePath: string;
+}
+
+export interface SavedClipInfo {
+  path: string;
+  dir: string;
+  sizeBytes: number;
+}
+
+export interface SecondaryTrackerAccount {
+  provider: "mal" | "mangaupdates" | string;
+  username: string;
+  enabled: boolean;
+  updatedAt: string;
+}
+
+export interface SecondaryTrackerLink {
+  libraryEntryId: number;
+  provider: "mal" | "mangaupdates" | string;
+  remoteId: string;
+  remoteTitle: string;
+  remoteUrl: string | null;
+  lastSyncedChapter: number | null;
+  updatedAt: string;
+}
+
+export interface SecondarySearchHit {
+  provider: "mal" | "mangaupdates" | string;
+  remoteId: string;
+  title: string;
+  coverUrl: string | null;
+  remoteUrl: string | null;
+  year: string | null;
+}
+
+export interface SecondaryMirrorReport {
+  provider: string;
+  synced: boolean;
+  message: string;
+}
+
+export interface SyncConflictFile {
+  fileName: string;
+  path: string;
+  sizeBytes: number;
+  modifiedAt: string;
+}
+
+export interface SyncHelperStatus {
+  stignoreExists: boolean;
+  stignorePath: string;
+  conflictFiles: SyncConflictFile[];
+}
+
+export interface ConflictMergeReport {
+  entriesUpdated: number;
+  historyMerged: number;
+  bookmarksMerged: number;
+  bindingsMerged: number;
+  archivedTo: string;
 }
 
 export interface AniListRelationItem {
@@ -280,6 +349,15 @@ export interface AppSettings {
   autoPreloadNextChapters?: number;
   autoDeleteReadDownloads?: boolean;
   smoothScrollEnabled?: boolean;
+  customTitlebar?: boolean;
+  coverPaletteTinting?: boolean;
+  readerWhiteDimEnabled?: boolean;
+  readerWhiteDimStrength?: number;
+  readerWhiteDimTint?: "warm" | "neutral" | "sepia";
+  experimentalAutoTrimMargins?: boolean;
+  deadSourceAutoHealer?: boolean;
+  desktopNotificationsEnabled?: boolean;
+  enabledSmartCollections?: string[];
   autoCheckAppUpdates?: boolean;
   updateManifestUrl?: string;
   readerKeybinds?: ReaderKeybinds;
@@ -855,8 +933,79 @@ export const api = {
     invoke<AppLauncherStatus>("install_app_launcher"),
   uninstallAppLauncher: () =>
     invoke<AppLauncherStatus>("uninstall_app_launcher"),
+  saveReaderClip: (params: {
+    mangaTitle: string;
+    chapterLabel: string;
+    pageNumber: number;
+    bytes: number[];
+    ext?: "png" | "jpg" | "webp";
+  }) => invoke<SavedClipInfo>("save_reader_clip", params),
+  batchUpdateLibraryEntries: (params: {
+    entryIds: number[];
+    status?: string | null;
+    pinned?: boolean | null;
+    privateMode?: boolean | null;
+  }) => invoke<number>("batch_update_library_entries", params),
+  listDownloadedEntryIds: () => invoke<number[]>("list_downloaded_entry_ids"),
+  listSecondaryAccounts: () =>
+    invoke<SecondaryTrackerAccount[]>("list_secondary_accounts"),
+  connectMalToken: (token: string) =>
+    invoke<SecondaryTrackerAccount>("connect_mal_token", { token }),
+  connectMangaupdatesLogin: (username: string, password: string) =>
+    invoke<SecondaryTrackerAccount>("connect_mangaupdates_login", {
+      username,
+      password,
+    }),
+  setSecondaryTrackerEnabled: (provider: string, enabled: boolean) =>
+    invoke<void>("set_secondary_tracker_enabled", { provider, enabled }),
+  disconnectSecondaryTracker: (provider: string) =>
+    invoke<void>("disconnect_secondary_tracker", { provider }),
+  getEntrySecondaryLinks: (entryId: number) =>
+    invoke<SecondaryTrackerLink[]>("get_entry_secondary_links", { entryId }),
+  searchSecondaryTracker: (provider: string, query: string) =>
+    invoke<SecondarySearchHit[]>("search_secondary_tracker", {
+      provider,
+      query,
+    }),
+  linkSecondaryTracker: (params: {
+    entryId: number;
+    provider: string;
+    remoteId: string;
+    remoteTitle: string;
+    remoteUrl: string | null;
+  }) => invoke<SecondaryTrackerLink>("link_secondary_tracker", params),
+  unlinkSecondaryTracker: (entryId: number, provider: string) =>
+    invoke<void>("unlink_secondary_tracker", { entryId, provider }),
+  syncEntrySecondaryTrackers: (entryId: number) =>
+    invoke<SecondaryMirrorReport[]>("sync_entry_secondary_trackers", {
+      entryId,
+    }),
+  getSyncHelperStatus: () =>
+    invoke<SyncHelperStatus>("get_sync_helper_status"),
+  generateSyncthingStignore: () =>
+    invoke<SyncHelperStatus>("generate_syncthing_stignore"),
+  mergeSyncConflictDb: (conflictPath: string) =>
+    invoke<ConflictMergeReport>("merge_sync_conflict_db", { conflictPath }),
+  readCoverBytes: (url: string) => invoke<number[]>("read_cover_bytes", { url }),
+  recordReadingHeartbeat: (activeSeconds: number, pagesTurned: number) =>
+    invoke<void>("record_reading_heartbeat", { activeSeconds, pagesTurned }),
+  sendDesktopNotification: (title: string, body: string) =>
+    invoke<void>("send_desktop_notification", { title, body }),
+  matchLocalSeriesToAnilist: (params: {
+    localPath: string;
+    seriesTitle: string;
+    anilistId: number;
+    titleRomaji: string;
+    titleEnglish: string | null;
+    coverUrl: string | null;
+    chapters: number | null;
+    countryOfOrigin: string | null;
+    isAdult: boolean;
+  }) => invoke<number>("match_local_series_to_anilist", params),
 
   // Events
+  onLocalLibraryChanged: (cb: () => void): Promise<UnlistenFn> =>
+    listen<void>("local://changed", () => cb()),
   onThemeChanged: (cb: (tokens: ThemeTokens) => void): Promise<UnlistenFn> =>
     listen<ThemeTokens>("theme://changed", (e) => cb(e.payload)),
   onEngineStatus: (cb: (status: EngineStatus) => void): Promise<UnlistenFn> =>

@@ -156,6 +156,38 @@ const MIGRATIONS: &[(i64, &str)] = &[(
     ALTER TABLE library_entries ADD COLUMN custom_cover_url TEXT;
     ALTER TABLE chapter_history ADD COLUMN last_page_url TEXT;
     "#,
+), (
+    5,
+    r#"
+    CREATE TABLE IF NOT EXISTS secondary_tracker_accounts (
+        provider TEXT PRIMARY KEY,
+        access_token TEXT NOT NULL,
+        username TEXT,
+        enabled INTEGER NOT NULL DEFAULT 1,
+        updated_at TEXT NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS secondary_tracker_links (
+        library_entry_id INTEGER NOT NULL REFERENCES library_entries(id) ON DELETE CASCADE,
+        provider TEXT NOT NULL,
+        remote_id TEXT NOT NULL,
+        remote_title TEXT NOT NULL,
+        remote_url TEXT,
+        last_synced_chapter INTEGER,
+        updated_at TEXT NOT NULL,
+        PRIMARY KEY (library_entry_id, provider)
+    );
+    "#,
+), (
+    6,
+    r#"
+    CREATE TABLE IF NOT EXISTS reading_sessions (
+        date TEXT PRIMARY KEY,
+        active_seconds INTEGER NOT NULL DEFAULT 0,
+        pages_turned INTEGER NOT NULL DEFAULT 0,
+        updated_at TEXT NOT NULL
+    );
+    "#,
 )];
 
 pub fn run_migrations(conn: &Connection) -> Result<()> {

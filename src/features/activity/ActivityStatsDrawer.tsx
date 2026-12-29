@@ -14,6 +14,8 @@ import {
   HardDrive,
   Cloud,
   Flame,
+  Clock,
+  Calendar,
 } from "lucide-react";
 import {
   api,
@@ -88,6 +90,15 @@ function prettyStatus(status: string): string {
     default:
       return status;
   }
+}
+
+function formatDuration(totalSeconds: number): string {
+  if (!totalSeconds || totalSeconds < 60) return `${Math.max(0, totalSeconds)}s`;
+  const mins = Math.floor(totalSeconds / 60);
+  if (mins < 60) return `${mins}m`;
+  const hrs = Math.floor(mins / 60);
+  const rem = mins % 60;
+  return rem > 0 ? `${hrs}h ${rem}m` : `${hrs}h`;
 }
 
 export function ActivityStatsDrawer({
@@ -519,6 +530,88 @@ export function ActivityStatsDrawer({
                       </div>
                     </div>
                   </div>
+
+                  {/* Active Reading Time & Pace Strip */}
+                  <div className="grid grid-cols-3 gap-2.5 text-xs">
+                    <div className="rounded-lg bg-window p-2.5">
+                      <div className="text-[11px] text-muted flex items-center gap-1">
+                        <Clock className="h-3 w-3 text-accent" /> Total Time
+                      </div>
+                      <div className="text-sm font-bold tabular-nums mt-0.5">
+                        {formatDuration(stats.local.totalReadingSeconds ?? 0)}
+                      </div>
+                    </div>
+                    <div className="rounded-lg bg-window p-2.5">
+                      <div className="text-[11px] text-muted">Time (7d)</div>
+                      <div className="text-sm font-bold tabular-nums mt-0.5">
+                        {formatDuration(
+                          stats.local.readingSecondsLast7Days ?? 0
+                        )}
+                      </div>
+                    </div>
+                    <div className="rounded-lg bg-window p-2.5">
+                      <div className="text-[11px] text-muted">Avg Pace</div>
+                      <div className="text-sm font-bold tabular-nums mt-0.5">
+                        {(stats.local.avgPagesPerMinute ?? 0) > 0
+                          ? `${stats.local.avgPagesPerMinute.toFixed(1)} pg/m`
+                          : "—"}
+                      </div>
+                    </div>
+                  </div>
+
+                  {/* 365-Day Reading Activity Heatmap */}
+                  {stats.local.heatmap365 &&
+                    stats.local.heatmap365.length > 0 &&
+                    (() => {
+                      const days = stats.local.heatmap365;
+                      const activeCount = days.filter(
+                        (d) => d.chapters > 0 || d.activeMinutes > 0
+                      ).length;
+                      const weeks: typeof days[] = [];
+                      for (let i = 0; i < days.length; i += 7) {
+                        weeks.push(days.slice(i, i + 7));
+                      }
+                      const levelClass = (ch: number, mins: number) => {
+                        const score = ch * 2 + Math.floor(mins / 10);
+                        if (score <= 0) return "bg-surface";
+                        if (score <= 2) return "bg-accent/30";
+                        if (score <= 5) return "bg-accent/55";
+                        if (score <= 10) return "bg-accent/80";
+                        return "bg-accent";
+                      };
+                      return (
+                        <div className="space-y-1.5 pt-1">
+                          <div className="flex items-center justify-between text-[11px] text-muted">
+                            <span className="inline-flex items-center gap-1">
+                              <Calendar className="h-3 w-3 text-accent" />
+                              365-Day Reading Heatmap
+                            </span>
+                            <span className="tabular-nums">
+                              {activeCount} active day
+                              {activeCount === 1 ? "" : "s"}
+                            </span>
+                          </div>
+                          <div className="rounded-lg bg-window/85 p-2.5 overflow-x-auto">
+                            <div className="inline-flex gap-[3px]">
+                              {weeks.map((wk, wi) => (
+                                <div
+                                  key={wi}
+                                  className="flex flex-col gap-[3px]"
+                                >
+                                  {wk.map((d) => (
+                                    <div
+                                      key={d.date}
+                                      title={`${d.date}: ${d.chapters} ch · ${d.activeMinutes}m`}
+                                      className={`h-[9px] w-[9px] rounded-[2px] ${levelClass(d.chapters, d.activeMinutes)}`}
+                                    />
+                                  ))}
+                                </div>
+                              ))}
+                            </div>
+                          </div>
+                        </div>
+                      );
+                    })()}
 
                   {/* 14-Day Activity Sparkline */}
                   {stats.local.dailyActivity &&

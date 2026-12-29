@@ -6,9 +6,11 @@ pub mod discord_rpc;
 pub mod engine;
 pub mod flaresolverr;
 pub mod matching;
+pub mod notifications;
 pub mod os_integration;
 pub mod paths;
 pub mod providers;
+pub mod sync_helper;
 pub mod theme;
 pub mod trackers;
 pub mod updater;
@@ -90,7 +92,45 @@ pub fn run() {
         .setup(move |app| {
             let handle = app.handle().clone();
             let state_ref = app.state::<AppState>();
+            if let Ok(cfg) = state_ref.db.get_settings() {
+                if let Some(win) = app.get_webview_window("main") {
+                    let _ = win.set_decorations(!cfg.custom_titlebar);
+                }
+            }
             theme::spawn_theme_watcher(handle.clone(), state_ref.db.clone());
+
+            // Lightweight local ./data/local/ watcher (zero crate overhead, works identically on Linux & Windows)
+            let watch_local_dir = state_ref.paths.local_library_dir.clone();
+            let watch_handle = handle.clone();
+            std::thread::spawn(move || {
+                let fingerprint = |dir: &Path| -> String {
+                    let mut items = Vec::new();
+                    if let Ok(rd) = std::fs::read_dir(dir) {
+                        for e in rd.flatten() {
+                            let name = e.file_name().to_string_lossy().to_string();
+                            let mtime = e
+                                .metadata()
+                                .ok()
+                                .and_then(|m| m.modified().ok())
+                                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                                .map(|d| d.as_secs())
+                                .unwrap_or(0);
+                            items.push(format!("{name}:{mtime}"));
+                        }
+                    }
+                    items.sort();
+                    items.join("|")
+                };
+                let mut last = fingerprint(&watch_local_dir);
+                loop {
+                    std::thread::sleep(std::time::Duration::from_secs(12));
+                    let next = fingerprint(&watch_local_dir);
+                    if next != last {
+                        last = next;
+                        let _ = watch_handle.emit("local://changed", ());
+                    }
+                }
+            });
 
             // Auto-start bundled FlareSolverr and Suwayomi sidecars in background (zero manual clicking!)
             let bg_engine = state_ref.engine.clone();
@@ -223,6 +263,26 @@ pub fn run() {
             commands::get_app_launcher_status,
             commands::install_app_launcher,
             commands::uninstall_app_launcher,
+            commands::save_reader_clip,
+            commands::batch_update_library_entries,
+            commands::list_downloaded_entry_ids,
+            commands::list_secondary_accounts,
+            commands::connect_mal_token,
+            commands::connect_mangaupdates_login,
+            commands::set_secondary_tracker_enabled,
+            commands::disconnect_secondary_tracker,
+            commands::get_entry_secondary_links,
+            commands::search_secondary_tracker,
+            commands::link_secondary_tracker,
+            commands::unlink_secondary_tracker,
+            commands::sync_entry_secondary_trackers,
+            commands::get_sync_helper_status,
+            commands::generate_syncthing_stignore,
+            commands::merge_sync_conflict_db,
+            commands::read_cover_bytes,
+            commands::record_reading_heartbeat,
+            commands::send_desktop_notification,
+            commands::match_local_series_to_anilist,
         ])
         .build(tauri::generate_context!())
         .expect("Error while building Koosuto application");

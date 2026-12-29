@@ -1,4 +1,12 @@
-import { useEffect, useMemo, useRef, useState, useCallback } from "react";
+import {
+  useEffect,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+  useCallback,
+} from "react";
+import { createPortal } from "react-dom";
 import {
   X,
   Search,
@@ -32,25 +40,38 @@ import {
   Compass,
   Image as ImageIcon,
   RotateCcw,
+  CalendarClock,
+  ExternalLink,
 } from "lucide-react";
 import {
   api,
   type AniListMediaDetails,
+  type AppSettings,
   type ChapterFallbackHit,
   type ChapterHistoryState,
   type CoverCandidate,
+  type ExtensionHealthItem,
   type LibraryEntry,
   type NormalizedChapter,
+  type SecondarySearchHit,
+  type SecondaryTrackerAccount,
+  type SecondaryTrackerLink,
   type SourceMatchCandidate,
 } from "@/api/commands";
 import { pickEntryTitle } from "@/presets";
 import { ThemedSelect } from "@/components/ThemedSelect";
 import { CoverImage } from "@/components/CoverImage";
+import { predictReleaseCadence } from "@/utils/cadence";
+import { extractCoverPalette, type CoverPalette } from "@/utils/coverPalette";
 
 interface MangaDetailModalProps {
   entry: LibraryEntry;
   allEntries?: LibraryEntry[];
   initialMode?: "chapters" | "matcher";
+  originRect?: DOMRect | null;
+  extHealth?: ExtensionHealthItem[];
+  settings?: AppSettings | null;
+  onUpdateSettings?: (patch: Partial<AppSettings>) => Promise<void>;
   titleLanguage?: string;
   onClose: () => void;
   onLibraryChanged: () => Promise<void>;
@@ -78,6 +99,10 @@ export function MangaDetailModal({
   entry,
   allEntries = [],
   initialMode,
+  originRect = null,
+  extHealth = [],
+  settings = null,
+  onUpdateSettings,
   titleLanguage = "english",
   onClose,
   onLibraryChanged,
@@ -86,6 +111,25 @@ export function MangaDetailModal({
   const [mode, setMode] = useState<"matcher" | "chapters" | "related" | "cover">(
     initialMode ?? (entry.binding ? "chapters" : "matcher")
   );
+  // Shared-Element Cover Morph (Grid Card -> Modal Poster)
+  const posterRef = useRef<HTMLButtonElement | null>(null);
+  const [morphHidden, setMorphHidden] = useState(Boolean(originRect && entry.coverUrl));
+  const [morphClone, setMorphClone] = useState<{
+    src: string;
+    from: DOMRect;
+    to: DOMRect;
+    active: boolean;
+  } | null>(null);
+
+  // Secondary Trackers (MAL / MangaUpdates)
+  const [secAccounts, setSecAccounts] = useState<SecondaryTrackerAccount[]>([]);
+  const [secLinks, setSecLinks] = useState<SecondaryTrackerLink[]>([]);
+  const [secSearchProv, setSecSearchProv] = useState<"mal" | "mangaupdates" | null>(null);
+  const [secHits, setSecHits] = useState<SecondarySearchHit[]>([]);
+  const [secBusy, setSecBusy] = useState(false);
+
+  // Opt-In Per-Manga Cover Palette Tinting (default OFF)
+  const [coverPalette, setCoverPalette] = useState<CoverPalette | null>(null);
   const [coverCandidates, setCoverCandidates] = useState<CoverCandidate[]>([]);
   const [coversLoading, setCoversLoading] = useState(false);
   const [customCoverDraft, setCustomCoverDraft] = useState("");
@@ -614,6 +658,112 @@ export function MangaDetailModal({
         )
       : null);
 
+  // Speculative Release Cadence Predictor (computed strictly from previous upload dates)
+  const cadence = useMemo(
+    () => predictReleaseCadence(chapters, mediaDetails?.publicationStatus),
+    [chapters, mediaDetails?.publicationStatus]
+  );
+
+  // Dead-Source Auto-Healer health check for the currently bound source
+  const boundSourceHealth = useMemo(() => {
+    if (!entry.binding) return null;
+    return (
+      extHealth.find((h) => h.sourceId === entry.binding!.sourceId) ?? null
+    );
+  }, [entry.binding, extHealth]);
+  const boundSourceFailing =
+    Boolean(entry.binding) &&
+    ((boundSourceHealth?.errorCount ?? 0) >= 3 ||
+      (Boolean(error) && mode === "chapters" && chapters.length === 0));
+
+  // Shared-Element Cover Morph: fly cover smoothly from Library card into Hero poster slot
+  useLayoutEffect(() => {
+    if (!originRect || !entry.coverUrl) {
+      setMorphHidden(false);
+      return;
+    }
+    const reduced =
+      window.matchMedia &&
+      window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+    const targetEl = posterRef.current;
+    if (reduced || !targetEl) {
+      setMorphHidden(false);
+      return;
+    }
+    const to = targetEl.getBoundingClientRect();
+    if (to.width <= 0 || to.height <= 0) {
+      setMorphHidden(false);
+      return;
+    }
+    setMorphClone({
+      src: entry.coverUrl,
+      from: originRect,
+      to,
+      active: false,
+    });
+    const raf = window.requestAnimationFrame(() => {
+      setMorphClone((prev) => (prev ? { ...prev, active: true } : null));
+    });
+    const timer = window.setTimeout(() => {
+      setMorphClone(null);
+      setMorphHidden(false);
+    }, 240);
+    return () => {
+      window.cancelAnimationFrame(raf);
+      window.clearTimeout(timer);
+    };
+  }, [originRect, entry.coverUrl]);
+
+  // Load secondary tracker accounts & per-entry MAL / MangaUpdates links
+  useEffect(() => {
+    Promise.all([
+      api.listSecondaryAccounts().catch(() => []),
+      api.getEntrySecondaryLinks(entry.id).catch(() => []),
+    ]).then(([accts, links]) => {
+      setSecAccounts(accts);
+      setSecLinks(links);
+    });
+  }, [entry.id]);
+
+  // Sample per-manga cover palette strictly when user opted in
+  useEffect(() => {
+    if (!settings?.coverPaletteTinting || !entry.coverUrl) {
+      setCoverPalette(null);
+      return;
+    }
+    let alive = true;
+    const isLight =
+      document.documentElement.dataset.themeScheme === "light" ||
+      settings.themeOverride === "light";
+    extractCoverPalette(entry.coverUrl, isLight)
+      .then((pal) => {
+        if (alive) setCoverPalette(pal);
+      })
+      .catch(() => {
+        if (alive) setCoverPalette(null);
+      });
+    return () => {
+      alive = false;
+    };
+  }, [settings?.coverPaletteTinting, settings?.themeOverride, entry.coverUrl]);
+
+  const handleSearchSecondary = async (prov: "mal" | "mangaupdates") => {
+    setSecSearchProv(prov);
+    setSecBusy(true);
+    setSecHits([]);
+    try {
+      const hits = await api.searchSecondaryTracker(
+        prov,
+        entry.titleEnglish || entry.titleRomaji
+      );
+      setSecHits(hits);
+    } catch (err) {
+      setError(String(err));
+    } finally {
+      setSecBusy(false);
+    }
+  };
+
   const progressPct =
     latestKnownTotal && latestKnownTotal > 0
       ? Math.min(100, Math.round((entry.progress / latestKnownTotal) * 100))
@@ -626,7 +776,18 @@ export function MangaDetailModal({
     >
       <div
         onClick={(e) => e.stopPropagation()}
-        className="animate-modal-surface w-full max-w-6xl h-[92vh] rounded-2xl border border-border bg-window text-fg shadow-2xl flex flex-col overflow-hidden"
+        style={
+          coverPalette
+            ? ({
+                "--os-accent-bg": coverPalette.hex,
+                "--os-accent-fg": coverPalette.fg,
+                "--color-accent": coverPalette.hex,
+                "--color-accent-fg": coverPalette.fg,
+                borderColor: coverPalette.border,
+              } as React.CSSProperties)
+            : undefined
+        }
+        className="animate-modal-surface w-full max-w-6xl h-[92vh] rounded-2xl border border-border bg-window text-fg shadow-2xl flex flex-col overflow-hidden transition-colors duration-300"
       >
         {/* Immersive Blurred Cover Hero Banner */}
         <div className="relative shrink-0 border-b border-border overflow-hidden">
@@ -637,10 +798,19 @@ export function MangaDetailModal({
             />
           )}
           <div className="absolute inset-0 bg-gradient-to-b from-header/60 via-window/85 to-window pointer-events-none" />
+          {coverPalette && (
+            <div
+              className="absolute inset-0 pointer-events-none transition-opacity duration-500"
+              style={{
+                background: `radial-gradient(65% 120% at 14% 12%, ${coverPalette.glow} 0%, transparent 72%)`,
+              }}
+            />
+          )}
 
           <div className="relative z-10 p-4 md:p-5 flex flex-col sm:flex-row gap-4 md:gap-5 items-start">
-            {/* Poster Cover (Hover to Change Cover from Sources) */}
+            {/* Poster Cover (Hover to Change Cover from Sources; target of Shared-Element Morph) */}
             <button
+              ref={posterRef}
               type="button"
               onClick={() =>
                 setMode((m) =>
@@ -651,7 +821,8 @@ export function MangaDetailModal({
                     : "cover"
                 )
               }
-              className="group relative h-36 w-24 md:h-40 md:w-28 rounded-xl overflow-hidden border border-border/80 shadow-xl shrink-0 cursor-pointer"
+              style={{ opacity: morphHidden ? 0 : 1 }}
+              className="group relative h-36 w-24 md:h-40 md:w-28 rounded-xl overflow-hidden border border-border/80 shadow-xl shrink-0 cursor-pointer transition-opacity duration-75"
               title="Change cover thumbnail from AniList or installed sources"
             >
               <CoverImage
@@ -721,6 +892,18 @@ export function MangaDetailModal({
                     ) : (
                       <span className="px-2 py-0.5 rounded-md bg-warning/15 text-warning border border-warning/30 font-medium">
                         Unbound — Pick a source below
+                      </span>
+                    )}
+                    {cadence && (
+                      <span
+                        className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-surface/90 border border-border/80 text-fg/85 font-medium"
+                        title={cadence.disclaimer}
+                      >
+                        <CalendarClock className="h-3 w-3 text-accent" />
+                        {cadence.cadenceLabel} · {cadence.nextEstimateLabel}
+                        <span className="text-[10px] text-muted">
+                          (speculated)
+                        </span>
                       </span>
                     )}
                     {mediaDetails?.genres.slice(0, 5).map((g) => (
@@ -930,6 +1113,44 @@ export function MangaDetailModal({
         {error && (
           <div className="px-4 py-2 bg-danger/15 border-b border-danger/30 text-xs text-danger shrink-0">
             {error}
+          </div>
+        )}
+
+        {/* Dead-Source Auto-Healer Banner (Opt-In: suggests enabling on failure, or offers 1-click replacement when enabled) */}
+        {boundSourceFailing && entry.binding && (
+          <div className="px-4 py-2.5 bg-warning/12 border-b border-warning/35 flex flex-wrap items-center justify-between gap-2 text-xs shrink-0">
+            <div className="flex items-center gap-2 min-w-0">
+              <AlertTriangle className="h-4 w-4 text-warning shrink-0" />
+              <span className="truncate">
+                <strong>{entry.binding.sourceName}</strong>{" "}
+                {boundSourceHealth && boundSourceHealth.errorCount > 0
+                  ? `has failed ${boundSourceHealth.errorCount}× recently.`
+                  : "failed to load chapters."}
+                {!settings?.deadSourceAutoHealer &&
+                  " Turn on Dead-Source Auto-Healer to surface replacements automatically?"}
+              </span>
+            </div>
+            <div className="pill-group pill-compact shrink-0">
+              {!settings?.deadSourceAutoHealer && onUpdateSettings ? (
+                <button
+                  onClick={async () => {
+                    await onUpdateSettings({ deadSourceAutoHealer: true });
+                    setMode("matcher");
+                    showTempNotice("Dead-Source Auto-Healer enabled");
+                  }}
+                  className="pill-btn px-3 bg-accent text-accent-fg !border-accent font-semibold cursor-pointer"
+                >
+                  Enable &amp; Find Replacement
+                </button>
+              ) : (
+                <button
+                  onClick={() => setMode("matcher")}
+                  className="pill-btn px-3 bg-accent text-accent-fg !border-accent font-semibold cursor-pointer"
+                >
+                  Find Replacement
+                </button>
+              )}
+            </div>
           </div>
         )}
 
@@ -2132,6 +2353,164 @@ export function MangaDetailModal({
               </div>
             )}
 
+            {/* Secondary Trackers (MyAnimeList & MangaUpdates) */}
+            <div className="rounded-xl border border-border bg-surface p-3.5 space-y-2.5">
+              <div className="flex items-center justify-between">
+                <span className="text-[11px] font-semibold uppercase tracking-wide text-muted">
+                  Secondary Trackers
+                </span>
+                {secLinks.length > 0 && !entry.privateMode && (
+                  <button
+                    disabled={secBusy}
+                    onClick={async () => {
+                      setSecBusy(true);
+                      try {
+                        const reports = await api.syncEntrySecondaryTrackers(
+                          entry.id
+                        );
+                        const ok = reports.filter((r) => r.synced).length;
+                        showTempNotice(
+                          ok > 0
+                            ? `Mirrored to ${ok} secondary tracker(s)`
+                            : reports[0]?.message ?? "No enabled tracker accounts"
+                        );
+                      } finally {
+                        setSecBusy(false);
+                      }
+                    }}
+                    className="text-[11px] text-accent hover:underline cursor-pointer"
+                  >
+                    Sync Now
+                  </button>
+                )}
+              </div>
+
+              {(
+                [
+                  ["mal", "MyAnimeList"],
+                  ["mangaupdates", "MangaUpdates"],
+                ] as const
+              ).map(([prov, label]) => {
+                const link = secLinks.find((l) => l.provider === prov);
+                const acct = secAccounts.find((a) => a.provider === prov);
+                return (
+                  <div
+                    key={prov}
+                    className="rounded-lg border border-border/80 bg-window px-2.5 py-2 space-y-1"
+                  >
+                    <div className="flex items-center justify-between gap-1.5">
+                      <span className="font-medium text-[11px]">{label}</span>
+                      {link ? (
+                        <div className="flex items-center gap-1.5">
+                          {link.remoteUrl && (
+                            <button
+                              onClick={() =>
+                                api
+                                  .openExternalUrl(link.remoteUrl!)
+                                  .catch(() => {})
+                              }
+                              className="text-muted hover:text-accent cursor-pointer"
+                              title={`Open on ${label}`}
+                            >
+                              <ExternalLink className="h-3 w-3" />
+                            </button>
+                          )}
+                          <button
+                            onClick={async () => {
+                              await api.unlinkSecondaryTracker(entry.id, prov);
+                              setSecLinks(
+                                await api.getEntrySecondaryLinks(entry.id)
+                              );
+                            }}
+                            className="text-[10px] text-muted hover:text-danger cursor-pointer"
+                          >
+                            Unlink
+                          </button>
+                        </div>
+                      ) : (
+                        <button
+                          disabled={secBusy}
+                          onClick={() => handleSearchSecondary(prov)}
+                          className="text-[11px] text-accent hover:underline cursor-pointer"
+                        >
+                          Link
+                        </button>
+                      )}
+                    </div>
+                    {link ? (
+                      <div className="text-[10px] text-muted truncate">
+                        #{link.remoteId} · {link.remoteTitle}
+                        {link.lastSyncedChapter !== null
+                          ? ` · Ch. ${link.lastSyncedChapter}`
+                          : ""}
+                      </div>
+                    ) : (
+                      <div className="text-[10px] text-muted/75">
+                        {acct
+                          ? `Signed in as ${acct.username}`
+                          : "Connect in Settings → Sync"}
+                      </div>
+                    )}
+                  </div>
+                );
+              })}
+
+              {secSearchProv && (
+                <div className="rounded-lg border border-accent/40 bg-window p-2 space-y-1.5">
+                  <div className="flex items-center justify-between text-[10px] text-muted">
+                    <span>
+                      Pick {secSearchProv === "mal" ? "MAL" : "MangaUpdates"}{" "}
+                      match
+                    </span>
+                    <button
+                      onClick={() => {
+                        setSecSearchProv(null);
+                        setSecHits([]);
+                      }}
+                      className="hover:text-fg cursor-pointer"
+                    >
+                      Close
+                    </button>
+                  </div>
+                  {secBusy ? (
+                    <div className="text-[11px] text-muted py-1 flex items-center gap-1.5">
+                      <Loader2 className="h-3 w-3 animate-spin text-accent" />
+                      Searching…
+                    </div>
+                  ) : secHits.length === 0 ? (
+                    <div className="text-[11px] text-muted">No matches.</div>
+                  ) : (
+                    <div className="space-y-1 max-h-40 overflow-y-auto">
+                      {secHits.map((hit) => (
+                        <button
+                          key={hit.remoteId}
+                          onClick={async () => {
+                            await api.linkSecondaryTracker({
+                              entryId: entry.id,
+                              provider: hit.provider,
+                              remoteId: hit.remoteId,
+                              remoteTitle: hit.title,
+                              remoteUrl: hit.remoteUrl,
+                            });
+                            setSecLinks(
+                              await api.getEntrySecondaryLinks(entry.id)
+                            );
+                            setSecSearchProv(null);
+                            setSecHits([]);
+                            showTempNotice(`Linked to ${hit.title}`);
+                          }}
+                          className="w-full text-left px-2 py-1 rounded hover:bg-surface text-[11px] truncate cursor-pointer"
+                        >
+                          {hit.title}
+                          {hit.year ? ` (${hit.year})` : ""}
+                        </button>
+                      ))}
+                    </div>
+                  )}
+                </div>
+              )}
+            </div>
+
             {/* Bound Source Card */}
             {entry.binding && (
               <div className="rounded-xl border border-border bg-surface p-3.5 space-y-2">
@@ -2187,6 +2566,31 @@ export function MangaDetailModal({
           </aside>
         </div>
       </div>
+
+      {/* Shared-Element Cover Morph Floating Portal Clone */}
+      {morphClone &&
+        createPortal(
+          <img
+            src={morphClone.src}
+            alt=""
+            className="fixed z-[9999] object-cover pointer-events-none shadow-2xl"
+            style={{
+              left: morphClone.to.left,
+              top: morphClone.to.top,
+              width: morphClone.to.width,
+              height: morphClone.to.height,
+              borderRadius: morphClone.active ? 12 : 10,
+              transformOrigin: "top left",
+              transform: morphClone.active
+                ? "translate3d(0px, 0px, 0px) scale(1, 1)"
+                : `translate3d(${morphClone.from.left - morphClone.to.left}px, ${morphClone.from.top - morphClone.to.top}px, 0px) scale(${morphClone.from.width / morphClone.to.width}, ${morphClone.from.height / morphClone.to.height})`,
+              transition:
+                "transform 220ms cubic-bezier(0.22, 1, 0.36, 1), border-radius 220ms ease",
+              willChange: "transform",
+            }}
+          />,
+          document.body
+        )}
     </div>
   );
 }

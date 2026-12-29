@@ -23,11 +23,19 @@ import {
   Pin,
   PinOff,
   Globe,
+  CheckSquare,
+  Square,
+  Download,
+  AlertTriangle,
+  SlidersHorizontal,
+  Layers,
+  X,
 } from "lucide-react";
 import {
   api,
   type AppSettings,
   type ContinueReadingItem,
+  type ExtensionHealthItem,
   type LibraryEntry,
   type TrackerAccount,
   type UpdateFeedItem,
@@ -38,6 +46,7 @@ import { ThemedSelect } from "@/components/ThemedSelect";
 import { CoverImage } from "@/components/CoverImage";
 import { AutoMatchModal } from "@/features/matcher/AutoMatchModal";
 import { useFlipLayout } from "@/hooks/useFlipLayout";
+import { extractCoverPalette, type CoverPalette } from "@/utils/coverPalette";
 
 const STATUS_TABS = [
   { id: "CURRENT", label: "Reading" },
@@ -50,11 +59,40 @@ const STATUS_TABS = [
 
 type SortKey = "updated" | "unread" | "title" | "progress" | "score";
 
+const SMART_COLLECTIONS = [
+  {
+    id: "unread-updates",
+    label: "Unread Updates",
+    hint: "Bound manga with newly released chapters",
+  },
+  {
+    id: "downloaded",
+    label: "Downloaded Offline",
+    hint: "Titles with downloaded .cbz chapters or local files",
+  },
+  {
+    id: "quick-reads",
+    label: "Quick Reads (<50 ch)",
+    hint: "Completed or short series with 50 chapters or fewer",
+  },
+  {
+    id: "manhwa",
+    label: "Manhwa / Webtoon",
+    hint: "Korean & Chinese vertical-strip titles",
+  },
+  {
+    id: "recently-read",
+    label: "Active (7d)",
+    hint: "Entries updated or read in the last 7 days",
+  },
+] as const;
+
 interface LibraryViewProps {
   entries: LibraryEntry[];
   continueItems: ContinueReadingItem[];
   account: TrackerAccount | null;
   settings: AppSettings | null;
+  extHealth?: ExtensionHealthItem[];
   pendingSyncs: number;
   updatesByEntry: Record<number, UpdateFeedItem>;
   checkingUpdates: boolean;
@@ -65,7 +103,8 @@ interface LibraryViewProps {
   onSearchExtensions?: (query: string) => void;
   onSelectEntry: (
     entry: LibraryEntry,
-    initialMode?: "chapters" | "matcher"
+    initialMode?: "chapters" | "matcher",
+    originRect?: DOMRect | null
   ) => void;
   onOpenReader: (session: ReaderSession) => void;
 }
@@ -75,6 +114,7 @@ export function LibraryView({
   continueItems,
   account,
   settings,
+  extHealth = [],
   pendingSyncs,
   updatesByEntry,
   checkingUpdates,
@@ -87,6 +127,18 @@ export function LibraryView({
   onOpenReader,
 }: LibraryViewProps) {
   const [activeTab, setActiveTab] = useState<string>("CURRENT");
+  const [activeSmartCol, setActiveSmartCol] = useState<string | null>(null);
+  const [showSmartPicker, setShowSmartPicker] = useState(false);
+  const [downloadedEntryIds, setDownloadedEntryIds] = useState<Set<number>>(
+    () => new Set()
+  );
+  const [batchMode, setBatchMode] = useState(false);
+  const [selectedIds, setSelectedIds] = useState<Set<number>>(() => new Set());
+  const [lastSelectedIdx, setLastSelectedIdx] = useState<number | null>(null);
+  const [batchBusy, setBatchBusy] = useState(false);
+  const [continuePalettes, setContinuePalettes] = useState<
+    Record<number, CoverPalette>
+  >({});
   const [customListFilter, setCustomListFilter] = useState<string>("all");
   const [quickFilter, setQuickFilter] = useState<
     "all" | "pinned" | "unbound" | "private" | "adult"
@@ -127,6 +179,109 @@ export function LibraryView({
   } | null>(null);
   const searchInputRef = useRef<HTMLInputElement | null>(null);
   const libraryGridRef = useRef<HTMLDivElement | null>(null);
+
+  useEffect(() => {
+    api
+      .listDownloadedEntryIds()
+      .then((ids) => setDownloadedEntryIds(new Set(ids)))
+      .catch(() => {});
+  }, [entries]);
+
+  // Opt-In Cover Palette Tinting for Continue Reading Spotlight cards
+  useEffect(() => {
+    if (!settings?.coverPaletteTinting || continueItems.length === 0) {
+      setContinuePalettes({});
+      return;
+    }
+    let alive = true;
+    const isLight =
+      document.documentElement.dataset.themeScheme === "light" ||
+      settings.themeOverride === "light";
+    Promise.all(
+      continueItems.slice(0, 3).map(async (item) => {
+        const pal = await extractCoverPalette(item.coverUrl, isLight);
+        return [item.entryId, pal] as const;
+      })
+    ).then((pairs) => {
+      if (!alive) return;
+      const map: Record<number, CoverPalette> = {};
+      for (const [id, pal] of pairs) {
+        if (pal) map[id] = pal;
+      }
+      setContinuePalettes(map);
+    });
+    return () => {
+      alive = false;
+    };
+  }, [settings?.coverPaletteTinting, settings?.themeOverride, continueItems]);
+
+  useEffect(() => {
+    if (!batchMode && selectedIds.size === 0) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        setBatchMode(false);
+        setSelectedIds(new Set());
+        setLastSelectedIdx(null);
+      }
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [batchMode, selectedIds.size]);
+
+  const brokenSourceIds = useMemo(() => {
+    const map = new Map<string, ExtensionHealthItem>();
+    for (const h of extHealth) {
+      if (h.errorCount >= 3) map.set(h.sourceId, h);
+    }
+    return map;
+  }, [extHealth]);
+
+  const enabledSmartIds = useMemo(
+    () =>
+      settings?.enabledSmartCollections ?? [
+        "unread-updates",
+        "downloaded",
+        "quick-reads",
+        "manhwa",
+      ],
+    [settings?.enabledSmartCollections]
+  );
+
+  const smartCollectionMatches = (e: LibraryEntry, id: string): boolean => {
+    if (id === "unread-updates") {
+      return (updatesByEntry[e.id]?.unreadCount ?? 0) > 0;
+    }
+    if (id === "downloaded") {
+      return (
+        downloadedEntryIds.has(e.id) || e.binding?.providerType === "local"
+      );
+    }
+    if (id === "quick-reads") {
+      return (
+        e.totalChapters !== null &&
+        e.totalChapters > 0 &&
+        e.totalChapters <= 50
+      );
+    }
+    if (id === "manhwa") {
+      return e.countryOfOrigin === "KR" || e.countryOfOrigin === "CN";
+    }
+    if (id === "recently-read") {
+      const ts = Date.parse(e.localUpdatedAt);
+      return Number.isFinite(ts) && Date.now() - ts <= 7 * 86_400_000;
+    }
+    return false;
+  };
+
+  const smartCounts = useMemo(() => {
+    const out: Record<string, number> = {};
+    for (const col of SMART_COLLECTIONS) {
+      out[col.id] = entries.filter((e) =>
+        smartCollectionMatches(e, col.id)
+      ).length;
+    }
+    return out;
+  }, [entries, updatesByEntry, downloadedEntryIds]);
 
   // Close right-click context menu on Escape, click-outside, or scroll
   useEffect(() => {
@@ -282,7 +437,9 @@ export function LibraryView({
   const filtered = useMemo(() => {
     const q = search.trim().toLowerCase();
     const list = entries.filter((e) => {
-      if (activeTab === "LOCAL") {
+      if (activeSmartCol) {
+        if (!smartCollectionMatches(e, activeSmartCol)) return false;
+      } else if (activeTab === "LOCAL") {
         if (!e.localOnly) return false;
       } else {
         if (e.localOnly) return false;
@@ -355,6 +512,8 @@ export function LibraryView({
   }, [
     entries,
     activeTab,
+    activeSmartCol,
+    downloadedEntryIds,
     quickFilter,
     onlyNewChapters,
     customListFilter,
@@ -363,6 +522,120 @@ export function LibraryView({
     sortBy,
     titleLang,
   ]);
+
+  // Unified card click: Ctrl/Cmd+Click toggles selection, Shift+Click selects range,
+  // regular click captures cover DOMRect for Shared-Element Cover Morph into MangaDetailModal!
+  const handleEntryClick = (
+    ev: React.MouseEvent<HTMLElement>,
+    entry: LibraryEntry,
+    idx: number
+  ) => {
+    const isToggle = ev.ctrlKey || ev.metaKey;
+    const isRange = ev.shiftKey && (batchMode || selectedIds.size > 0);
+    if (isToggle || isRange || batchMode) {
+      ev.preventDefault();
+      ev.stopPropagation();
+      setBatchMode(true);
+      setSelectedIds((prev) => {
+        const next = new Set(prev);
+        if (isRange && lastSelectedIdx !== null) {
+          const start = Math.min(lastSelectedIdx, idx);
+          const end = Math.max(lastSelectedIdx, idx);
+          for (let i = start; i <= end; i++) {
+            const item = filtered[i];
+            if (item) next.add(item.id);
+          }
+        } else {
+          if (next.has(entry.id)) next.delete(entry.id);
+          else next.add(entry.id);
+        }
+        return next;
+      });
+      setLastSelectedIdx(idx);
+      return;
+    }
+
+    const coverEl = ev.currentTarget.querySelector<HTMLElement>(
+      "[data-morph-cover], img"
+    );
+    const rect = coverEl ? coverEl.getBoundingClientRect() : null;
+    onSelectEntry(entry, undefined, rect);
+  };
+
+  const handleBatchAction = async (patch: {
+    status?: string;
+    pinned?: boolean;
+    privateMode?: boolean;
+  }) => {
+    if (selectedIds.size === 0) return;
+    setBatchBusy(true);
+    try {
+      const ids = Array.from(selectedIds);
+      const count = await api.batchUpdateLibraryEntries({
+        entryIds: ids,
+        status: patch.status ?? null,
+        pinned: patch.pinned ?? null,
+        privateMode: patch.privateMode ?? null,
+      });
+      await onRefresh();
+      setToast(`Updated ${count} selected manga.`);
+      setSelectedIds(new Set());
+      setBatchMode(false);
+    } catch (err) {
+      setToast(String(err));
+    } finally {
+      setBatchBusy(false);
+    }
+  };
+
+  const handleBatchDownloadNext5 = async () => {
+    if (selectedIds.size === 0) return;
+    setBatchBusy(true);
+    let queued = 0;
+    try {
+      const targets = entries.filter(
+        (e) =>
+          selectedIds.has(e.id) &&
+          e.binding &&
+          e.binding.providerType !== "local"
+      );
+      for (const e of targets) {
+        try {
+          const chs = await api.fetchMangaChapters(
+            e.binding!.mangaId,
+            e.binding!.providerType,
+            e.totalChapters,
+            e.scanlatorPreference
+          );
+          const unread = chs
+            .filter(
+              (c) =>
+                !c.isOutlier &&
+                !c.isDownloaded &&
+                c.chapterNumber !== null &&
+                c.chapterNumber > e.progress + 0.01
+            )
+            .sort((a, b) => (a.chapterNumber ?? 0) - (b.chapterNumber ?? 0))
+            .slice(0, 5);
+          for (const ch of unread) {
+            await api.enqueueChapterDownload(ch.id);
+            queued += 1;
+          }
+        } catch {
+          // continue remaining selected manga
+        }
+      }
+      setToast(
+        queued > 0
+          ? `Queued ${queued} unread chapter(s) for .cbz download.`
+          : "No undownloaded unread chapters found on selected bound manga."
+      );
+      setSelectedIds(new Set());
+      setBatchMode(false);
+    } finally {
+      setBatchBusy(false);
+    }
+  };
 
   const handlePullAndFlush = async () => {
     setSyncing(true);
@@ -625,13 +898,35 @@ export function LibraryView({
                     )
                   : 0;
               const isBusy = resumingId === item.entryId;
+              const pal = settings?.coverPaletteTinting
+                ? continuePalettes[item.entryId]
+                : undefined;
               return (
                 <button
                   key={`${item.entryId}:${item.chapterId}`}
                   onClick={() => handleResumeContinue(item)}
                   disabled={isBusy}
+                  style={
+                    pal
+                      ? ({
+                          "--os-accent-bg": pal.hex,
+                          "--os-accent-fg": pal.fg,
+                          "--color-accent": pal.hex,
+                          "--color-accent-fg": pal.fg,
+                          borderColor: pal.border,
+                        } as React.CSSProperties)
+                      : undefined
+                  }
                   className="surface-card card-lift group relative overflow-hidden rounded-2xl p-4 flex items-center gap-4 text-left cursor-pointer disabled:opacity-60"
                 >
+                  {pal && (
+                    <div
+                      className="absolute inset-0 pointer-events-none z-[1]"
+                      style={{
+                        background: `radial-gradient(58% 120% at 12% 50%, ${pal.glow} 0%, transparent 74%)`,
+                      }}
+                    />
+                  )}
                   {/* Smooth Blurred Backdrop (Last-Read Manga Panel -> Cover Fallback) */}
                   {(item.lastPageUrl || item.coverUrl) && (
                     <img
@@ -734,11 +1029,12 @@ export function LibraryView({
         <div className="flex flex-wrap items-center gap-2">
           <div className="pill-group flex-wrap">
             {STATUS_TABS.map((t) => {
-              const active = activeTab === t.id;
+              const active = !activeSmartCol && activeTab === t.id;
               return (
                 <button
                   key={t.id}
                   onClick={() => {
+                    setActiveSmartCol(null);
                     setActiveTab(t.id);
                     if (t.id !== "CURRENT") setOnlyNewChapters(false);
                   }}
@@ -859,6 +1155,29 @@ export function LibraryView({
             </button>
           </div>
 
+          <button
+            onClick={() => {
+              setBatchMode((v) => {
+                if (v) {
+                  setSelectedIds(new Set());
+                  setLastSelectedIdx(null);
+                }
+                return !v;
+              });
+            }}
+            className={`btn-surface inline-flex items-center gap-1.5 h-9 px-3 rounded-full text-xs font-medium cursor-pointer ${
+              batchMode || selectedIds.size > 0
+                ? "bg-accent text-accent-fg !border-accent"
+                : "bg-surface text-muted hover:text-fg"
+            }`}
+            title="Multi-select manga (or Ctrl+Click / Shift+Click any card)"
+          >
+            <CheckSquare className="h-3.5 w-3.5" />
+            <span className="hidden sm:inline">
+              {selectedIds.size > 0 ? `${selectedIds.size}` : "Select"}
+            </span>
+          </button>
+
           <div className="relative">
             <Search className="h-4 w-4 text-muted absolute left-3.5 top-1/2 -translate-y-1/2 pointer-events-none" />
             <input
@@ -873,55 +1192,147 @@ export function LibraryView({
         </div>
       </div>
 
-      {/* Quick-Filter Pills (Linked Pill Group — only visible when relevant) */}
-      {(quickCounts.pinned > 0 ||
-        quickCounts.unbound > 0 ||
-        quickCounts.privateCount > 0 ||
-        quickCounts.adult > 0 ||
-        quickFilter !== "all") && (
-        <div className="flex flex-wrap items-center gap-2 -mt-2 text-xs">
-          <span className="text-[11px] text-muted">Filter</span>
-          <div className="pill-group pill-compact">
-            {(
-              [
-                ["all", "All", null],
-                ["pinned", "Pinned", quickCounts.pinned],
-                ["unbound", "Unbound", quickCounts.unbound],
-                ["private", "Private", quickCounts.privateCount],
-                ["adult", "18+", quickCounts.adult],
-              ] as const
-            )
-              .filter(([id, , count]) => id === "all" || (count ?? 0) > 0 || quickFilter === id)
-              .map(([id, label, count]) => (
-                <button
-                  key={id}
-                  onClick={() => setQuickFilter(id)}
-                  className={`pill-btn px-3 py-1 font-medium cursor-pointer ${
-                    quickFilter === id
-                      ? "bg-accent/20 text-accent !border-accent/55"
-                      : "bg-surface/80 text-muted hover:text-fg"
-                  }`}
-                >
-                  {label}
-                  {count !== null && (
-                    <span className="ml-1 opacity-75 tabular-nums">{count}</span>
-                  )}
-                </button>
-              ))}
+      {/* Smart Dynamic Collections + Quick-Filter Bar */}
+      <div className="flex flex-wrap items-center justify-between gap-2.5 -mt-2 text-xs">
+        <div className="flex flex-wrap items-center gap-2">
+          <div className="relative flex flex-wrap items-center gap-1.5">
+            <span className="text-[11px] text-muted inline-flex items-center gap-1">
+              <Layers className="h-3 w-3 text-accent" />
+              Smart
+            </span>
+            <div className="pill-group pill-compact flex-wrap">
+              {SMART_COLLECTIONS.filter((c) =>
+                enabledSmartIds.includes(c.id)
+              ).map((col) => {
+                const active = activeSmartCol === col.id;
+                return (
+                  <button
+                    key={col.id}
+                    onClick={() =>
+                      setActiveSmartCol((prev) =>
+                        prev === col.id ? null : col.id
+                      )
+                    }
+                    title={col.hint}
+                    className={`pill-btn px-2.5 font-medium cursor-pointer ${
+                      active
+                        ? "bg-accent text-accent-fg !border-accent"
+                        : "bg-surface/80 text-muted hover:text-fg"
+                    }`}
+                  >
+                    {col.label}
+                    <span className="ml-1 opacity-75 tabular-nums">
+                      {smartCounts[col.id] ?? 0}
+                    </span>
+                  </button>
+                );
+              })}
+              <button
+                onClick={() => setShowSmartPicker((v) => !v)}
+                className="pill-btn w-[30px] px-0 inline-flex items-center justify-center bg-surface/80 text-muted hover:text-fg cursor-pointer"
+                title="Customize pinned Smart Collections"
+              >
+                <SlidersHorizontal className="h-3 w-3" />
+              </button>
+            </div>
+
+            {showSmartPicker && (
+              <div
+                onClick={(e) => e.stopPropagation()}
+                className="animate-fade-soft absolute left-0 top-9 z-40 w-64 rounded-xl border border-border bg-surface p-3 shadow-2xl space-y-2 text-xs"
+              >
+                <div className="flex items-center justify-between font-semibold">
+                  <span>Smart Collections</span>
+                  <button
+                    onClick={() => setShowSmartPicker(false)}
+                    className="text-muted hover:text-fg cursor-pointer"
+                  >
+                    <X className="h-3.5 w-3.5" />
+                  </button>
+                </div>
+                {SMART_COLLECTIONS.map((col) => {
+                  const checked = enabledSmartIds.includes(col.id);
+                  return (
+                    <label
+                      key={col.id}
+                      className="flex items-center justify-between gap-2 cursor-pointer py-0.5"
+                    >
+                      <span className="truncate">{col.label}</span>
+                      <input
+                        type="checkbox"
+                        checked={checked}
+                        onChange={(ev) => {
+                          const next = ev.target.checked
+                            ? Array.from(new Set([...enabledSmartIds, col.id]))
+                            : enabledSmartIds.filter((id) => id !== col.id);
+                          onUpdateSettings({ enabledSmartCollections: next });
+                          if (!ev.target.checked && activeSmartCol === col.id) {
+                            setActiveSmartCol(null);
+                          }
+                        }}
+                      />
+                    </label>
+                  );
+                })}
+              </div>
+            )}
           </div>
 
-          {unboundInTab.length > 0 && (
-            <button
-              onClick={() => setShowAutoMatch(true)}
-              className="btn-surface inline-flex items-center gap-1.5 px-3 py-1 rounded-full bg-surface text-xs font-medium text-accent cursor-pointer ml-auto"
-              title="Scan all unbound titles in this tab across installed extensions and bind them in one click"
-            >
-              <Sparkles className="h-3.5 w-3.5" />
-              Auto-Match Unbound ({unboundInTab.length})
-            </button>
+          {(quickCounts.pinned > 0 ||
+            quickCounts.unbound > 0 ||
+            quickCounts.privateCount > 0 ||
+            quickCounts.adult > 0 ||
+            quickFilter !== "all") && (
+            <div className="flex flex-wrap items-center gap-1.5 pl-1">
+              <span className="text-[11px] text-muted">Filter</span>
+              <div className="pill-group pill-compact">
+                {(
+                  [
+                    ["all", "All", null],
+                    ["pinned", "Pinned", quickCounts.pinned],
+                    ["unbound", "Unbound", quickCounts.unbound],
+                    ["private", "Private", quickCounts.privateCount],
+                    ["adult", "18+", quickCounts.adult],
+                  ] as const
+                )
+                  .filter(
+                    ([id, , count]) =>
+                      id === "all" || (count ?? 0) > 0 || quickFilter === id
+                  )
+                  .map(([id, label, count]) => (
+                    <button
+                      key={id}
+                      onClick={() => setQuickFilter(id)}
+                      className={`pill-btn px-2.5 font-medium cursor-pointer ${
+                        quickFilter === id
+                          ? "bg-accent/20 text-accent !border-accent/55"
+                          : "bg-surface/80 text-muted hover:text-fg"
+                      }`}
+                    >
+                      {label}
+                      {count !== null && (
+                        <span className="ml-1 opacity-75 tabular-nums">
+                          {count}
+                        </span>
+                      )}
+                    </button>
+                  ))}
+              </div>
+            </div>
           )}
         </div>
-      )}
+
+        {unboundInTab.length > 0 && !activeSmartCol && (
+          <button
+            onClick={() => setShowAutoMatch(true)}
+            className="btn-surface inline-flex items-center gap-1.5 px-3 py-1 rounded-full bg-surface text-xs font-medium text-accent cursor-pointer"
+            title="Scan all unbound titles in this tab across installed extensions and bind them in one click"
+          >
+            <Sparkles className="h-3.5 w-3.5" />
+            Auto-Match Unbound ({unboundInTab.length})
+          </button>
+        )}
+      </div>
 
       {/* Manga Grid OR High-Speed List View */}
       {filtered.length === 0 ? (
@@ -945,26 +1356,46 @@ export function LibraryView({
         <div ref={libraryGridRef}>
           {layout === "list" ? (
         <div className="rounded-xl border border-border bg-surface divide-y divide-border overflow-hidden">
-          {filtered.map((entry) => {
+          {filtered.map((entry, idx) => {
             const displayTitle = pickEntryTitle(entry, titleLang);
             const upd = updatesByEntry[entry.id];
             const hasNew = (upd?.unreadCount ?? 0) > 0;
+            const isSelected = selectedIds.has(entry.id);
+            const isBroken =
+              Boolean(settings?.deadSourceAutoHealer) &&
+              Boolean(
+                entry.binding && brokenSourceIds.has(entry.binding.sourceId)
+              );
             return (
               <div
                 key={entry.id}
                 data-flip-id={entry.id}
-                onClick={() => onSelectEntry(entry)}
+                onClick={(ev) => handleEntryClick(ev, entry, idx)}
                 onContextMenu={(ev) => openContextMenu(ev, entry)}
                 className={`px-3 py-2 flex items-center justify-between gap-3 hover:bg-window/60 cursor-pointer transition-colors ${
-                  hasNew ? "border-l-2 border-l-accent bg-accent/5" : ""
+                  isSelected
+                    ? "bg-accent/14 border-l-2 border-l-accent"
+                    : hasNew
+                      ? "border-l-2 border-l-accent bg-accent/5"
+                      : ""
                 }`}
               >
                 <div className="flex items-center gap-3 min-w-0 flex-1">
+                  {(batchMode || selectedIds.size > 0) && (
+                    <span className="text-accent shrink-0">
+                      {isSelected ? (
+                        <CheckSquare className="h-4 w-4" />
+                      ) : (
+                        <Square className="h-4 w-4 text-muted" />
+                      )}
+                    </span>
+                  )}
                   {entry.coverUrl ? (
                     <img
                       src={entry.coverUrl}
                       alt=""
                       loading="lazy"
+                      data-morph-cover
                       className="h-11 w-8 rounded object-cover border border-border shrink-0"
                     />
                   ) : (
@@ -973,6 +1404,18 @@ export function LibraryView({
                   <div className="min-w-0">
                     <div className="text-xs font-semibold truncate flex items-center gap-1.5">
                       <span className="truncate">{displayTitle}</span>
+                      {isBroken && (
+                        <button
+                          onClick={(ev) => {
+                            ev.stopPropagation();
+                            onSelectEntry(entry, "matcher");
+                          }}
+                          className="inline-flex items-center gap-0.5 px-1.5 py-0.2 rounded bg-warning/20 text-warning text-[10px] font-semibold shrink-0 cursor-pointer"
+                          title="Bound source has failed multiple times — click to find replacement"
+                        >
+                          <AlertTriangle className="h-2.5 w-2.5" /> Source down
+                        </button>
+                      )}
                       {hasNew && upd && (
                         <button
                           onClick={(ev) => {
@@ -1023,10 +1466,11 @@ export function LibraryView({
       ) : layout === "poster" ? (
         /* Layout: Cover Wall (Borderless Full-Bleed Poster Art) */
         <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-4 xl:grid-cols-5 2xl:grid-cols-6 min-[1960px]:grid-cols-7 gap-4">
-          {filtered.map((entry) => {
+          {filtered.map((entry, idx) => {
             const displayTitle = pickEntryTitle(entry, titleLang);
             const upd = updatesByEntry[entry.id];
             const hasNew = (upd?.unreadCount ?? 0) > 0;
+            const isSelected = selectedIds.has(entry.id);
             const totalCap =
               upd?.latestValidatedChapter ?? entry.totalChapters ?? null;
             const progressPct =
@@ -1038,12 +1482,25 @@ export function LibraryView({
               <div
                 key={entry.id}
                 data-flip-id={entry.id}
-                onClick={() => onSelectEntry(entry)}
+                onClick={(ev) => handleEntryClick(ev, entry, idx)}
                 onContextMenu={(ev) => openContextMenu(ev, entry)}
                 className={`library-card-perf card-lift group relative aspect-[2/3] rounded-xl overflow-hidden cursor-pointer ${
-                  hasNew ? "surface-card-new" : "surface-card"
+                  isSelected
+                    ? "ring-2 ring-accent surface-card-new"
+                    : hasNew
+                      ? "surface-card-new"
+                      : "surface-card"
                 }`}
               >
+                {(batchMode || isSelected) && (
+                  <span className="absolute top-2 right-2 z-20 p-1 rounded-md bg-black/75 text-accent shadow-md">
+                    {isSelected ? (
+                      <CheckSquare className="h-4 w-4" />
+                    ) : (
+                      <Square className="h-4 w-4 text-white/75" />
+                    )}
+                  </span>
+                )}
                 <CoverImage
                   src={entry.coverUrl}
                   alt={displayTitle}
@@ -1136,7 +1593,7 @@ export function LibraryView({
       ) : layout === "detailed" ? (
         /* Layout: Wide Editorial Cards (Rich Desktop Metadata View) */
         <div className="grid grid-cols-1 lg:grid-cols-2 2xl:grid-cols-3 gap-4">
-          {filtered.map((entry) => {
+          {filtered.map((entry, idx) => {
             const displayTitle = pickEntryTitle(entry, titleLang);
             const subtitle =
               entry.titleRomaji !== displayTitle
@@ -1144,6 +1601,12 @@ export function LibraryView({
                 : entry.titleNative;
             const upd = updatesByEntry[entry.id];
             const hasNew = (upd?.unreadCount ?? 0) > 0;
+            const isSelected = selectedIds.has(entry.id);
+            const isBroken =
+              Boolean(settings?.deadSourceAutoHealer) &&
+              Boolean(
+                entry.binding && brokenSourceIds.has(entry.binding.sourceId)
+              );
             const totalCap =
               upd?.latestValidatedChapter ?? entry.totalChapters ?? null;
             const progressPct =
@@ -1155,14 +1618,30 @@ export function LibraryView({
               <div
                 key={entry.id}
                 data-flip-id={entry.id}
-                onClick={() => onSelectEntry(entry)}
+                onClick={(ev) => handleEntryClick(ev, entry, idx)}
                 onContextMenu={(ev) => openContextMenu(ev, entry)}
-                className={`library-card-perf card-lift group rounded-xl p-3.5 flex gap-4 cursor-pointer ${
-                  hasNew ? "surface-card-new" : "surface-card"
+                className={`library-card-perf card-lift group relative rounded-xl p-3.5 flex gap-4 cursor-pointer ${
+                  isSelected
+                    ? "ring-2 ring-accent surface-card-new"
+                    : hasNew
+                      ? "surface-card-new"
+                      : "surface-card"
                 }`}
               >
+                {(batchMode || isSelected) && (
+                  <span className="absolute top-2.5 right-2.5 z-20 p-1 rounded-md bg-window/90 text-accent border border-border/80 shadow-sm">
+                    {isSelected ? (
+                      <CheckSquare className="h-4 w-4" />
+                    ) : (
+                      <Square className="h-4 w-4 text-muted" />
+                    )}
+                  </span>
+                )}
                 {/* Left Poster Thumbnail */}
-                <div className="relative h-36 w-24 rounded-lg overflow-hidden bg-window shrink-0 shadow-sm">
+                <div
+                  data-morph-cover
+                  className="relative h-36 w-24 rounded-lg overflow-hidden bg-window shrink-0 shadow-sm"
+                >
                   <CoverImage
                     src={entry.coverUrl}
                     alt={displayTitle}
@@ -1237,6 +1716,18 @@ export function LibraryView({
                         <span className="inline-flex items-center gap-0.5 px-1.5 py-0.2 rounded bg-danger/15 text-danger font-medium">
                           <Lock className="h-2.5 w-2.5" /> Private
                         </span>
+                      )}
+                      {isBroken && (
+                        <button
+                          onClick={(ev) => {
+                            ev.stopPropagation();
+                            onSelectEntry(entry, "matcher");
+                          }}
+                          className="inline-flex items-center gap-0.5 px-1.5 py-0.2 rounded bg-warning/20 text-warning font-semibold cursor-pointer"
+                          title="Bound source has failed multiple times — find healthy replacement"
+                        >
+                          <AlertTriangle className="h-2.5 w-2.5" /> Source down
+                        </button>
                       )}
                       {entry.isAdult && (
                         <span className="px-1.5 py-0.2 rounded bg-danger/20 text-danger font-semibold">
@@ -1319,10 +1810,16 @@ export function LibraryView({
         </div>
       ) : (
         <div className={gridClass}>
-          {filtered.map((entry) => {
+          {filtered.map((entry, idx) => {
             const displayTitle = pickEntryTitle(entry, titleLang);
             const upd = updatesByEntry[entry.id];
             const hasNew = (upd?.unreadCount ?? 0) > 0;
+            const isSelected = selectedIds.has(entry.id);
+            const isBroken =
+              Boolean(settings?.deadSourceAutoHealer) &&
+              Boolean(
+                entry.binding && brokenSourceIds.has(entry.binding.sourceId)
+              );
             const totalCap =
               upd?.latestValidatedChapter ?? entry.totalChapters ?? null;
             const progressPct =
@@ -1334,13 +1831,29 @@ export function LibraryView({
               <div
                 key={entry.id}
                 data-flip-id={entry.id}
-                onClick={() => onSelectEntry(entry)}
+                onClick={(ev) => handleEntryClick(ev, entry, idx)}
                 onContextMenu={(ev) => openContextMenu(ev, entry)}
                 className={`library-card-perf card-lift group rounded-xl overflow-hidden flex flex-col cursor-pointer ${
-                  hasNew ? "surface-card-new" : "surface-card"
+                  isSelected
+                    ? "ring-2 ring-accent surface-card-new"
+                    : hasNew
+                      ? "surface-card-new"
+                      : "surface-card"
                 }`}
               >
-                <div className="relative aspect-[2/3] bg-window overflow-hidden">
+                <div
+                  data-morph-cover
+                  className="relative aspect-[2/3] bg-window overflow-hidden"
+                >
+                  {(batchMode || isSelected) && (
+                    <span className="absolute top-2 right-2 z-20 p-1 rounded-md bg-black/75 text-accent shadow-md">
+                      {isSelected ? (
+                        <CheckSquare className="h-4 w-4" />
+                      ) : (
+                        <Square className="h-4 w-4 text-white/75" />
+                      )}
+                    </span>
+                  )}
                   <CoverImage
                     src={entry.coverUrl}
                     alt={displayTitle}
@@ -1376,6 +1889,18 @@ export function LibraryView({
                           {entry.countryOfOrigin}
                         </span>
                       )}
+                    {isBroken && (
+                      <button
+                        onClick={(ev) => {
+                          ev.stopPropagation();
+                          onSelectEntry(entry, "matcher");
+                        }}
+                        className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-warning/90 text-black text-[10px] font-bold shadow cursor-pointer"
+                        title="Bound source has failed multiple times — click to find replacement"
+                      >
+                        <AlertTriangle className="h-3 w-3" /> Down
+                      </button>
+                    )}
                     {entry.isAdult && (
                       <span className="px-1.5 py-0.5 rounded bg-danger/90 text-white text-[10px] font-semibold">
                         18+
@@ -1637,6 +2162,92 @@ export function LibraryView({
             </div>
           );
         })()}
+      {/* Floating Multi-Select Batch Action Pill Bar (Ctrl+Click / Shift+Click) */}
+      {(batchMode || selectedIds.size > 0) && (
+        <div className="animate-fade-soft fixed bottom-5 left-1/2 -translate-x-1/2 z-40 max-w-[96vw] rounded-2xl border border-accent/45 bg-surface/96 backdrop-blur-xl px-4 py-2.5 shadow-2xl flex flex-wrap items-center justify-center gap-2.5 text-xs">
+          <div className="flex items-center gap-2 pr-1">
+            <span className="font-bold text-accent tabular-nums">
+              {selectedIds.size} selected
+            </span>
+            <span className="text-[11px] text-muted hidden md:inline">
+              (Ctrl+Click · Shift+Click)
+            </span>
+            <button
+              onClick={() =>
+                setSelectedIds(new Set(filtered.map((e) => e.id)))
+              }
+              className="underline text-fg/80 hover:text-accent cursor-pointer"
+            >
+              All ({filtered.length})
+            </button>
+            <button
+              onClick={() => {
+                setSelectedIds(new Set());
+                setBatchMode(false);
+                setLastSelectedIdx(null);
+              }}
+              className="underline text-muted hover:text-fg cursor-pointer"
+            >
+              Done
+            </button>
+          </div>
+
+          <div className="pill-group pill-compact flex-wrap">
+            {(
+              [
+                ["CURRENT", "Reading"],
+                ["PLANNING", "Planning"],
+                ["PAUSED", "Paused"],
+                ["COMPLETED", "Done"],
+                ["DROPPED", "Dropped"],
+              ] as const
+            ).map(([code, lbl]) => (
+              <button
+                key={code}
+                disabled={batchBusy || selectedIds.size === 0}
+                onClick={() => handleBatchAction({ status: code })}
+                className="pill-btn px-2.5 bg-window text-muted hover:text-fg font-medium cursor-pointer disabled:opacity-45"
+                title={`Move selected to ${lbl}`}
+              >
+                {lbl}
+              </button>
+            ))}
+          </div>
+
+          <div className="pill-group pill-compact">
+            <button
+              disabled={batchBusy || selectedIds.size === 0}
+              onClick={() => handleBatchAction({ pinned: true })}
+              className="pill-btn inline-flex items-center gap-1 px-2.5 bg-window text-muted hover:text-fg font-medium cursor-pointer disabled:opacity-45"
+              title="Pin selected to top"
+            >
+              <Pin className="h-3 w-3" /> Pin
+            </button>
+            <button
+              disabled={batchBusy || selectedIds.size === 0}
+              onClick={() => handleBatchAction({ privateMode: true })}
+              className="pill-btn inline-flex items-center gap-1 px-2.5 bg-window text-muted hover:text-danger font-medium cursor-pointer disabled:opacity-45"
+              title="Enable Private mode on selected"
+            >
+              <Lock className="h-3 w-3" /> Private
+            </button>
+            <button
+              disabled={batchBusy || selectedIds.size === 0}
+              onClick={handleBatchDownloadNext5}
+              className="pill-btn inline-flex items-center gap-1.5 px-3 bg-accent text-accent-fg !border-accent font-semibold cursor-pointer disabled:opacity-45"
+              title="Queue the next 5 unread chapters for each selected bound manga"
+            >
+              {batchBusy ? (
+                <Loader2 className="h-3.5 w-3.5 animate-spin" />
+              ) : (
+                <Download className="h-3.5 w-3.5" />
+              )}
+              Next 5 .cbz
+            </button>
+          </div>
+        </div>
+      )}
+
       <AutoMatchModal
         open={showAutoMatch}
         unboundEntries={unboundInTab}

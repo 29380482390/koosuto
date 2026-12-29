@@ -21,6 +21,11 @@ import {
   Star,
   ZoomIn,
   GalleryHorizontalEnd,
+  Scissors,
+  Copy,
+  Download,
+  Moon,
+  FlaskConical,
 } from "lucide-react";
 import {
   api,
@@ -35,6 +40,7 @@ import {
   keyMatches,
   resolveKeybinds,
 } from "@/keybinds";
+import { detectScannerMargins, type TrimInsets } from "@/utils/autoTrim";
 
 export type ReaderMode =
   | "long-strip"
@@ -127,6 +133,45 @@ export function MangaReaderView({
   const [ambientBackdrop, setAmbientBackdrop] = useState(false);
   const [ambientColor, setAmbientColor] = useState<string | null>(null);
   const [splitWideSpreads, setSplitWideSpreads] = useState(false);
+
+  // Smart White-Page Dimming (opt-in B&W night reading, preserves color art)
+  const [whiteDimEnabled, setWhiteDimEnabled] = useState(
+    settings.readerWhiteDimEnabled ?? false
+  );
+  const [whiteDimStrength, setWhiteDimStrength] = useState(
+    settings.readerWhiteDimStrength ?? 24
+  );
+  const [whiteDimTint, setWhiteDimTint] = useState<"warm" | "neutral" | "sepia">(
+    settings.readerWhiteDimTint ?? "warm"
+  );
+
+  // Experimental Edge-Detection Auto-Trim Scanner Margins (opt-in)
+  const [autoTrimMargins, setAutoTrimMargins] = useState(
+    settings.experimentalAutoTrimMargins ?? false
+  );
+  const [trimMap, setTrimMap] = useState<Record<number, TrimInsets>>({});
+
+  // Interactive Panel Crop Box & End-of-Chapter Card (Paged/Spread) + Last Sync Status
+  const [cropMode, setCropMode] = useState(false);
+  const [cropDragStart, setCropDragStart] = useState<{ x: number; y: number } | null>(null);
+  const [cropRect, setCropRect] = useState<{
+    x: number;
+    y: number;
+    w: number;
+    h: number;
+  } | null>(null);
+  const [showPagedEndCard, setShowPagedEndCard] = useState(false);
+  const [lastSyncStatus, setLastSyncStatus] = useState<string | null>(null);
+  const [scrubberHover, setScrubberHover] = useState<{
+    pageIdx: number;
+    leftPct: number;
+  } | null>(null);
+
+  // Active Reading-Time Tracker refs (pauses automatically after 60s idle or when window hidden)
+  const lastActivityRef = useRef<number>(Date.now());
+  const activeSecsRef = useRef<number>(0);
+  const pagesTurnedRef = useRef<number>(0);
+  const lastCountedPageRef = useRef<number>(0);
 
   // Hold-to-Zoom Loupe (Hold Z or Middle-Click over any page image)
   const [loupeActive, setLoupeActive] = useState(false);
@@ -225,6 +270,9 @@ export function MangaReaderView({
     setError(null);
     setPages([]);
     setWideFlags({});
+    setTrimMap({});
+    setShowPagedEndCard(false);
+    setLastSyncStatus(null);
     pageRefs.current = {};
 
     const resolveResumePage = async (): Promise<number> => {
@@ -450,6 +498,51 @@ export function MangaReaderView({
     pages.length,
   ]);
 
+  // Active Reading-Time Tracker (counts active seconds while reading; auto-pauses after 60s idle or window hidden)
+  useEffect(() => {
+    const bump = () => {
+      lastActivityRef.current = Date.now();
+    };
+    window.addEventListener("mousemove", bump, { passive: true });
+    window.addEventListener("wheel", bump, { passive: true });
+    window.addEventListener("keydown", bump);
+
+    const flush = () => {
+      const secs = activeSecsRef.current;
+      const turned = pagesTurnedRef.current;
+      if (secs > 0 || turned > 0) {
+        activeSecsRef.current = 0;
+        pagesTurnedRef.current = 0;
+        api.recordReadingHeartbeat(secs, turned).catch(() => {});
+      }
+    };
+
+    const tick = window.setInterval(() => {
+      if (!document.hidden && Date.now() - lastActivityRef.current < 60_000) {
+        activeSecsRef.current += 1;
+      }
+      if (activeSecsRef.current >= 30) {
+        flush();
+      }
+    }, 1000);
+
+    return () => {
+      window.clearInterval(tick);
+      window.removeEventListener("mousemove", bump);
+      window.removeEventListener("wheel", bump);
+      window.removeEventListener("keydown", bump);
+      flush();
+    };
+  }, []);
+
+  useEffect(() => {
+    if (currentPage !== lastCountedPageRef.current) {
+      lastCountedPageRef.current = currentPage;
+      lastActivityRef.current = Date.now();
+      pagesTurnedRef.current += 1;
+    }
+  }, [currentPage]);
+
   // Clear Discord presence when leaving the reader
   useEffect(() => {
     return () => {
@@ -642,11 +735,16 @@ export function MangaReaderView({
           .then((res) => {
             onLibraryUpdated().catch(() => {});
             if (res.syncedRemote) {
-              setSyncBadge(`Synced Ch. ${res.appliedProgress} to AniList`);
+              const msg = `Synced Ch. ${res.appliedProgress} to AniList`;
+              setSyncBadge(msg);
+              setLastSyncStatus(msg);
             } else if (res.queuedOffline) {
-              setSyncBadge(`Queued Ch. ${res.appliedProgress} (Offline)`);
+              const msg = `Queued Ch. ${res.appliedProgress} (Offline)`;
+              setSyncBadge(msg);
+              setLastSyncStatus(msg);
             } else if (res.skippedReason) {
               setSyncBadge(res.skippedReason);
+              setLastSyncStatus(res.skippedReason);
             }
             if (syncBadgeTimerRef.current) {
               window.clearTimeout(syncBadgeTimerRef.current);
@@ -688,12 +786,16 @@ export function MangaReaderView({
       });
       return;
     }
+    if (showPagedEndCard) {
+      if (hasNextChapter) goNextChapter();
+      return;
+    }
     if (currentSpreadIdx < spreads.length - 1) {
       setCurrentPage(spreads[currentSpreadIdx + 1][0]);
-    } else if (hasNextChapter) {
-      goNextChapter();
+    } else {
+      setShowPagedEndCard(true);
     }
-  }, [mode, currentSpreadIdx, spreads, hasNextChapter, goNextChapter]);
+  }, [mode, showPagedEndCard, currentSpreadIdx, spreads, hasNextChapter, goNextChapter]);
 
   const stepBackward = useCallback(() => {
     if (mode === "long-strip") {
@@ -703,12 +805,16 @@ export function MangaReaderView({
       });
       return;
     }
+    if (showPagedEndCard) {
+      setShowPagedEndCard(false);
+      return;
+    }
     if (currentSpreadIdx > 0) {
       setCurrentPage(spreads[currentSpreadIdx - 1][0]);
     } else if (hasPrevChapter) {
       goPrevChapter();
     }
-  }, [mode, currentSpreadIdx, spreads, hasPrevChapter, goPrevChapter]);
+  }, [mode, showPagedEndCard, currentSpreadIdx, spreads, hasPrevChapter, goPrevChapter]);
 
   const toggleFullscreen = useCallback(async () => {
     try {
@@ -759,10 +865,124 @@ export function MangaReaderView({
       readerContrast: contrast,
       readerWarmth: warmth,
       readerCropMarginPct: cropMarginPct,
+      readerWhiteDimEnabled: whiteDimEnabled,
+      readerWhiteDimStrength: whiteDimStrength,
+      readerWhiteDimTint: whiteDimTint,
+      experimentalAutoTrimMargins: autoTrimMargins,
     });
     setSavedDefaultToast(true);
     window.setTimeout(() => setSavedDefaultToast(false), 2000);
   };
+
+  // Capture current page or custom crop box as PNG bytes for Copy/Save Panel
+  const capturePanelBlob = useCallback(
+    async (
+      region?: { x: number; y: number; w: number; h: number } | null
+    ): Promise<Blob> => {
+      const img = pageRefs.current[currentPage];
+      if (!img || !img.complete || img.naturalWidth === 0) {
+        throw new Error("Current page image is not loaded yet.");
+      }
+
+      const canvas = document.createElement("canvas");
+      const ctx = canvas.getContext("2d");
+      if (!ctx) throw new Error("Canvas context unavailable.");
+
+      if (region && region.w > 8 && region.h > 8) {
+        const rect = img.getBoundingClientRect();
+        const interLeft = Math.max(rect.left, region.x);
+        const interTop = Math.max(rect.top, region.y);
+        const interRight = Math.min(rect.right, region.x + region.w);
+        const interBottom = Math.min(rect.bottom, region.y + region.h);
+        if (interRight - interLeft < 4 || interBottom - interTop < 4) {
+          throw new Error("Selection must overlap the current manga page.");
+        }
+        const scaleX = img.naturalWidth / rect.width;
+        const scaleY = img.naturalHeight / rect.height;
+        const sx = Math.max(0, Math.round((interLeft - rect.left) * scaleX));
+        const sy = Math.max(0, Math.round((interTop - rect.top) * scaleY));
+        const sw = Math.min(
+          img.naturalWidth - sx,
+          Math.max(1, Math.round((interRight - interLeft) * scaleX))
+        );
+        const sh = Math.min(
+          img.naturalHeight - sy,
+          Math.max(1, Math.round((interBottom - interTop) * scaleY))
+        );
+        canvas.width = sw;
+        canvas.height = sh;
+        ctx.drawImage(img, sx, sy, sw, sh, 0, 0, sw, sh);
+      } else {
+        canvas.width = img.naturalWidth;
+        canvas.height = img.naturalHeight;
+        ctx.drawImage(img, 0, 0);
+      }
+
+      return await new Promise<Blob>((resolve, reject) => {
+        canvas.toBlob(
+          (blob) =>
+            blob ? resolve(blob) : reject(new Error("Failed to encode PNG.")),
+          "image/png"
+        );
+      });
+    },
+    [currentPage]
+  );
+
+  const handleCopyPanel = useCallback(
+    async (region?: { x: number; y: number; w: number; h: number } | null) => {
+      try {
+        const blob = await capturePanelBlob(region);
+        if (navigator.clipboard && typeof ClipboardItem !== "undefined") {
+          await navigator.clipboard.write([
+            new ClipboardItem({ "image/png": blob }),
+          ]);
+          showToast(
+            region
+              ? "Copied cropped panel to clipboard"
+              : `Copied Page ${currentPage + 1} to clipboard`
+          );
+        } else {
+          throw new Error("Clipboard image API unavailable");
+        }
+      } catch (err) {
+        showToast(`Copy failed: ${String(err)}`);
+      } finally {
+        setCropMode(false);
+        setCropRect(null);
+      }
+    },
+    [capturePanelBlob, currentPage, showToast]
+  );
+
+  const handleSavePanel = useCallback(
+    async (region?: { x: number; y: number; w: number; h: number } | null) => {
+      try {
+        const blob = await capturePanelBlob(region);
+        const buf = new Uint8Array(await blob.arrayBuffer());
+        const chLabel =
+          chapter?.chapterNumber !== null && chapter?.chapterNumber !== undefined
+            ? `ch${chapter.chapterNumber}`
+            : chapter?.rawName || "chapter";
+        const saved = await api.saveReaderClip({
+          mangaTitle: session.title,
+          chapterLabel: chLabel,
+          pageNumber: currentPage + 1,
+          bytes: Array.from(buf),
+          ext: "png",
+        });
+        showToast(
+          `Saved clip to ./data/clips/ (${Math.round(saved.sizeBytes / 1024)} KB)`
+        );
+      } catch (err) {
+        showToast(`Save clip failed: ${String(err)}`);
+      } finally {
+        setCropMode(false);
+        setCropRect(null);
+      }
+    },
+    [capturePanelBlob, chapter, currentPage, session.title, showToast]
+  );
 
   // Customizable Keyboard Shortcuts (honors Settings -> Reader Keybinds + standard arrows/space)
   useEffect(() => {
@@ -776,7 +996,13 @@ export function MangaReaderView({
       }
 
       if (e.key === "Escape") {
-        if (showFilmstrip) {
+        if (cropMode) {
+          setCropMode(false);
+          setCropRect(null);
+          setCropDragStart(null);
+        } else if (showPagedEndCard) {
+          setShowPagedEndCard(false);
+        } else if (showFilmstrip) {
           setShowFilmstrip(false);
         } else if (showBookmarks) {
           setShowBookmarks(false);
@@ -787,6 +1013,22 @@ export function MangaReaderView({
         } else {
           onClose();
         }
+        return;
+      }
+
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "c") {
+        e.preventDefault();
+        handleCopyPanel(cropRect);
+        return;
+      }
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "s") {
+        e.preventDefault();
+        handleSavePanel(cropRect);
+        return;
+      }
+      if (e.key === "Enter" && showPagedEndCard && hasNextChapter) {
+        e.preventDefault();
+        goNextChapter();
         return;
       }
 
@@ -910,8 +1152,13 @@ export function MangaReaderView({
     isRtl,
     mode,
     keybinds,
+    cropMode,
+    cropRect,
+    showPagedEndCard,
+    hasNextChapter,
     showBookmarks,
     showSettings,
+    showFilmstrip,
     toggleFullscreen,
     onClose,
     goNextChapter,
@@ -919,6 +1166,8 @@ export function MangaReaderView({
     stepForward,
     stepBackward,
     handleQuickToggleBookmark,
+    handleCopyPanel,
+    handleSavePanel,
   ]);
 
   useEffect(() => {
@@ -943,16 +1192,76 @@ export function MangaReaderView({
     };
   }, [onLibraryUpdated]);
 
-  const imageFilterStyle = useMemo(
-    () => ({
-      filter: `brightness(${brightness}%) contrast(${contrast}%) sepia(${warmth}%)`,
-      clipPath:
-        cropMarginPct > 0
-          ? `inset(0 ${cropMarginPct}% 0 ${cropMarginPct}%)`
-          : undefined,
-    }),
-    [brightness, contrast, warmth, cropMarginPct]
+  const getPageImageStyle = useCallback(
+    (pageIdx: number): React.CSSProperties => {
+      // Smart White-Page Dimming gently softens pure-white paper glare without inverting color spreads
+      const dimBright = whiteDimEnabled
+        ? Math.max(45, Math.round(brightness * (1 - whiteDimStrength * 0.0055)))
+        : brightness;
+      const dimContrast = whiteDimEnabled
+        ? Math.min(165, Math.round(contrast * (1 + whiteDimStrength * 0.0022)))
+        : contrast;
+      const dimSepia = whiteDimEnabled
+        ? Math.min(
+            75,
+            warmth +
+              (whiteDimTint === "sepia"
+                ? Math.round(whiteDimStrength * 0.75)
+                : whiteDimTint === "warm"
+                  ? Math.round(whiteDimStrength * 0.35)
+                  : 0)
+          )
+        : warmth;
+
+      const trim = autoTrimMargins ? trimMap[pageIdx] : undefined;
+      let clipPath: string | undefined;
+      if (
+        trim &&
+        (trim.topPct > 0 ||
+          trim.rightPct > 0 ||
+          trim.bottomPct > 0 ||
+          trim.leftPct > 0)
+      ) {
+        const l = Math.max(cropMarginPct, trim.leftPct);
+        const r = Math.max(cropMarginPct, trim.rightPct);
+        clipPath = `inset(${trim.topPct}% ${r}% ${trim.bottomPct}% ${l}%)`;
+      } else if (cropMarginPct > 0) {
+        clipPath = `inset(0 ${cropMarginPct}% 0 ${cropMarginPct}%)`;
+      }
+
+      return {
+        filter: `brightness(${dimBright}%) contrast(${dimContrast}%) sepia(${dimSepia}%)`,
+        clipPath,
+      };
+    },
+    [
+      brightness,
+      contrast,
+      warmth,
+      cropMarginPct,
+      whiteDimEnabled,
+      whiteDimStrength,
+      whiteDimTint,
+      autoTrimMargins,
+      trimMap,
+    ]
   );
+
+  // Trigger edge-detection scan when toggling experimental auto-trim on already loaded pages
+  useEffect(() => {
+    if (!autoTrimMargins || pages.length === 0) return;
+    const next: Record<number, TrimInsets> = {};
+    for (let i = 0; i < pages.length; i++) {
+      const img = pageRefs.current[i];
+      if (img && img.complete && img.naturalWidth > 0) {
+        const res = detectScannerMargins(img);
+        if (res) next[i] = res;
+      }
+    }
+    if (Object.keys(next).length > 0) {
+      setTrimMap((prev) => ({ ...prev, ...next }));
+    }
+  }, [autoTrimMargins, pages]);
 
   // rAF-throttled page tracking in scroll mode (prevents layout thrashing on fast 120Hz scrolling)
   const handleStripScroll = useCallback(() => {
@@ -1101,7 +1410,7 @@ export function MangaReaderView({
         </div>
       )}
 
-      {/* Floating Translucent Pill Top HUD */}
+      {/* Floating Translucent Pill Top HUD (Unified Pill-Group Aesthetic) */}
       <div
         onMouseEnter={() => setEdgeHover(true)}
         onMouseLeave={() => setEdgeHover(false)}
@@ -1111,20 +1420,20 @@ export function MangaReaderView({
             : "opacity-0 -translate-y-3 pointer-events-none"
         }`}
       >
-        <div className="w-full max-w-5xl flex items-center justify-between gap-3 px-3.5 py-2 rounded-2xl bg-neutral-950/82 text-white backdrop-blur-xl border border-white/12 shadow-2xl">
-          <div className="flex items-center gap-2.5 min-w-0">
+        <div className="w-full max-w-5xl flex items-center justify-between gap-3 px-3 py-1.5 rounded-full bg-neutral-950/86 text-white backdrop-blur-xl border border-white/14 shadow-2xl">
+          <div className="flex items-center gap-2 min-w-0">
             <button
               onClick={onClose}
-              className="p-1.5 rounded-md hover:bg-white/10 cursor-pointer"
+              className="h-8 w-8 rounded-full inline-flex items-center justify-center bg-white/8 hover:bg-white/18 cursor-pointer shrink-0 transition-colors"
               title="Back to Library (Esc)"
             >
               <ArrowLeft className="h-4 w-4" />
             </button>
-            <div className="min-w-0">
-              <div className="text-xs font-semibold truncate">
+            <div className="min-w-0 pr-2">
+              <div className="text-xs font-semibold truncate leading-tight">
                 {session.title}
               </div>
-              <div className="text-[11px] text-white/70 truncate">
+              <div className="text-[11px] text-white/65 truncate leading-tight">
                 {chapter?.chapterNumber !== null
                   ? `Ch. ${chapter?.chapterNumber}`
                   : chapter?.rawName}{" "}
@@ -1133,111 +1442,153 @@ export function MangaReaderView({
             </div>
           </div>
 
-          <div className="flex items-center gap-1.5 shrink-0">
-            {onOpenChapterList && (
-              <button
-                onClick={onOpenChapterList}
-                className="inline-flex items-center gap-1 px-2 py-1 rounded bg-white/10 hover:bg-white/20 text-[11px] cursor-pointer"
-                title="Open chapter list for this manga"
-              >
-                <List className="h-3.5 w-3.5" /> Chapters
-              </button>
-            )}
-            <button
-              onClick={goPrevChapter}
-              disabled={!hasPrevChapter}
-              className="inline-flex items-center gap-1 px-2 py-1 rounded bg-white/10 hover:bg-white/20 text-[11px] cursor-pointer disabled:opacity-35"
-              title="Previous chapter (P)"
-            >
-              <ChevronLeft className="h-3.5 w-3.5" /> Prev
-            </button>
-            <button
-              onClick={goNextChapter}
-              disabled={!hasNextChapter}
-              className="inline-flex items-center gap-1 px-2 py-1 rounded bg-white/10 hover:bg-white/20 text-[11px] cursor-pointer disabled:opacity-35"
-              title="Next chapter (N)"
-            >
-              Next <ChevronRight className="h-3.5 w-3.5" />
-            </button>
-
-            <button
-              onClick={() => {
-                setShowSettings(false);
-                setShowBookmarks(false);
-                setShowFilmstrip((v) => !v);
-              }}
-              className={`p-1.5 rounded cursor-pointer ${
-                showFilmstrip
-                  ? "bg-indigo-500 text-white"
-                  : "bg-white/10 hover:bg-white/20"
-              }`}
-              title="Visual page thumbnail filmstrip"
-            >
-              <GalleryHorizontalEnd className="h-3.5 w-3.5" />
-            </button>
-
-            <button
-              onClick={handleQuickToggleBookmark}
-              className={`inline-flex items-center gap-1 px-2 py-1.5 rounded text-[11px] cursor-pointer ${
-                currentPageBookmark || showBookmarks
-                  ? "bg-indigo-500 text-white"
-                  : "bg-white/10 hover:bg-white/20"
-              }`}
-              title={`Bookmark current page (${formatKeyLabel(keybinds.bookmarkPage)})`}
-            >
-              <Bookmark
-                className="h-3.5 w-3.5"
-                fill={currentPageBookmark ? "currentColor" : "none"}
-              />
-              {bookmarks.length > 0 && (
-                <span className="tabular-nums">{bookmarks.length}</span>
+          <div className="flex items-center gap-2 shrink-0">
+            {/* Chapter Navigation Linked Pill */}
+            <div className="inline-flex items-center gap-1 rounded-full bg-white/7 p-0.5 border border-white/10">
+              {onOpenChapterList && (
+                <button
+                  onClick={onOpenChapterList}
+                  className="inline-flex items-center gap-1 h-7 px-2.5 rounded-l-full rounded-r-md hover:bg-white/15 text-[11px] font-medium cursor-pointer transition-colors"
+                  title="Open chapter list for this manga"
+                >
+                  <List className="h-3.5 w-3.5" />
+                  <span className="hidden sm:inline">Chapters</span>
+                </button>
               )}
-            </button>
-
-            {mode === "long-strip" && (
               <button
-                onClick={() => setAutoScroll((v) => !v)}
-                className={`p-1.5 rounded cursor-pointer ${
-                  autoScroll
-                    ? "bg-indigo-500 text-white"
-                    : "bg-white/10 hover:bg-white/20"
-                }`}
-                title={`Toggle smooth auto-scroll (${formatKeyLabel(keybinds.toggleAutoScroll)})`}
+                onClick={goPrevChapter}
+                disabled={!hasPrevChapter}
+                className="inline-flex items-center gap-0.5 h-7 px-2 rounded-md hover:bg-white/15 text-[11px] font-medium cursor-pointer disabled:opacity-35 transition-colors"
+                title="Previous chapter (P)"
               >
-                {autoScroll ? (
-                  <Pause className="h-3.5 w-3.5" />
-                ) : (
-                  <Play className="h-3.5 w-3.5" />
+                <ChevronLeft className="h-3.5 w-3.5" />
+                <span className="hidden sm:inline">Prev</span>
+              </button>
+              <button
+                onClick={goNextChapter}
+                disabled={!hasNextChapter}
+                className="inline-flex items-center gap-0.5 h-7 px-2.5 rounded-r-full rounded-l-md hover:bg-white/15 text-[11px] font-medium cursor-pointer disabled:opacity-35 transition-colors"
+                title="Next chapter (N)"
+              >
+                <span className="hidden sm:inline">Next</span>
+                <ChevronRight className="h-3.5 w-3.5" />
+              </button>
+            </div>
+
+            {/* Reader Tools Linked Pill */}
+            <div className="inline-flex items-center gap-1 rounded-full bg-white/7 p-0.5 border border-white/10">
+              <button
+                onClick={() => {
+                  setShowSettings(false);
+                  setShowBookmarks(false);
+                  setShowFilmstrip((v) => !v);
+                }}
+                className={`h-7 w-7 inline-flex items-center justify-center rounded-l-full rounded-r-md cursor-pointer transition-colors ${
+                  showFilmstrip
+                    ? "bg-accent text-accent-fg"
+                    : "hover:bg-white/15 text-white/85"
+                }`}
+                title="Visual page thumbnail filmstrip"
+              >
+                <GalleryHorizontalEnd className="h-3.5 w-3.5" />
+              </button>
+
+              <button
+                onClick={handleQuickToggleBookmark}
+                className={`inline-flex items-center justify-center gap-1 h-7 px-2 rounded-md text-[11px] cursor-pointer transition-colors ${
+                  currentPageBookmark || showBookmarks
+                    ? "bg-accent text-accent-fg font-semibold"
+                    : "hover:bg-white/15 text-white/85"
+                }`}
+                title={`Bookmark current page (${formatKeyLabel(keybinds.bookmarkPage)})`}
+              >
+                <Bookmark
+                  className="h-3.5 w-3.5"
+                  fill={currentPageBookmark ? "currentColor" : "none"}
+                />
+                {bookmarks.length > 0 && (
+                  <span className="tabular-nums">{bookmarks.length}</span>
                 )}
               </button>
-            )}
 
-            <button
-              onClick={() => {
-                setShowBookmarks(false);
-                setShowSettings((v) => !v);
-              }}
-              className={`p-1.5 rounded cursor-pointer ${
-                showSettings
-                  ? "bg-indigo-500 text-white"
-                  : "bg-white/10 hover:bg-white/20"
-              }`}
-              title="Reader presets, layout & image adjustments"
-            >
-              <SlidersHorizontal className="h-3.5 w-3.5" />
-            </button>
-
-            <button
-              onClick={toggleFullscreen}
-              className="p-1.5 rounded bg-white/10 hover:bg-white/20 cursor-pointer"
-              title="Fullscreen (F)"
-            >
-              {isFullscreen ? (
-                <Minimize2 className="h-3.5 w-3.5" />
-              ) : (
-                <Maximize2 className="h-3.5 w-3.5" />
+              {mode === "long-strip" && (
+                <button
+                  onClick={() => setAutoScroll((v) => !v)}
+                  className={`h-7 w-7 inline-flex items-center justify-center rounded-md cursor-pointer transition-colors ${
+                    autoScroll
+                      ? "bg-accent text-accent-fg"
+                      : "hover:bg-white/15 text-white/85"
+                  }`}
+                  title={`Toggle smooth auto-scroll (${formatKeyLabel(keybinds.toggleAutoScroll)})`}
+                >
+                  {autoScroll ? (
+                    <Pause className="h-3.5 w-3.5" />
+                  ) : (
+                    <Play className="h-3.5 w-3.5" />
+                  )}
+                </button>
               )}
-            </button>
+
+              <button
+                onClick={() => handleCopyPanel(null)}
+                className="h-7 w-7 inline-flex items-center justify-center rounded-md hover:bg-white/15 text-white/85 cursor-pointer transition-colors"
+                title="Copy current page to clipboard (Ctrl+C)"
+              >
+                <Copy className="h-3.5 w-3.5" />
+              </button>
+
+              <button
+                onClick={() => handleSavePanel(null)}
+                className="h-7 w-7 inline-flex items-center justify-center rounded-md hover:bg-white/15 text-white/85 cursor-pointer transition-colors"
+                title="Save current page to ./data/clips/ (Ctrl+S)"
+              >
+                <Download className="h-3.5 w-3.5" />
+              </button>
+
+              <button
+                onClick={() => {
+                  setShowSettings(false);
+                  setShowBookmarks(false);
+                  setCropRect(null);
+                  setCropMode((v) => !v);
+                }}
+                className={`h-7 w-7 inline-flex items-center justify-center rounded-md cursor-pointer transition-colors ${
+                  cropMode
+                    ? "bg-accent text-accent-fg"
+                    : "hover:bg-white/15 text-white/85"
+                }`}
+                title="Drag-crop a panel to copy or save"
+              >
+                <Scissors className="h-3.5 w-3.5" />
+              </button>
+
+              <button
+                onClick={() => {
+                  setShowBookmarks(false);
+                  setShowSettings((v) => !v);
+                }}
+                className={`h-7 w-7 inline-flex items-center justify-center rounded-md cursor-pointer transition-colors ${
+                  showSettings
+                    ? "bg-accent text-accent-fg"
+                    : "hover:bg-white/15 text-white/85"
+                }`}
+                title="Reader presets, layout & image adjustments"
+              >
+                <SlidersHorizontal className="h-3.5 w-3.5" />
+              </button>
+
+              <button
+                onClick={toggleFullscreen}
+                className="h-7 w-7 inline-flex items-center justify-center rounded-r-full rounded-l-md hover:bg-white/15 text-white/85 cursor-pointer transition-colors"
+                title="Fullscreen (F)"
+              >
+                {isFullscreen ? (
+                  <Minimize2 className="h-3.5 w-3.5" />
+                ) : (
+                  <Maximize2 className="h-3.5 w-3.5" />
+                )}
+              </button>
+            </div>
           </div>
         </div>
       </div>
@@ -1586,6 +1937,81 @@ export function MangaReaderView({
                 )}
               </div>
             </div>
+            {/* Smart White-Page Dimming (Opt-In Night Paper Softener) */}
+            <div className="rounded-lg border border-white/12 bg-white/5 p-2.5 space-y-2">
+              <label className="flex items-center justify-between gap-2 cursor-pointer">
+                <span className="inline-flex items-center gap-1.5 font-medium">
+                  <Moon className="h-3.5 w-3.5 text-amber-300" />
+                  Smart White-Page Dimming
+                </span>
+                <input
+                  type="checkbox"
+                  checked={whiteDimEnabled}
+                  onChange={(e) => setWhiteDimEnabled(e.target.checked)}
+                />
+              </label>
+              {whiteDimEnabled && (
+                <div className="space-y-1.5 pt-1">
+                  <label className="block">
+                    <div className="flex justify-between text-[11px] text-white/75">
+                      <span>Paper Dim Strength</span>
+                      <span>{whiteDimStrength}%</span>
+                    </div>
+                    <input
+                      type="range"
+                      min={10}
+                      max={55}
+                      value={whiteDimStrength}
+                      onChange={(e) =>
+                        setWhiteDimStrength(Number(e.target.value))
+                      }
+                      className="w-full"
+                    />
+                  </label>
+                  <div className="flex gap-1">
+                    {(
+                      [
+                        ["warm", "Warm Ink"],
+                        ["neutral", "Neutral"],
+                        ["sepia", "Sepia"],
+                      ] as const
+                    ).map(([t, lbl]) => (
+                      <button
+                        key={t}
+                        onClick={() => setWhiteDimTint(t)}
+                        className={`flex-1 py-1 rounded text-[11px] cursor-pointer ${
+                          whiteDimTint === t
+                            ? "bg-indigo-500 text-white font-medium"
+                            : "bg-white/10 text-white/75 hover:bg-white/15"
+                        }`}
+                      >
+                        {lbl}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+              )}
+            </div>
+
+            {/* Experimental Edge-Detection Auto-Trim */}
+            <label
+              className="flex items-center justify-between gap-2 cursor-pointer pt-1"
+              title="Experimental: inspects outer rows/columns to automatically trim uneven white or black scanner margins"
+            >
+              <span className="inline-flex items-center gap-1.5">
+                <FlaskConical className="h-3.5 w-3.5 text-amber-300 shrink-0" />
+                <span>Auto-Trim Scanner Margins</span>
+                <span className="text-[10px] px-1 py-0.2 rounded bg-amber-400/20 text-amber-300">
+                  Exp
+                </span>
+              </span>
+              <input
+                type="checkbox"
+                checked={autoTrimMargins}
+                onChange={(e) => setAutoTrimMargins(e.target.checked)}
+              />
+            </label>
+
             <label className="flex items-center gap-2 cursor-pointer pt-1">
               <input
                 type="checkbox"
@@ -1695,11 +2121,12 @@ export function MangaReaderView({
                       >
                         <img
                           src={url}
+                          crossOrigin="anonymous"
                           alt={`Page ${idx + 1} (${side})`}
                           loading={idx < 4 ? "eager" : "lazy"}
                           decoding="async"
                           style={{
-                            ...imageFilterStyle,
+                            ...getPageImageStyle(idx),
                             width: "200%",
                             maxWidth: "none",
                             marginLeft: side === "right" ? "-100%" : "0%",
@@ -1719,6 +2146,7 @@ export function MangaReaderView({
                     pageRefs.current[idx] = el;
                   }}
                   src={url}
+                  crossOrigin="anonymous"
                   alt={`Page ${idx + 1}`}
                   loading={idx < 4 ? "eager" : "lazy"}
                   decoding="async"
@@ -1729,29 +2157,58 @@ export function MangaReaderView({
                         prev[idx] ? prev : { ...prev, [idx]: true }
                       );
                     }
+                    if (autoTrimMargins) {
+                      const trim = detectScannerMargins(img);
+                      if (trim) {
+                        setTrimMap((prev) => ({ ...prev, [idx]: trim }));
+                      }
+                    }
                   }}
-                  style={imageFilterStyle}
+                  style={getPageImageStyle(idx)}
                   className="w-full h-auto block m-0 p-0"
                 />
               );
             })}
 
-            {/* End-of-Chapter Action Card (Next Chapter / Finish-Series AniList Rating / Chapter List / Library) */}
+            {/* End-of-Chapter Transition Card */}
             <div
               onClick={(ev) => ev.stopPropagation()}
-              className="w-full max-w-lg my-12 mx-auto rounded-2xl border border-white/15 bg-neutral-900/90 text-white p-5 text-center space-y-4 backdrop-blur-xl shadow-2xl"
+              className="w-full max-w-lg my-14 mx-auto rounded-2xl border border-white/15 bg-neutral-900/92 text-white p-6 text-center space-y-4 backdrop-blur-xl shadow-2xl"
             >
-              <div className="space-y-1">
-                <div className="inline-flex items-center gap-1.5 text-xs text-white/65">
-                  <BookOpen className="h-3.5 w-3.5 text-indigo-400" />
-                  Finished{" "}
-                  {chapter?.chapterNumber !== null
-                    ? `Chapter ${chapter?.chapterNumber}`
-                    : chapter?.rawName}
+              <div className="space-y-1.5">
+                <div className="flex flex-wrap items-center justify-center gap-2 text-[11px]">
+                  <span className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full bg-white/10 text-white/85 font-medium">
+                    <BookOpen className="h-3 w-3 text-indigo-400" />
+                    Finished{" "}
+                    {chapter?.chapterNumber !== null
+                      ? `Chapter ${chapter?.chapterNumber}`
+                      : chapter?.rawName}
+                  </span>
+                  {lastSyncStatus ? (
+                    <span className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full bg-emerald-500/18 border border-emerald-400/35 text-emerald-300 font-medium">
+                      <CheckCircle2 className="h-3 w-3" />
+                      {lastSyncStatus}
+                    </span>
+                  ) : settings.incognitoMode || session.entry?.privateMode ? (
+                    <span className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full bg-white/8 text-white/55">
+                      Private · Not synced
+                    </span>
+                  ) : null}
                 </div>
-                <div className="text-sm font-semibold truncate">
+                <div className="text-base font-bold truncate pt-0.5">
                   {session.title}
                 </div>
+                {hasNextChapter && nextChapter && (
+                  <div className="text-xs text-white/65 truncate">
+                    Up Next:{" "}
+                    <span className="text-white/90 font-medium">
+                      {nextChapter.chapterNumber !== null
+                        ? `Ch. ${nextChapter.chapterNumber}`
+                        : "Next"}
+                      {nextChapter.rawName ? ` — ${nextChapter.rawName}` : ""}
+                    </span>
+                  </div>
+                )}
               </div>
 
               {/* Optional Finish-Series AniList Score & Complete Prompt */}
@@ -1864,7 +2321,11 @@ export function MangaReaderView({
             {orderedSpread.map((pageIdx) => (
               <img
                 key={`${chapter?.id}:${pageIdx}`}
+                ref={(el) => {
+                  pageRefs.current[pageIdx] = el;
+                }}
                 src={pages[pageIdx]}
+                crossOrigin="anonymous"
                 alt={`Page ${pageIdx + 1}`}
                 decoding="async"
                 onLoad={(ev) => {
@@ -1874,8 +2335,14 @@ export function MangaReaderView({
                       prev[pageIdx] ? prev : { ...prev, [pageIdx]: true }
                     );
                   }
+                  if (autoTrimMargins) {
+                    const trim = detectScannerMargins(img);
+                    if (trim) {
+                      setTrimMap((prev) => ({ ...prev, [pageIdx]: trim }));
+                    }
+                  }
                 }}
-                style={imageFilterStyle}
+                style={getPageImageStyle(pageIdx)}
                 className={
                   zoom === "fit-height"
                     ? "max-h-screen w-auto object-contain block m-0 p-0"
@@ -1888,6 +2355,157 @@ export function MangaReaderView({
               />
             ))}
           </div>
+
+          {/* End-of-Chapter Transition Overlay for Single / Spread Modes */}
+          {showPagedEndCard && (
+            <div
+              onClick={(ev) => ev.stopPropagation()}
+              className="animate-modal-backdrop fixed inset-0 z-40 bg-black/75 backdrop-blur-sm flex items-center justify-center p-4"
+            >
+              <div className="animate-modal-surface w-full max-w-md rounded-2xl border border-white/15 bg-neutral-900/95 text-white p-6 text-center space-y-4 shadow-2xl">
+                <div className="space-y-1.5">
+                  <div className="flex flex-wrap items-center justify-center gap-2 text-[11px]">
+                    <span className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full bg-white/10 text-white/85 font-medium">
+                      <BookOpen className="h-3 w-3 text-indigo-400" />
+                      Finished{" "}
+                      {chapter?.chapterNumber !== null
+                        ? `Chapter ${chapter?.chapterNumber}`
+                        : chapter?.rawName}
+                    </span>
+                    {lastSyncStatus && (
+                      <span className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full bg-emerald-500/18 border border-emerald-400/35 text-emerald-300 font-medium">
+                        <CheckCircle2 className="h-3 w-3" />
+                        {lastSyncStatus}
+                      </span>
+                    )}
+                  </div>
+                  <div className="text-base font-bold truncate">
+                    {session.title}
+                  </div>
+                  {hasNextChapter && nextChapter && (
+                    <div className="text-xs text-white/65 truncate">
+                      Up Next:{" "}
+                      <span className="text-white/90 font-medium">
+                        {nextChapter.chapterNumber !== null
+                          ? `Ch. ${nextChapter.chapterNumber}`
+                          : "Next"}
+                        {nextChapter.rawName ? ` — ${nextChapter.rawName}` : ""}
+                      </span>
+                    </div>
+                  )}
+                </div>
+
+                <div className="flex flex-wrap items-center justify-center gap-2">
+                  {hasNextChapter && nextChapter && (
+                    <button
+                      onClick={goNextChapter}
+                      className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg bg-indigo-500 hover:bg-indigo-400 text-white text-xs font-semibold cursor-pointer"
+                    >
+                      Continue · Enter
+                      <ChevronRight className="h-4 w-4" />
+                    </button>
+                  )}
+                  <button
+                    onClick={() => setShowPagedEndCard(false)}
+                    className="inline-flex items-center gap-1.5 px-3 py-2 rounded-lg border border-white/20 bg-white/10 hover:bg-white/20 text-xs font-medium cursor-pointer"
+                  >
+                    Stay on Page
+                  </button>
+                  {onOpenChapterList && (
+                    <button
+                      onClick={onOpenChapterList}
+                      className="inline-flex items-center gap-1.5 px-3 py-2 rounded-lg border border-white/20 bg-white/5 hover:bg-white/15 text-xs font-medium cursor-pointer"
+                    >
+                      <List className="h-3.5 w-3.5" /> Chapters
+                    </button>
+                  )}
+                  <button
+                    onClick={onClose}
+                    className="inline-flex items-center gap-1.5 px-3 py-2 rounded-lg border border-white/20 bg-white/5 hover:bg-white/15 text-xs font-medium cursor-pointer"
+                  >
+                    <Library className="h-3.5 w-3.5" /> Library
+                  </button>
+                </div>
+              </div>
+            </div>
+          )}
+        </div>
+      )}
+
+      {/* Interactive Drag-to-Crop Panel Overlay */}
+      {cropMode && (
+        <div
+          className="fixed inset-0 z-50 bg-black/45 cursor-crosshair select-none"
+          onMouseDown={(e) => {
+            if (e.button !== 0) return;
+            setCropDragStart({ x: e.clientX, y: e.clientY });
+            setCropRect({ x: e.clientX, y: e.clientY, w: 0, h: 0 });
+          }}
+          onMouseMove={(e) => {
+            if (!cropDragStart) return;
+            const x = Math.min(cropDragStart.x, e.clientX);
+            const y = Math.min(cropDragStart.y, e.clientY);
+            const w = Math.abs(e.clientX - cropDragStart.x);
+            const h = Math.abs(e.clientY - cropDragStart.y);
+            setCropRect({ x, y, w, h });
+          }}
+          onMouseUp={() => setCropDragStart(null)}
+        >
+          <div className="fixed top-4 left-1/2 -translate-x-1/2 rounded-full bg-neutral-950/90 border border-white/20 text-white px-4 py-1.5 text-xs shadow-xl pointer-events-none">
+            Drag across any panel to crop · Esc to cancel
+          </div>
+
+          {cropRect && cropRect.w > 4 && cropRect.h > 4 && (
+            <>
+              <div
+                className="fixed border-2 border-indigo-400 bg-indigo-400/12 pointer-events-none shadow-lg"
+                style={{
+                  left: cropRect.x,
+                  top: cropRect.y,
+                  width: cropRect.w,
+                  height: cropRect.h,
+                }}
+              />
+              {!cropDragStart && cropRect.w > 12 && cropRect.h > 12 && (
+                <div
+                  onMouseDown={(e) => e.stopPropagation()}
+                  className="fixed z-50 flex items-center gap-1.5 rounded-full bg-neutral-950/95 border border-white/20 p-1.5 shadow-2xl text-xs text-white"
+                  style={{
+                    left: Math.min(
+                      window.innerWidth - 260,
+                      Math.max(12, cropRect.x)
+                    ),
+                    top: Math.min(
+                      window.innerHeight - 54,
+                      cropRect.y + cropRect.h + 10
+                    ),
+                  }}
+                >
+                  <button
+                    onClick={() => handleCopyPanel(cropRect)}
+                    className="inline-flex items-center gap-1 px-3 py-1 rounded-full bg-indigo-500 hover:bg-indigo-400 font-semibold cursor-pointer"
+                  >
+                    <Copy className="h-3.5 w-3.5" /> Copy
+                  </button>
+                  <button
+                    onClick={() => handleSavePanel(cropRect)}
+                    className="inline-flex items-center gap-1 px-3 py-1 rounded-full bg-white/15 hover:bg-white/25 font-medium cursor-pointer"
+                  >
+                    <Download className="h-3.5 w-3.5" /> Save Clip
+                  </button>
+                  <button
+                    onClick={() => {
+                      setCropMode(false);
+                      setCropRect(null);
+                    }}
+                    className="px-2.5 py-1 rounded-full text-white/70 hover:text-white cursor-pointer"
+                  >
+                    Cancel
+                  </button>
+                </div>
+              )}
+            </>
+          )}
         </div>
       )}
 
@@ -1953,45 +2571,89 @@ export function MangaReaderView({
         </div>
       )}
 
-      {/* Floating Translucent Pill Bottom Scrubber HUD */}
+      {/* Floating Translucent Pill Bottom Scrubber HUD with Hover Thumbnail Preview */}
       <div
         onMouseEnter={() => setEdgeHover(true)}
-        onMouseLeave={() => setEdgeHover(false)}
+        onMouseLeave={() => {
+          setEdgeHover(false);
+          setScrubberHover(null);
+        }}
         className={`fixed bottom-3 inset-x-3 z-40 flex justify-center transition-all duration-180 ${
           hudVisible
             ? "opacity-100 translate-y-0 pointer-events-auto"
             : "opacity-0 translate-y-3 pointer-events-none"
         }`}
       >
-        <div className="w-full max-w-4xl flex items-center gap-3 px-4 py-2.5 rounded-2xl bg-neutral-950/82 text-white backdrop-blur-xl border border-white/12 shadow-2xl text-xs">
+        <div className="relative w-full max-w-4xl flex items-center gap-3 px-4 py-2 rounded-full bg-neutral-950/86 text-white backdrop-blur-xl border border-white/14 shadow-2xl text-xs">
           <button
             onClick={() => setShowFilmstrip((v) => !v)}
-            className="tabular-nums font-medium shrink-0 px-2 py-0.5 rounded-md bg-white/10 hover:bg-white/20 cursor-pointer"
+            className="tabular-nums font-semibold shrink-0 px-2.5 py-1 rounded-full bg-white/10 hover:bg-white/20 cursor-pointer transition-colors"
             title="Toggle visual page filmstrip"
           >
             {pages.length > 0 ? `${currentPage + 1} / ${pages.length}` : "0 / 0"}
           </button>
-          <input
-            type="range"
-            min={0}
-            max={Math.max(0, pages.length - 1)}
-            value={currentPage}
-            onChange={(e) => {
-              const target = Number(e.target.value);
-              setCurrentPage(target);
-              if (mode === "long-strip") {
-                pageRefs.current[target]?.scrollIntoView({
-                  behavior: "auto",
-                  block: "start",
-                });
-              }
+
+          <div
+            className="relative flex-1 flex items-center"
+            onMouseMove={(ev) => {
+              if (pages.length <= 1) return;
+              const rect = ev.currentTarget.getBoundingClientRect();
+              if (rect.width <= 0) return;
+              const ratio = Math.max(
+                0,
+                Math.min(1, (ev.clientX - rect.left) / rect.width)
+              );
+              const idx = Math.min(
+                pages.length - 1,
+                Math.round(ratio * (pages.length - 1))
+              );
+              setScrubberHover({ pageIdx: idx, leftPct: ratio * 100 });
             }}
-            className="flex-1"
-          />
-          <span className="text-[11px] text-white/60 hidden md:inline shrink-0">
+            onMouseLeave={() => setScrubberHover(null)}
+          >
+            {/* Hover Scrubber Thumbnail Preview */}
+            {scrubberHover &&
+              !showFilmstrip &&
+              pages[scrubberHover.pageIdx] && (
+                <div
+                  className="pointer-events-none absolute bottom-8 -translate-x-1/2 rounded-xl border border-white/20 bg-neutral-950/95 p-1.5 shadow-2xl flex flex-col items-center gap-1"
+                  style={{
+                    left: `${Math.max(10, Math.min(90, scrubberHover.leftPct))}%`,
+                  }}
+                >
+                  <img
+                    src={pages[scrubberHover.pageIdx]}
+                    alt=""
+                    className="h-28 w-20 object-cover rounded-lg bg-neutral-900 block"
+                  />
+                  <span className="text-[10px] font-bold tabular-nums text-white/90">
+                    Page {scrubberHover.pageIdx + 1}
+                  </span>
+                </div>
+              )}
+
+            <input
+              type="range"
+              min={0}
+              max={Math.max(0, pages.length - 1)}
+              value={currentPage}
+              onChange={(e) => {
+                const target = Number(e.target.value);
+                setCurrentPage(target);
+                if (mode === "long-strip") {
+                  pageRefs.current[target]?.scrollIntoView({
+                    behavior: "auto",
+                    block: "start",
+                  });
+                }
+              }}
+              className="w-full"
+            />
+          </div>
+
+          <span className="text-[11px] text-white/55 hidden md:inline shrink-0">
             {formatKeyLabel(keybinds.toggleHud)} HUD ·{" "}
             {formatKeyLabel(keybinds.toggleFullscreen)} Full ·{" "}
-            {formatKeyLabel(keybinds.toggleAutoScroll)} Scroll ·{" "}
             {formatKeyLabel(keybinds.bookmarkPage)} Bookmark · Hold Z Loupe
           </span>
         </div>

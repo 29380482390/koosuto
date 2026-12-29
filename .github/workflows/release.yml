@@ -1,0 +1,168 @@
+name: Release Portable Binaries
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag (e.g. v1.1.0)"
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  build-linux:
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Tauri v2 Linux system dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            libwebkit2gtk-4.1-dev \
+            libappindicator3-dev \
+            librsvg2-dev \
+            patchelf \
+            libssl-dev \
+            pkg-config
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri -> target
+
+      - name: Install dependencies & build Linux portable binary
+        run: |
+          npm ci
+          npm run tauri build -- --no-bundle
+
+      - name: Stage Linux portable artifact
+        run: |
+          VERSION="${GITHUB_REF_NAME#v}"
+          if [ -n "${{ inputs.tag }}" ]; then VERSION="${{ inputs.tag }}"; VERSION="${VERSION#v}"; fi
+          mkdir -p out/Koosuto
+          cp src-tauri/target/release/koosuto out/koosuto-linux-x86_64
+          cp src-tauri/target/release/koosuto out/Koosuto/koosuto
+          cat > out/Koosuto/Launch-Linux.sh <<'SH'
+          #!/usr/bin/env bash
+          set -euo pipefail
+          DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+          exec "$DIR/koosuto" "$@"
+          SH
+          chmod +x out/koosuto-linux-x86_64 out/Koosuto/koosuto out/Koosuto/Launch-Linux.sh
+          tar -C out -czf "out/Koosuto-v${VERSION}-linux-x86_64.tar.gz" Koosuto
+          rm -rf out/Koosuto
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-linux
+          path: out/*
+
+  build-windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri -> target
+
+      - name: Install dependencies & build Windows portable binary
+        run: |
+          npm ci
+          npm run tauri build -- --no-bundle
+
+      - name: Stage Windows portable artifact
+        shell: pwsh
+        run: |
+          $tag = if ("${{ inputs.tag }}") { "${{ inputs.tag }}" } else { $env:GITHUB_REF_NAME }
+          $ver = $tag.TrimStart("v")
+          New-Item -ItemType Directory -Force -Path out/Koosuto | Out-Null
+          Copy-Item src-tauri/target/release/koosuto.exe out/koosuto-windows-x86_64.exe
+          Copy-Item src-tauri/target/release/koosuto.exe out/Koosuto/koosuto.exe
+          if (Test-Path src-tauri/target/release/WebView2Loader.dll) {
+            Copy-Item src-tauri/target/release/WebView2Loader.dll out/Koosuto/WebView2Loader.dll
+          }
+          "@echo off`r`nstart `"`" `"%~dp0koosuto.exe`"`r`n" | Set-Content -NoNewline out/Koosuto/Launch-Windows.bat
+          Compress-Archive -Path out/Koosuto -DestinationPath "out/Koosuto-v${ver}-windows-x86_64.zip" -Force
+          Remove-Item -Recurse -Force out/Koosuto
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-windows
+          path: out/*
+
+  publish-release:
+    needs: [build-linux, build-windows]
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+          merge-multiple: true
+
+      - name: Generate SHA-256 latest.json update manifest
+        env:
+          GH_REPO: ${{ github.repository }}
+        run: |
+          TAG="${{ inputs.tag || github.ref_name }}"
+          VER="${TAG#v}"
+          PUB_DATE="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+          SHA_LIN="$(sha256sum artifacts/koosuto-linux-x86_64 | awk '{print $1}')"
+          SHA_WIN="$(sha256sum artifacts/koosuto-windows-x86_64.exe | awk '{print $1}')"
+          SIZE_LIN="$(stat -c%s artifacts/koosuto-linux-x86_64)"
+          SIZE_WIN="$(stat -c%s artifacts/koosuto-windows-x86_64.exe)"
+          BASE_URL="https://github.com/${GH_REPO}/releases/download/${TAG}"
+          cat > artifacts/latest.json <<EOF
+          {
+            "version": "${VER}",
+            "notes": "Koosuto ${TAG} portable release for Linux & Windows.",
+            "pubDate": "${PUB_DATE}",
+            "releaseUrl": "https://github.com/${GH_REPO}/releases/tag/${TAG}",
+            "platforms": {
+              "linux-x86_64": {
+                "url": "${BASE_URL}/koosuto-linux-x86_64",
+                "sha256": "${SHA_LIN}",
+                "sizeBytes": ${SIZE_LIN}
+              },
+              "windows-x86_64": {
+                "url": "${BASE_URL}/koosuto-windows-x86_64.exe",
+                "sha256": "${SHA_WIN}",
+                "sizeBytes": ${SIZE_WIN}
+              }
+            }
+          }
+          EOF
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          TAG="${{ inputs.tag || github.ref_name }}"
+          if gh release view "${TAG}" >/dev/null 2>&1; then
+            gh release upload "${TAG}" artifacts/* --clobber
+          else
+            gh release create "${TAG}" artifacts/* \
+              --title "Koosuto ${TAG}" \
+              --generate-notes
+          fi

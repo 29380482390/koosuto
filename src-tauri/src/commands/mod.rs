@@ -120,6 +120,10 @@ pub async fn update_settings(
     let tokens = resolve_theme_from_settings(&settings).await;
     let _ = app.emit("theme://changed", tokens);
 
+    if let Some(win) = app.get_webview_window("main") {
+        let _ = win.set_decorations(!settings.custom_titlebar);
+    }
+
     let engine_status = state.engine.status().await;
     let _ = app.emit("engine://status", engine_status);
 
@@ -452,9 +456,48 @@ pub async fn update_entry_progress(
     status: Option<String>,
 ) -> Result<SyncOutcome, String> {
     let settings = state.db.get_settings().map_err(|e| e.to_string())?;
-    sync_queue::update_entry_progress(&state.db, &state.anilist, &settings, entry_id, progress, status)
-        .await
-        .map_err(|e| e.to_string())
+    let outcome = sync_queue::update_entry_progress(
+        &state.db,
+        &state.anilist,
+        &settings,
+        entry_id,
+        progress,
+        status,
+    )
+    .await
+    .map_err(|e| e.to_string())?;
+
+    // Non-blocking mirror to linked secondary trackers (MAL / MangaUpdates), honoring privacy flags
+    let is_private = state
+        .db
+        .with_conn(|c| {
+            let p: i32 = c
+                .query_row(
+                    "SELECT private_mode FROM library_entries WHERE id = ?1",
+                    rusqlite::params![entry_id],
+                    |r| r.get(0),
+                )
+                .unwrap_or(0);
+            Ok(p != 0)
+        })
+        .unwrap_or(true);
+    let mirror_db = state.db.clone();
+    let mirror_status = outcome.applied_status.clone();
+    let mirror_prog = outcome.applied_progress;
+    let incog = settings.incognito_mode;
+    tokio::spawn(async move {
+        let _ = crate::trackers::secondary::mirror_progress(
+            &mirror_db,
+            entry_id,
+            mirror_prog,
+            &mirror_status,
+            incog,
+            is_private,
+        )
+        .await;
+    });
+
+    Ok(outcome)
 }
 
 #[tauri::command]
@@ -1727,6 +1770,14 @@ pub struct DailyActivityPoint {
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
+pub struct HeatmapDay {
+    pub date: String,
+    pub chapters: i64,
+    pub active_minutes: i64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct LocalReadingStats {
     pub chapters_logged: i64,
     pub chapters_completed: i64,
@@ -1734,7 +1785,11 @@ pub struct LocalReadingStats {
     pub bookmarks_count: i64,
     pub current_streak_days: i64,
     pub longest_streak_days: i64,
+    pub total_reading_seconds: i64,
+    pub reading_seconds_last_7_days: i64,
+    pub avg_pages_per_minute: f64,
     pub daily_activity: Vec<DailyActivityPoint>,
+    pub heatmap_365: Vec<HeatmapDay>,
 }
 
 fn compute_reading_streaks_and_sparkline(
@@ -1853,6 +1908,72 @@ pub async fn get_anilist_manga_stats(
                 .collect();
             let (current_streak_days, longest_streak_days, daily_activity) =
                 compute_reading_streaks_and_sparkline(&timestamps);
+
+            // Active reading time & 365-day heatmap
+            let total_reading_seconds: i64 = conn
+                .query_row(
+                    "SELECT COALESCE(SUM(active_seconds), 0) FROM reading_sessions",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap_or(0);
+            let total_pages_turned: i64 = conn
+                .query_row(
+                    "SELECT COALESCE(SUM(pages_turned), 0) FROM reading_sessions",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap_or(0);
+            let week_date = (chrono::Local::now().date_naive() - chrono::Duration::days(6))
+                .format("%Y-%m-%d")
+                .to_string();
+            let reading_seconds_last_7_days: i64 = conn
+                .query_row(
+                    "SELECT COALESCE(SUM(active_seconds), 0) FROM reading_sessions WHERE date >= ?1",
+                    rusqlite::params![week_date],
+                    |r| r.get(0),
+                )
+                .unwrap_or(0);
+            let avg_pages_per_minute = if total_reading_seconds >= 60 {
+                ((total_pages_turned as f64) / (total_reading_seconds as f64 / 60.0) * 10.0)
+                    .round()
+                    / 10.0
+            } else {
+                0.0
+            };
+
+            // Build 365-day heatmap combining chapter_history + reading_sessions
+            let mut ch_by_date = std::collections::HashMap::<String, i64>::new();
+            for ts in &timestamps {
+                if let Ok(dt) = chrono::DateTime::parse_from_rfc3339(ts) {
+                    let key = dt.with_timezone(&chrono::Local).format("%Y-%m-%d").to_string();
+                    *ch_by_date.entry(key).or_insert(0) += 1;
+                } else if ts.len() >= 10 {
+                    *ch_by_date.entry(ts[0..10].to_string()).or_insert(0) += 1;
+                }
+            }
+            let mut mins_by_date = std::collections::HashMap::<String, i64>::new();
+            if let Ok(mut s2) = conn.prepare("SELECT date, active_seconds FROM reading_sessions") {
+                if let Ok(rows) = s2.query_map([], |r| {
+                    Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?))
+                }) {
+                    for row in rows.flatten() {
+                        mins_by_date.insert(row.0, (row.1 + 30) / 60);
+                    }
+                }
+            }
+            let today = chrono::Local::now().date_naive();
+            let mut heatmap_365 = Vec::with_capacity(365);
+            for offset in (0..365).rev() {
+                let d = today - chrono::Duration::days(offset);
+                let key = d.format("%Y-%m-%d").to_string();
+                heatmap_365.push(HeatmapDay {
+                    chapters: *ch_by_date.get(&key).unwrap_or(&0),
+                    active_minutes: *mins_by_date.get(&key).unwrap_or(&0),
+                    date: key,
+                });
+            }
+
             Ok(LocalReadingStats {
                 chapters_logged,
                 chapters_completed,
@@ -1860,7 +1981,11 @@ pub async fn get_anilist_manga_stats(
                 bookmarks_count,
                 current_streak_days,
                 longest_streak_days,
+                total_reading_seconds,
+                reading_seconds_last_7_days,
+                avg_pages_per_minute,
                 daily_activity,
+                heatmap_365,
             })
         })
         .map_err(|e| e.to_string())?;
@@ -2222,6 +2347,451 @@ pub fn install_app_launcher() -> Result<crate::os_integration::AppLauncherStatus
 #[tauri::command]
 pub fn uninstall_app_launcher() -> Result<crate::os_integration::AppLauncherStatus, String> {
     crate::os_integration::uninstall().map_err(|e| e.to_string())
+}
+
+// ============================================================================
+// Reader Clips, Library Batch Actions, Secondary Trackers & Sync Helper
+// ============================================================================
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SavedClipInfo {
+    pub path: String,
+    pub dir: String,
+    pub size_bytes: usize,
+}
+
+#[tauri::command]
+pub fn save_reader_clip(
+    state: State<'_, AppState>,
+    manga_title: String,
+    chapter_label: String,
+    page_number: usize,
+    bytes: Vec<u8>,
+    ext: Option<String>,
+) -> Result<SavedClipInfo, String> {
+    if bytes.is_empty() {
+        return Err("Clip image data is empty.".to_string());
+    }
+    let clips_dir = state.paths.root.join("clips");
+    std::fs::create_dir_all(&clips_dir).map_err(|e| e.to_string())?;
+
+    let sanitize = |s: &str| -> String {
+        let cleaned: String = s
+            .chars()
+            .map(|c| {
+                if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                    c
+                } else if c.is_whitespace() {
+                    '_'
+                } else {
+                    '-'
+                }
+            })
+            .collect();
+        cleaned.trim_matches(['-', '_']).chars().take(48).collect()
+    };
+
+    let safe_title = {
+        let s = sanitize(&manga_title);
+        if s.is_empty() { "manga".to_string() } else { s }
+    };
+    let safe_ch = sanitize(&chapter_label);
+    let safe_ext = match ext.as_deref().unwrap_or("png").to_ascii_lowercase().as_str() {
+        "jpg" | "jpeg" => "jpg",
+        "webp" => "webp",
+        _ => "png",
+    };
+    let stamp = chrono::Local::now().format("%Y%m%d_%H%M%S");
+    let filename = format!("{safe_title}_{safe_ch}_p{page_number}_{stamp}.{safe_ext}");
+    let out_path = clips_dir.join(filename);
+    let size_bytes = bytes.len();
+    std::fs::write(&out_path, bytes).map_err(|e| e.to_string())?;
+
+    Ok(SavedClipInfo {
+        path: out_path.to_string_lossy().to_string(),
+        dir: clips_dir.to_string_lossy().to_string(),
+        size_bytes,
+    })
+}
+
+#[tauri::command]
+pub async fn batch_update_library_entries(
+    state: State<'_, AppState>,
+    entry_ids: Vec<i64>,
+    status: Option<String>,
+    pinned: Option<bool>,
+    private_mode: Option<bool>,
+) -> Result<usize, String> {
+    let settings = state.db.get_settings().map_err(|e| e.to_string())?;
+    let mut updated = 0usize;
+    for id in entry_ids {
+        if let Some(p) = pinned {
+            let _ = sync_queue::set_entry_pinned(&state.db, id, p);
+        }
+        if let Some(priv_flag) = private_mode {
+            let _ = sync_queue::set_entry_private_mode(&state.db, id, priv_flag);
+        }
+        if let Some(ref st) = status {
+            let _ = sync_queue::update_entry_metadata(
+                &state.db,
+                &state.anilist,
+                &settings,
+                id,
+                Some(st.clone()),
+                None,
+            )
+            .await;
+        }
+        updated += 1;
+    }
+    Ok(updated)
+}
+
+#[tauri::command]
+pub fn list_downloaded_entry_ids(state: State<'_, AppState>) -> Result<Vec<i64>, String> {
+    state
+        .db
+        .with_conn(|conn| {
+            let mut ids = std::collections::BTreeSet::<i64>::new();
+            // Entries with cached/downloaded files or local CBZ bindings
+            let mut s1 = conn.prepare(
+                "SELECT DISTINCT library_entry_id FROM cache_entries WHERE library_entry_id IS NOT NULL AND kind = 'download'",
+            )?;
+            for row in s1.query_map([], |r| r.get::<_, i64>(0))? {
+                if let Ok(id) = row {
+                    ids.insert(id);
+                }
+            }
+            let mut s2 = conn.prepare(
+                "SELECT DISTINCT library_entry_id FROM source_bindings WHERE provider_type = 'local'",
+            )?;
+            for row in s2.query_map([], |r| r.get::<_, i64>(0))? {
+                if let Ok(id) = row {
+                    ids.insert(id);
+                }
+            }
+            Ok(ids.into_iter().collect())
+        })
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub fn list_secondary_accounts(
+    state: State<'_, AppState>,
+) -> Result<Vec<crate::trackers::secondary::SecondaryTrackerAccount>, String> {
+    crate::trackers::secondary::list_accounts(&state.db).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub async fn connect_mal_token(
+    state: State<'_, AppState>,
+    token: String,
+) -> Result<crate::trackers::secondary::SecondaryTrackerAccount, String> {
+    crate::trackers::secondary::connect_mal_token(&state.db, &token)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub async fn connect_mangaupdates_login(
+    state: State<'_, AppState>,
+    username: String,
+    password: String,
+) -> Result<crate::trackers::secondary::SecondaryTrackerAccount, String> {
+    crate::trackers::secondary::connect_mangaupdates_login(&state.db, &username, &password)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub fn set_secondary_tracker_enabled(
+    state: State<'_, AppState>,
+    provider: String,
+    enabled: bool,
+) -> Result<(), String> {
+    crate::trackers::secondary::set_account_enabled(&state.db, &provider, enabled)
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub fn disconnect_secondary_tracker(
+    state: State<'_, AppState>,
+    provider: String,
+) -> Result<(), String> {
+    crate::trackers::secondary::disconnect_account(&state.db, &provider)
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub fn get_entry_secondary_links(
+    state: State<'_, AppState>,
+    entry_id: i64,
+) -> Result<Vec<crate::trackers::secondary::SecondaryTrackerLink>, String> {
+    crate::trackers::secondary::get_entry_links(&state.db, entry_id).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub async fn search_secondary_tracker(
+    state: State<'_, AppState>,
+    provider: String,
+    query: String,
+) -> Result<Vec<crate::trackers::secondary::SecondarySearchHit>, String> {
+    crate::trackers::secondary::search_tracker(&state.db, &provider, &query)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub fn link_secondary_tracker(
+    state: State<'_, AppState>,
+    entry_id: i64,
+    provider: String,
+    remote_id: String,
+    remote_title: String,
+    remote_url: Option<String>,
+) -> Result<crate::trackers::secondary::SecondaryTrackerLink, String> {
+    crate::trackers::secondary::upsert_entry_link(
+        &state.db,
+        entry_id,
+        &provider,
+        &remote_id,
+        &remote_title,
+        remote_url.as_deref(),
+        None,
+    )
+    .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub fn unlink_secondary_tracker(
+    state: State<'_, AppState>,
+    entry_id: i64,
+    provider: String,
+) -> Result<(), String> {
+    crate::trackers::secondary::unlink_entry(&state.db, entry_id, &provider)
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub async fn sync_entry_secondary_trackers(
+    state: State<'_, AppState>,
+    entry_id: i64,
+) -> Result<Vec<crate::trackers::secondary::SecondaryMirrorReport>, String> {
+    let settings = state.db.get_settings().map_err(|e| e.to_string())?;
+    let (progress, status, private_mode) = state
+        .db
+        .with_conn(|c| {
+            c.query_row(
+                "SELECT progress, status, private_mode FROM library_entries WHERE id = ?1",
+                rusqlite::params![entry_id],
+                |r| Ok((r.get::<_, i32>(0)?, r.get::<_, String>(1)?, r.get::<_, i32>(2)? != 0)),
+            )
+            .map_err(Into::into)
+        })
+        .map_err(|e| e.to_string())?;
+
+    Ok(crate::trackers::secondary::mirror_progress(
+        &state.db,
+        entry_id,
+        progress,
+        &status,
+        settings.incognito_mode,
+        private_mode,
+    )
+    .await)
+}
+
+#[tauri::command]
+pub fn get_sync_helper_status(
+    state: State<'_, AppState>,
+) -> Result<crate::sync_helper::SyncHelperStatus, String> {
+    Ok(crate::sync_helper::get_status(&state.paths.root))
+}
+
+#[tauri::command]
+pub fn generate_syncthing_stignore(
+    state: State<'_, AppState>,
+) -> Result<crate::sync_helper::SyncHelperStatus, String> {
+    crate::sync_helper::generate_stignore(&state.paths.root).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub fn merge_sync_conflict_db(
+    state: State<'_, AppState>,
+    conflict_path: String,
+) -> Result<crate::sync_helper::ConflictMergeReport, String> {
+    crate::sync_helper::merge_conflict_db(
+        &state.db,
+        &state.paths.root,
+        std::path::Path::new(&conflict_path),
+    )
+    .map_err(|e| e.to_string())
+}
+
+/// Fetches cached cover image bytes cleanly from Rust so frontend palette sampling
+/// uses a same-origin Blob URL (zero CORS / WebKitGTK canvas tainting issues).
+#[tauri::command]
+pub async fn read_cover_bytes(
+    state: State<'_, AppState>,
+    url: String,
+) -> Result<Vec<u8>, String> {
+    let trimmed = url.trim();
+    if trimmed.is_empty() {
+        return Err("Empty cover URL".to_string());
+    }
+    let (bytes, _mime) = state
+        .cache
+        .get_or_fetch_page(trimmed, None, None)
+        .await
+        .map_err(|e| e.to_string())?;
+    Ok(bytes)
+}
+
+#[tauri::command]
+pub fn record_reading_heartbeat(
+    state: State<'_, AppState>,
+    active_seconds: i64,
+    pages_turned: i64,
+) -> Result<(), String> {
+    if active_seconds <= 0 && pages_turned <= 0 {
+        return Ok(());
+    }
+    let cfg = state.db.get_settings().unwrap_or_default();
+    if cfg.incognito_mode {
+        return Ok(());
+    }
+    let clamped_sec = active_seconds.clamp(0, 300);
+    let clamped_pages = pages_turned.clamp(0, 500);
+    let date = chrono::Local::now().format("%Y-%m-%d").to_string();
+    let now = chrono::Utc::now().to_rfc3339();
+    state
+        .db
+        .with_conn(|conn| {
+            conn.execute(
+                r#"
+                INSERT INTO reading_sessions (date, active_seconds, pages_turned, updated_at)
+                VALUES (?1, ?2, ?3, ?4)
+                ON CONFLICT(date) DO UPDATE SET
+                    active_seconds = reading_sessions.active_seconds + excluded.active_seconds,
+                    pages_turned = reading_sessions.pages_turned + excluded.pages_turned,
+                    updated_at = excluded.updated_at
+                "#,
+                rusqlite::params![date, clamped_sec, clamped_pages, now],
+            )?;
+            Ok(())
+        })
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub fn send_desktop_notification(
+    state: State<'_, AppState>,
+    title: String,
+    body: String,
+) -> Result<(), String> {
+    let cfg = state.db.get_settings().unwrap_or_default();
+    if !cfg.desktop_notifications_enabled || cfg.incognito_mode {
+        return Ok(());
+    }
+    crate::notifications::send_os_notification(&title, &body).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub fn match_local_series_to_anilist(
+    state: State<'_, AppState>,
+    local_path: String,
+    series_title: String,
+    anilist_id: i64,
+    title_romaji: String,
+    title_english: Option<String>,
+    cover_url: Option<String>,
+    chapters: Option<i32>,
+    country_of_origin: Option<String>,
+    is_adult: bool,
+) -> Result<i64, String> {
+    use rusqlite::OptionalExtension;
+    let now = chrono::Utc::now().to_rfc3339();
+    let cfg = state.db.get_settings().unwrap_or_default();
+    let private_flag = if is_adult && cfg.auto_private_nsfw { 1 } else { 0 };
+
+    let entry_id = state
+        .db
+        .with_conn(|conn| {
+            let existing: Option<i64> = conn
+                .query_row(
+                    "SELECT id FROM library_entries WHERE anilist_id = ?1",
+                    rusqlite::params![anilist_id],
+                    |r| r.get(0),
+                )
+                .optional()?;
+
+            let id = if let Some(eid) = existing {
+                conn.execute(
+                    r#"
+                    UPDATE library_entries
+                    SET title_romaji = ?2,
+                        title_english = COALESCE(?3, title_english),
+                        cover_url = COALESCE(?4, cover_url),
+                        total_chapters = COALESCE(?5, total_chapters),
+                        country_of_origin = COALESCE(?6, country_of_origin),
+                        local_updated_at = ?7
+                    WHERE id = ?1
+                    "#,
+                    rusqlite::params![
+                        eid,
+                        title_romaji,
+                        title_english,
+                        cover_url,
+                        chapters,
+                        country_of_origin,
+                        now
+                    ],
+                )?;
+                eid
+            } else {
+                conn.execute(
+                    r#"
+                    INSERT INTO library_entries
+                        (anilist_id, local_only, title_romaji, title_english, cover_url, status, progress, total_chapters, country_of_origin, is_adult, private_mode, local_updated_at)
+                    VALUES (?1, 0, ?2, ?3, ?4, 'CURRENT', 0, ?5, ?6, ?7, ?8, ?9)
+                    "#,
+                    rusqlite::params![
+                        anilist_id,
+                        title_romaji,
+                        title_english,
+                        cover_url,
+                        chapters,
+                        country_of_origin,
+                        if is_adult { 1 } else { 0 },
+                        private_flag,
+                        now
+                    ],
+                )?;
+                conn.last_insert_rowid()
+            };
+
+            conn.execute(
+                r#"
+                INSERT INTO source_bindings
+                    (library_entry_id, provider_type, source_id, source_name, manga_id, manga_url, manga_title, bound_at)
+                VALUES (?1, 'local', 'koosuto-local', 'Local CBZ', ?2, ?2, ?3, ?4)
+                ON CONFLICT(library_entry_id) DO UPDATE SET
+                    provider_type = 'local',
+                    source_id = 'koosuto-local',
+                    source_name = 'Local CBZ',
+                    manga_id = excluded.manga_id,
+                    manga_url = excluded.manga_url,
+                    manga_title = excluded.manga_title,
+                    bound_at = excluded.bound_at
+                "#,
+                rusqlite::params![id, local_path, series_title, now],
+            )?;
+            Ok(id)
+        })
+        .map_err(|e| e.to_string())?;
+
+    Ok(entry_id)
 }
 
 #[cfg(test)]

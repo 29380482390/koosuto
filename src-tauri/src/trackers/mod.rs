@@ -1,4 +1,5 @@
 pub mod anilist;
+pub mod secondary;
 pub mod sync_queue;
 
 use anyhow::Result;

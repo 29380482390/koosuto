@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState, useCallback } from "react";
+import { lazy, Suspense, useEffect, useRef, useState, useCallback } from "react";
 import {
   BookOpen,
   Compass,
@@ -37,6 +37,11 @@ import {
   ArrowUpCircle,
   AppWindow,
   Trash2,
+  Moon,
+  FlaskConical,
+  Link2,
+  CloudCog,
+  AlertTriangle,
 } from "lucide-react";
 import {
   api,
@@ -53,12 +58,17 @@ import {
   type FlareSolverrTestResult,
   type LibraryEntry,
   type ReaderKeybinds,
+  type SecondaryTrackerAccount,
+  type SyncHelperStatus,
   type ThemeTokens,
   type TrackerAccount,
   type UpdateFeedItem,
 } from "@/api/commands";
 import { applyThemeTokens, applyUiPreferences } from "@/theme/applyTheme";
 import { useSmoothScroll } from "@/hooks/useSmoothScroll";
+import { WindowControls } from "@/components/WindowControls";
+import { ThemeStudioPreview } from "@/components/ThemeStudioPreview";
+import { BulkMigrateCard } from "@/components/BulkMigrateCard";
 import { LAYOUT_PRESETS, READER_PRESETS, pickEntryTitle } from "@/presets";
 import {
   DEFAULT_READER_KEYBINDS,
@@ -69,20 +79,51 @@ import {
 import { KoosutoLogo } from "@/components/KoosutoLogo";
 import { ColorWheelPicker } from "@/components/ColorWheelPicker";
 import { LayoutPreviewThumb } from "@/components/LayoutPreviewThumb";
-import { SetupWizard } from "@/features/onboarding/SetupWizard";
 import { LibraryView } from "@/features/library/LibraryView";
-import { ExtensionsManager } from "@/features/extensions/ExtensionsManager";
-import { BrowseView } from "@/features/browse/BrowseView";
-import { MangaDetailModal } from "@/features/matcher/MangaDetailModal";
-import { ActivityStatsDrawer } from "@/features/activity/ActivityStatsDrawer";
-import { CommandPalette } from "@/components/CommandPalette";
 import { ThemedSelect } from "@/components/ThemedSelect";
 import { GlobalTooltip } from "@/components/GlobalTooltip";
-import {
-  MangaReaderView,
-  type ReaderSession,
-} from "@/features/reader/MangaReaderView";
-import { DownloadsAndLocalView } from "@/features/downloads/DownloadsAndLocalView";
+import type { ReaderSession } from "@/features/reader/MangaReaderView";
+
+const SetupWizard = lazy(() =>
+  import("@/features/onboarding/SetupWizard").then((m) => ({
+    default: m.SetupWizard,
+  }))
+);
+const ExtensionsManager = lazy(() =>
+  import("@/features/extensions/ExtensionsManager").then((m) => ({
+    default: m.ExtensionsManager,
+  }))
+);
+const BrowseView = lazy(() =>
+  import("@/features/browse/BrowseView").then((m) => ({
+    default: m.BrowseView,
+  }))
+);
+const MangaDetailModal = lazy(() =>
+  import("@/features/matcher/MangaDetailModal").then((m) => ({
+    default: m.MangaDetailModal,
+  }))
+);
+const ActivityStatsDrawer = lazy(() =>
+  import("@/features/activity/ActivityStatsDrawer").then((m) => ({
+    default: m.ActivityStatsDrawer,
+  }))
+);
+const CommandPalette = lazy(() =>
+  import("@/components/CommandPalette").then((m) => ({
+    default: m.CommandPalette,
+  }))
+);
+const MangaReaderView = lazy(() =>
+  import("@/features/reader/MangaReaderView").then((m) => ({
+    default: m.MangaReaderView,
+  }))
+);
+const DownloadsAndLocalView = lazy(() =>
+  import("@/features/downloads/DownloadsAndLocalView").then((m) => ({
+    default: m.DownloadsAndLocalView,
+  }))
+);
 
 type NavTab = "library" | "browse" | "extensions" | "downloads" | "settings";
 type SettingsSection =
@@ -91,6 +132,15 @@ type SettingsSection =
   | "sync"
   | "engine"
   | "backups";
+
+interface InAppNotification {
+  id: string;
+  kind: "chapters" | "extension" | "app";
+  title: string;
+  body: string;
+  time: string;
+  read: boolean;
+}
 
 function formatBytes(bytes: number): string {
   if (bytes < 1024) return `${bytes} B`;
@@ -117,6 +167,9 @@ export function App() {
   const [selectedEntryInitialMode, setSelectedEntryInitialMode] = useState<
     "chapters" | "matcher" | undefined
   >(undefined);
+  const [selectedOriginRect, setSelectedOriginRect] = useState<DOMRect | null>(
+    null
+  );
   const [showActivityDrawer, setShowActivityDrawer] = useState(false);
   const [showCommandPalette, setShowCommandPalette] = useState(false);
   const [paletteInitialQuery, setPaletteInitialQuery] = useState("");
@@ -177,7 +230,51 @@ export function App() {
   const [launcherStatus, setLauncherStatus] =
     useState<AppLauncherStatus | null>(null);
   const [launcherBusy, setLauncherBusy] = useState(false);
+  const [secAccounts, setSecAccounts] = useState<SecondaryTrackerAccount[]>([]);
+  const [malTokenDraft, setMalTokenDraft] = useState("");
+  const [muUserDraft, setMuUserDraft] = useState("");
+  const [muPassDraft, setMuPassDraft] = useState("");
+  const [secBusy, setSecBusy] = useState(false);
+  const [secMsg, setSecMsg] = useState<string | null>(null);
+  const [syncHelperStatus, setSyncHelperStatus] =
+    useState<SyncHelperStatus | null>(null);
+  const [syncHelperBusy, setSyncHelperBusy] = useState(false);
+  const [notifications, setNotifications] = useState<InAppNotification[]>([]);
+  const [showNotifs, setShowNotifs] = useState(false);
   const [extHealth, setExtHealth] = useState<ExtensionHealthItem[]>([]);
+
+  const pushNotification = useCallback(
+    (
+      id: string,
+      kind: InAppNotification["kind"],
+      title: string,
+      body: string
+    ) => {
+      let inserted = false;
+      setNotifications((prev) => {
+        if (prev.some((n) => n.id === id)) return prev;
+        inserted = true;
+        return [
+          {
+            id,
+            kind,
+            title,
+            body,
+            time: new Date().toLocaleTimeString([], {
+              hour: "2-digit",
+              minute: "2-digit",
+            }),
+            read: false,
+          },
+          ...prev,
+        ].slice(0, 25);
+      });
+      if (inserted) {
+        api.sendDesktopNotification(title, body).catch(() => {});
+      }
+    },
+    []
+  );
   const [extUpdateCount, setExtUpdateCount] = useState(0);
   const [updatesByEntry, setUpdatesByEntry] = useState<
     Record<number, UpdateFeedItem>
@@ -236,11 +333,27 @@ export function App() {
         .getAppLauncherStatus()
         .then(setLauncherStatus)
         .catch(() => {});
+      api
+        .listSecondaryAccounts()
+        .then(setSecAccounts)
+        .catch(() => {});
+      api
+        .getSyncHelperStatus()
+        .then(setSyncHelperStatus)
+        .catch(() => {});
       if (cfg.autoCheckAppUpdates ?? true) {
         api
           .checkAppUpdate(cfg.updateManifestUrl || null)
           .then((res) => {
-            if (res.updateAvailable) setUpdateInfo(res);
+            if (res.updateAvailable) {
+              setUpdateInfo(res);
+              pushNotification(
+                `app:${res.latestVersion}`,
+                "app",
+                `Koosuto v${res.latestVersion} available`,
+                res.notes || "Open Settings → Updates & Backups to update in place."
+              );
+            }
           })
           .catch(() => {});
       }
@@ -296,12 +409,16 @@ export function App() {
   // Smooth inertia wheel scrolling across app containers (skips reader & trackpads)
   useSmoothScroll(settings?.smoothScrollEnabled ?? true);
 
-  // Load rolling SQLite snapshots whenever Backups settings section is opened
+  // Load rolling SQLite snapshots & sync helper status whenever Updates & Backups tab opens
   useEffect(() => {
     if (tab !== "settings" || settingsSection !== "backups") return;
     api
       .listDbSnapshots()
       .then(setSnapshots)
+      .catch(() => {});
+    api
+      .getSyncHelperStatus()
+      .then(setSyncHelperStatus)
       .catch(() => {});
   }, [tab, settingsSection]);
 
@@ -532,22 +649,47 @@ export function App() {
     }
   };
 
-  const handleCheckUpdates = useCallback(async (checkBetterSources: boolean) => {
-    setCheckingUpdates(true);
-    setErrorBanner(null);
-    try {
-      const feed = await api.checkReadingUpdates(checkBetterSources);
-      const map: Record<number, UpdateFeedItem> = {};
-      for (const item of feed) {
-        map[item.entryId] = item;
+  const handleCheckUpdates = useCallback(
+    async (checkBetterSources: boolean) => {
+      setCheckingUpdates(true);
+      setErrorBanner(null);
+      try {
+        const feed = await api.checkReadingUpdates(checkBetterSources);
+        const map: Record<number, UpdateFeedItem> = {};
+        const withNew: UpdateFeedItem[] = [];
+        for (const item of feed) {
+          map[item.entryId] = item;
+          if (item.unreadCount > 0) withNew.push(item);
+        }
+        setUpdatesByEntry(map);
+        if (withNew.length > 0) {
+          const top = withNew[0];
+          const title =
+            withNew.length === 1
+              ? `${top.title} · +${top.unreadCount} new ch`
+              : `${withNew.length} manga have new chapters`;
+          const body =
+            withNew.length === 1
+              ? `Latest: Ch. ${top.latestValidatedChapter ?? "?"} on ${top.boundSourceName}`
+              : withNew
+                  .slice(0, 3)
+                  .map((w) => w.title)
+                  .join(", ");
+          pushNotification(
+            `chapters:${withNew.map((w) => `${w.entryId}:${w.unreadCount}`).join(",")}`,
+            "chapters",
+            title,
+            body
+          );
+        }
+      } catch (err) {
+        setErrorBanner(String(err));
+      } finally {
+        setCheckingUpdates(false);
       }
-      setUpdatesByEntry(map);
-    } catch (err) {
-      setErrorBanner(String(err));
-    } finally {
-      setCheckingUpdates(false);
-    }
-  }, []);
+    },
+    [pushNotification]
+  );
 
   // Background auto-check for new chapters + extension updates once engine is online
   const autoCheckedRef = useState(() => ({ done: false }))[0];
@@ -560,11 +702,18 @@ export function App() {
       autoCheckedRef.done = true;
       api
         .listExtensions()
-        .then((exts) =>
-          setExtUpdateCount(
-            exts.filter((e) => e.isInstalled && e.hasUpdate).length
-          )
-        )
+        .then((exts) => {
+          const count = exts.filter((e) => e.isInstalled && e.hasUpdate).length;
+          setExtUpdateCount(count);
+          if (count > 0) {
+            pushNotification(
+              `ext:${count}`,
+              "extension",
+              `${count} extension update${count === 1 ? "" : "s"} available`,
+              "Open Extensions to update your installed manga sources."
+            );
+          }
+        })
         .catch(() => {});
 
       if (settings.autoCheckUpdatesOnLaunch) {
@@ -626,8 +775,11 @@ export function App() {
 
   return (
     <div className="theme-smooth flex h-full w-full flex-col bg-window text-fg select-none overflow-hidden">
-      {/* Responsive 3-Zone Top Navigation Bar (Zero overlap at any window width) */}
-      <header className="theme-smooth h-16 shrink-0 border-b border-border/85 bg-header text-header-fg px-4 md:px-6 flex items-center justify-between gap-3 pt-safe overflow-hidden">
+      {/* Responsive 3-Zone Top Navigation Bar (Zero overlap at any window width; native drag region when custom titlebar is ON) */}
+      <header
+        data-tauri-drag-region={settings?.customTitlebar ? "" : undefined}
+        className="theme-smooth h-16 shrink-0 border-b border-border/85 bg-header text-header-fg px-4 md:px-6 flex items-center justify-between gap-3 pt-safe overflow-hidden"
+      >
         {/* Left: Brand + Linked Pill Primary Nav */}
         <div className="flex items-center gap-3 shrink-0">
           <button
@@ -728,6 +880,22 @@ export function App() {
             <span className="hidden 2xl:inline">Stats</span>
           </button>
 
+          <button
+            onClick={() => {
+              setShowNotifs((v) => !v);
+              setNotifications((prev) =>
+                prev.map((n) => ({ ...n, read: true }))
+              );
+            }}
+            className="pill-btn relative inline-flex items-center justify-center h-9 w-9 px-0 bg-window/75 text-muted hover:text-fg cursor-pointer"
+            title="Notifications (new chapters, extension & app updates)"
+          >
+            <Bell className="h-4 w-4" />
+            {notifications.some((n) => !n.read) && (
+              <span className="absolute top-1.5 right-1.5 h-2 w-2 rounded-full bg-accent ring-2 ring-header" />
+            )}
+          </button>
+
           {updateInfo?.updateAvailable && (
             <button
               onClick={() => {
@@ -802,10 +970,94 @@ export function App() {
             <Settings className="h-4 w-4 shrink-0" />
           </button>
         </div>
+        {settings?.customTitlebar && <WindowControls />}
       </header>
+
+      {/* In-App Notification Center Popover */}
+      {showNotifs && (
+        <div
+          onClick={() => setShowNotifs(false)}
+          className="fixed inset-0 z-50"
+        >
+          <div
+            onClick={(e) => e.stopPropagation()}
+            className="animate-fade-soft fixed top-16 right-4 z-50 w-84 max-w-[92vw] rounded-2xl border border-border bg-surface/98 shadow-2xl backdrop-blur-xl overflow-hidden text-xs"
+          >
+            <div className="px-4 py-2.5 border-b border-border flex items-center justify-between">
+              <span className="font-semibold flex items-center gap-1.5">
+                <Bell className="h-3.5 w-3.5 text-accent" />
+                Notifications
+              </span>
+              {notifications.length > 0 && (
+                <button
+                  onClick={() => setNotifications([])}
+                  className="text-[11px] text-muted hover:text-fg cursor-pointer"
+                >
+                  Clear all
+                </button>
+              )}
+            </div>
+            {notifications.length === 0 ? (
+              <div className="px-4 py-6 text-center text-muted text-[11px]">
+                All quiet — new chapters, extension updates, and Koosuto updates
+                appear here.
+              </div>
+            ) : (
+              <div className="divide-y divide-border max-h-80 overflow-y-auto">
+                {notifications.map((n) => (
+                  <button
+                    key={n.id}
+                    onClick={() => {
+                      setShowNotifs(false);
+                      if (n.kind === "chapters") navigateTab("library");
+                      else if (n.kind === "extension")
+                        navigateTab("extensions");
+                      else {
+                        setSettingsSection("backups");
+                        navigateTab("settings");
+                      }
+                    }}
+                    className="w-full px-4 py-2.5 text-left hover:bg-window/80 cursor-pointer space-y-0.5 transition-colors"
+                  >
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="font-semibold truncate">{n.title}</span>
+                      <span className="text-[10px] text-muted shrink-0">
+                        {n.time}
+                      </span>
+                    </div>
+                    <div className="text-[11px] text-muted line-clamp-2">
+                      {n.body}
+                    </div>
+                  </button>
+                ))}
+              </div>
+            )}
+          </div>
+        </div>
+      )}
 
       {/* Main Content Area */}
       <main className="flex-1 flex flex-col min-w-0 min-h-0 overflow-hidden">
+        {syncHelperStatus && syncHelperStatus.conflictFiles.length > 0 && (
+          <div className="flex items-center justify-between gap-3 px-4 py-2 bg-warning/15 border-b border-warning/40 text-xs shrink-0">
+            <span className="flex items-center gap-2 truncate">
+              <AlertTriangle className="h-4 w-4 shrink-0 text-warning" />
+              <span className="truncate">
+                Detected {syncHelperStatus.conflictFiles.length} Syncthing/cloud
+                database conflict file(s) in <code>./data/</code>.
+              </span>
+            </span>
+            <button
+              onClick={() => {
+                setSettingsSection("backups");
+                navigateTab("settings");
+              }}
+              className="px-2.5 py-1 rounded-full bg-accent text-accent-fg font-semibold shrink-0 cursor-pointer"
+            >
+              Review &amp; Merge
+            </button>
+          </div>
+        )}
         {errorBanner && (
           <div className="flex items-center justify-between gap-3 px-4 py-2 bg-danger/15 border-b border-danger/40 text-xs shrink-0">
             <span className="flex items-center gap-2 truncate">
@@ -825,6 +1077,14 @@ export function App() {
           key={showWizard ? "wizard" : tab}
           className="animate-view-enter flex-1 overflow-y-auto px-5 py-6 md:px-8 md:py-7"
         >
+          <Suspense
+            fallback={
+              <div className="py-20 flex items-center justify-center gap-2 text-xs text-muted">
+                <Loader2 className="h-4 w-4 animate-spin text-accent" />
+                Loading view…
+              </div>
+            }
+          >
           {showWizard && settings ? (
             <SetupWizard
               appInfo={appInfo}
@@ -857,6 +1117,7 @@ export function App() {
                 continueItems={continueItems}
                 account={account}
                 settings={settings}
+                extHealth={extHealth}
                 pendingSyncs={appInfo?.db.pendingSyncs ?? 0}
                 updatesByEntry={updatesByEntry}
                 checkingUpdates={checkingUpdates}
@@ -869,8 +1130,9 @@ export function App() {
                   setPaletteAutoExtSearch(true);
                   setShowCommandPalette(true);
                 }}
-                onSelectEntry={(entry, initialMode) => {
+                onSelectEntry={(entry, initialMode, originRect) => {
                   setSelectedEntryInitialMode(initialMode);
+                  setSelectedOriginRect(originRect ?? null);
                   setSelectedEntryId(entry.id);
                 }}
                 onOpenReader={(session) => setReaderSession(session)}
@@ -909,6 +1171,8 @@ export function App() {
             <DownloadsAndLocalView
               appInfo={appInfo}
               settings={settings}
+              entries={library}
+              onLibraryChanged={refreshLibraryAndInfo}
               onOpenReader={(session) => setReaderSession(session)}
             />
           ) : (
@@ -1200,6 +1464,13 @@ export function App() {
                         )}
                       </section>
 
+                      {/* Live Theme Studio Preview */}
+                      <ThemeStudioPreview
+                        themeName={theme?.themeName ?? settings.themeOverride}
+                        roundness={settings.uiRoundness}
+                        scale={settings.uiScale}
+                      />
+
                       {/* Typography & Unified Corner Roundness */}
                       <section className="rounded-xl border border-border bg-surface p-4 space-y-4">
                         <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
@@ -1453,6 +1724,36 @@ export function App() {
                               />
                               Smooth Scroll
                             </label>
+                            <label
+                              className="inline-flex items-center gap-1.5 cursor-pointer"
+                              title="Merges window minimize/maximize/close controls directly into Koosuto's top bar (default ON on Windows, opt-in on Linux)"
+                            >
+                              <input
+                                type="checkbox"
+                                checked={settings.customTitlebar ?? false}
+                                onChange={(e) =>
+                                  patchSettings({
+                                    customTitlebar: e.target.checked,
+                                  })
+                                }
+                              />
+                              Integrated Titlebar
+                            </label>
+                            <label
+                              className="inline-flex items-center gap-1.5 cursor-pointer"
+                              title="Samples a muted accent color from each manga's cover to subtly tint the Manga Detail modal and Continue Reading cards"
+                            >
+                              <input
+                                type="checkbox"
+                                checked={settings.coverPaletteTinting ?? false}
+                                onChange={(e) =>
+                                  patchSettings({
+                                    coverPaletteTinting: e.target.checked,
+                                  })
+                                }
+                              />
+                              Cover Palette Tinting
+                            </label>
                           </div>
                         </div>
                       </section>
@@ -1636,6 +1937,107 @@ export function App() {
                               }
                             />
                             Show corner page number while HUD is hidden
+                          </label>
+                        </div>
+
+                        {/* Smart White-Page Dimming (Opt-In) */}
+                        <div className="rounded-lg border border-border bg-window p-3 space-y-2 sm:col-span-2">
+                          <div className="flex flex-wrap items-center justify-between gap-2">
+                            <label
+                              className="inline-flex items-center gap-2 font-medium cursor-pointer"
+                              title="Softens pure-white manga page glare for night reading while leaving color art natural"
+                            >
+                              <input
+                                type="checkbox"
+                                checked={
+                                  settings.readerWhiteDimEnabled ?? false
+                                }
+                                onChange={(e) =>
+                                  patchSettings({
+                                    readerWhiteDimEnabled: e.target.checked,
+                                  })
+                                }
+                              />
+                              <Moon className="h-3.5 w-3.5 text-accent" />
+                              Smart White-Page Dimming (B&amp;W Night Paper)
+                            </label>
+                            {(settings.readerWhiteDimEnabled ?? false) && (
+                              <div className="pill-group pill-compact">
+                                {(
+                                  [
+                                    ["warm", "Warm Ink"],
+                                    ["neutral", "Neutral"],
+                                    ["sepia", "Sepia"],
+                                  ] as const
+                                ).map(([t, lbl]) => (
+                                  <button
+                                    key={t}
+                                    onClick={() =>
+                                      patchSettings({ readerWhiteDimTint: t })
+                                    }
+                                    className={`pill-btn px-2.5 text-[11px] font-medium cursor-pointer ${
+                                      (settings.readerWhiteDimTint ??
+                                        "warm") === t
+                                        ? "bg-accent text-accent-fg !border-accent"
+                                        : "bg-surface text-muted hover:text-fg"
+                                    }`}
+                                  >
+                                    {lbl}
+                                  </button>
+                                ))}
+                              </div>
+                            )}
+                          </div>
+                          {(settings.readerWhiteDimEnabled ?? false) && (
+                            <label className="block space-y-1">
+                              <div className="flex justify-between text-muted">
+                                <span>Dim Strength</span>
+                                <span>
+                                  {settings.readerWhiteDimStrength ?? 24}%
+                                </span>
+                              </div>
+                              <input
+                                type="range"
+                                min={10}
+                                max={55}
+                                value={settings.readerWhiteDimStrength ?? 24}
+                                onChange={(e) =>
+                                  patchSettings({
+                                    readerWhiteDimStrength: Number(
+                                      e.target.value
+                                    ),
+                                  })
+                                }
+                                className="w-full"
+                              />
+                            </label>
+                          )}
+                        </div>
+
+                        {/* Experimental Auto-Trim Scanner Margins (Opt-In) */}
+                        <div className="rounded-lg border border-border bg-window p-3 sm:col-span-2 flex items-center justify-between gap-2">
+                          <label
+                            className="inline-flex items-center gap-2 cursor-pointer"
+                            title="Inspects outer rows and columns on a tiny offscreen canvas to automatically trim uneven white or black scan borders"
+                          >
+                            <input
+                              type="checkbox"
+                              checked={
+                                settings.experimentalAutoTrimMargins ?? false
+                              }
+                              onChange={(e) =>
+                                patchSettings({
+                                  experimentalAutoTrimMargins: e.target.checked,
+                                })
+                              }
+                            />
+                            <FlaskConical className="h-3.5 w-3.5 text-warning shrink-0" />
+                            <span>
+                              Auto-Trim Scanner Margins (Edge Detection)
+                            </span>
+                            <span className="text-[10px] px-1.5 py-0.2 rounded bg-warning/20 text-warning font-semibold">
+                              Experimental
+                            </span>
                           </label>
                         </div>
                       </div>
@@ -1847,6 +2249,278 @@ export function App() {
                             finishing them
                           </span>
                         </label>
+                        <label
+                          className="flex items-center gap-2.5 cursor-pointer"
+                          title="Fires native OS desktop notifications when new chapters, extension updates, or Koosuto updates are detected (paused in Incognito)"
+                        >
+                          <input
+                            type="checkbox"
+                            checked={
+                              settings.desktopNotificationsEnabled ?? true
+                            }
+                            onChange={(e) =>
+                              patchSettings({
+                                desktopNotificationsEnabled: e.target.checked,
+                              })
+                            }
+                          />
+                          <span>
+                            Desktop OS notifications for new chapters, extension
+                            updates &amp; Koosuto updates
+                          </span>
+                        </label>
+                        <label
+                          className="flex items-center gap-2.5 cursor-pointer"
+                          title="Flags manga whose bound extension fails 3+ times and offers 1-click healthy source replacement"
+                        >
+                          <input
+                            type="checkbox"
+                            checked={settings.deadSourceAutoHealer ?? false}
+                            onChange={(e) =>
+                              patchSettings({
+                                deadSourceAutoHealer: e.target.checked,
+                              })
+                            }
+                          />
+                          <span>
+                            Dead-Source Auto-Healer (surface replacement prompts
+                            when a bound extension fails 3+ times)
+                          </span>
+                        </label>
+                      </div>
+
+                      {/* Secondary Trackers (MyAnimeList & MangaUpdates) */}
+                      <div className="border-t border-border pt-4 space-y-3">
+                        <div className="flex flex-wrap items-center justify-between gap-2">
+                          <div className="flex items-center gap-2 font-semibold text-sm">
+                            <Link2 className="h-4 w-4 text-accent" />
+                            Secondary Trackers (MAL &amp; MangaUpdates)
+                          </div>
+                          {secMsg && (
+                            <span className="text-[11px] text-accent">
+                              {secMsg}
+                            </span>
+                          )}
+                        </div>
+                        <p className="text-[11px] text-muted">
+                          AniList stays primary. Linked titles automatically
+                          mirror chapter progress &amp; status here (always
+                          paused during Incognito or per-manga Private mode).
+                        </p>
+
+                        <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+                          {/* MyAnimeList Card */}
+                          {(() => {
+                            const mal = secAccounts.find(
+                              (a) => a.provider === "mal"
+                            );
+                            return (
+                              <div className="rounded-xl border border-border/80 bg-window/75 p-3 space-y-2.5">
+                                <div className="flex items-center justify-between">
+                                  <span className="font-semibold text-xs">
+                                    MyAnimeList
+                                  </span>
+                                  {mal ? (
+                                    <span className="text-[11px] text-success font-medium">
+                                      @{mal.username}
+                                    </span>
+                                  ) : (
+                                    <span className="text-[11px] text-muted">
+                                      Not connected
+                                    </span>
+                                  )}
+                                </div>
+                                {mal ? (
+                                  <div className="flex items-center justify-between gap-2">
+                                    <label className="inline-flex items-center gap-1.5 cursor-pointer">
+                                      <input
+                                        type="checkbox"
+                                        checked={mal.enabled}
+                                        onChange={async (e) => {
+                                          await api.setSecondaryTrackerEnabled(
+                                            "mal",
+                                            e.target.checked
+                                          );
+                                          setSecAccounts(
+                                            await api.listSecondaryAccounts()
+                                          );
+                                        }}
+                                      />
+                                      Auto-mirror progress
+                                    </label>
+                                    <button
+                                      onClick={async () => {
+                                        await api.disconnectSecondaryTracker(
+                                          "mal"
+                                        );
+                                        setSecAccounts(
+                                          await api.listSecondaryAccounts()
+                                        );
+                                        setSecMsg("Disconnected MyAnimeList");
+                                      }}
+                                      className="text-[11px] text-danger hover:underline cursor-pointer"
+                                    >
+                                      Disconnect
+                                    </button>
+                                  </div>
+                                ) : (
+                                  <div className="flex gap-1.5">
+                                    <input
+                                      type="password"
+                                      value={malTokenDraft}
+                                      onChange={(e) =>
+                                        setMalTokenDraft(e.target.value)
+                                      }
+                                      placeholder="MAL OAuth2 Bearer Token"
+                                      className="flex-1 min-w-0 rounded-lg border border-border bg-surface px-2.5 py-1 text-xs font-mono text-fg focus:outline-none focus:border-accent"
+                                    />
+                                    <button
+                                      disabled={
+                                        secBusy || !malTokenDraft.trim()
+                                      }
+                                      onClick={async () => {
+                                        setSecBusy(true);
+                                        setSecMsg(null);
+                                        try {
+                                          const a = await api.connectMalToken(
+                                            malTokenDraft.trim()
+                                          );
+                                          setSecAccounts(
+                                            await api.listSecondaryAccounts()
+                                          );
+                                          setMalTokenDraft("");
+                                          setSecMsg(
+                                            `Connected MAL as ${a.username}`
+                                          );
+                                        } catch (err) {
+                                          setSecMsg(String(err));
+                                        } finally {
+                                          setSecBusy(false);
+                                        }
+                                      }}
+                                      className="px-3 py-1 rounded-lg bg-accent text-accent-fg text-xs font-semibold cursor-pointer disabled:opacity-45"
+                                    >
+                                      Connect
+                                    </button>
+                                  </div>
+                                )}
+                              </div>
+                            );
+                          })()}
+
+                          {/* MangaUpdates Card */}
+                          {(() => {
+                            const mu = secAccounts.find(
+                              (a) => a.provider === "mangaupdates"
+                            );
+                            return (
+                              <div className="rounded-xl border border-border/80 bg-window/75 p-3 space-y-2.5">
+                                <div className="flex items-center justify-between">
+                                  <span className="font-semibold text-xs">
+                                    MangaUpdates
+                                  </span>
+                                  {mu ? (
+                                    <span className="text-[11px] text-success font-medium">
+                                      @{mu.username}
+                                    </span>
+                                  ) : (
+                                    <span className="text-[11px] text-muted">
+                                      Not connected
+                                    </span>
+                                  )}
+                                </div>
+                                {mu ? (
+                                  <div className="flex items-center justify-between gap-2">
+                                    <label className="inline-flex items-center gap-1.5 cursor-pointer">
+                                      <input
+                                        type="checkbox"
+                                        checked={mu.enabled}
+                                        onChange={async (e) => {
+                                          await api.setSecondaryTrackerEnabled(
+                                            "mangaupdates",
+                                            e.target.checked
+                                          );
+                                          setSecAccounts(
+                                            await api.listSecondaryAccounts()
+                                          );
+                                        }}
+                                      />
+                                      Auto-mirror progress
+                                    </label>
+                                    <button
+                                      onClick={async () => {
+                                        await api.disconnectSecondaryTracker(
+                                          "mangaupdates"
+                                        );
+                                        setSecAccounts(
+                                          await api.listSecondaryAccounts()
+                                        );
+                                        setSecMsg("Disconnected MangaUpdates");
+                                      }}
+                                      className="text-[11px] text-danger hover:underline cursor-pointer"
+                                    >
+                                      Disconnect
+                                    </button>
+                                  </div>
+                                ) : (
+                                  <div className="flex flex-wrap gap-1.5">
+                                    <input
+                                      type="text"
+                                      value={muUserDraft}
+                                      onChange={(e) =>
+                                        setMuUserDraft(e.target.value)
+                                      }
+                                      placeholder="Username"
+                                      className="flex-1 min-w-[90px] rounded-lg border border-border bg-surface px-2.5 py-1 text-xs text-fg focus:outline-none focus:border-accent"
+                                    />
+                                    <input
+                                      type="password"
+                                      value={muPassDraft}
+                                      onChange={(e) =>
+                                        setMuPassDraft(e.target.value)
+                                      }
+                                      placeholder="Password"
+                                      className="flex-1 min-w-[90px] rounded-lg border border-border bg-surface px-2.5 py-1 text-xs text-fg focus:outline-none focus:border-accent"
+                                    />
+                                    <button
+                                      disabled={
+                                        secBusy ||
+                                        !muUserDraft.trim() ||
+                                        !muPassDraft
+                                      }
+                                      onClick={async () => {
+                                        setSecBusy(true);
+                                        setSecMsg(null);
+                                        try {
+                                          const a =
+                                            await api.connectMangaupdatesLogin(
+                                              muUserDraft.trim(),
+                                              muPassDraft
+                                            );
+                                          setSecAccounts(
+                                            await api.listSecondaryAccounts()
+                                          );
+                                          setMuUserDraft("");
+                                          setMuPassDraft("");
+                                          setSecMsg(
+                                            `Connected MangaUpdates as ${a.username}`
+                                          );
+                                        } catch (err) {
+                                          setSecMsg(String(err));
+                                        } finally {
+                                          setSecBusy(false);
+                                        }
+                                      }}
+                                      className="px-3 py-1 rounded-lg bg-accent text-accent-fg text-xs font-semibold cursor-pointer disabled:opacity-45"
+                                    >
+                                      Sign In
+                                    </button>
+                                  </div>
+                                )}
+                              </div>
+                            );
+                          })()}
+                        </div>
                       </div>
 
                       {/* Discord Rich Presence (Privacy-First: respects Incognito, Private & 18+) */}
@@ -2579,7 +3253,7 @@ export function App() {
                                   In-App Portable Updates
                                 </h2>
                                 <p className="text-xs text-muted">
-                                  Current: <code>v{appInfo?.version ?? "1.0.0"}</code>{" "}
+                                  Current: <code>v{appInfo?.version ?? "1.2.0"}</code>{" "}
                                   · Swaps the executable in place without
                                   touching <code>./data/</code>.
                                 </p>
@@ -2929,6 +3603,130 @@ export function App() {
                         </div>
                       </section>
 
+                      {/* Syncthing & Cloud-Drive Safe Sync Helper */}
+                      <section className="rounded-xl border border-border bg-surface p-4 space-y-3">
+                        <div className="flex flex-wrap items-center justify-between gap-2">
+                          <div className="flex items-center gap-2">
+                            <CloudCog className="h-4 w-4 text-accent" />
+                            <div>
+                              <h2 className="text-sm font-semibold">
+                                Syncthing &amp; Cloud-Drive Sync Helper
+                              </h2>
+                              <p className="text-xs text-muted">
+                                Syncs only <code>app.db</code> (~1–2 MB) between
+                                Linux &amp; Windows by skipping heavy{" "}
+                                <code>engine/</code> &amp; <code>cache/</code>{" "}
+                                folders, and safely merges conflict DBs.
+                              </p>
+                            </div>
+                          </div>
+                          <div className="pill-group pill-compact">
+                            <button
+                              disabled={syncHelperBusy}
+                              onClick={async () => {
+                                setSyncHelperBusy(true);
+                                try {
+                                  const st =
+                                    await api.generateSyncthingStignore();
+                                  setSyncHelperStatus(st);
+                                  setBackupNotice(
+                                    `Wrote Syncthing .stignore at ${st.stignorePath}`
+                                  );
+                                } catch (err) {
+                                  setErrorBanner(String(err));
+                                } finally {
+                                  setSyncHelperBusy(false);
+                                }
+                              }}
+                              className="pill-btn inline-flex items-center gap-1.5 px-3 bg-accent text-accent-fg !border-accent text-xs font-semibold cursor-pointer disabled:opacity-50"
+                            >
+                              {syncHelperStatus?.stignoreExists
+                                ? "Refresh .stignore"
+                                : "Generate .stignore"}
+                            </button>
+                            <button
+                              disabled={syncHelperBusy}
+                              onClick={async () => {
+                                const st = await api.getSyncHelperStatus();
+                                setSyncHelperStatus(st);
+                              }}
+                              className="pill-btn inline-flex items-center gap-1.5 px-3 bg-window text-xs font-medium text-muted hover:text-fg cursor-pointer"
+                            >
+                              <RefreshCw className="h-3.5 w-3.5" />
+                              Scan
+                            </button>
+                          </div>
+                        </div>
+
+                        <div className="flex items-center justify-between text-xs rounded-lg border border-border bg-window px-3 py-2">
+                          <span className="font-mono truncate text-[11px] text-muted">
+                            {syncHelperStatus?.stignorePath ?? "./data/.stignore"}
+                          </span>
+                          <span
+                            className={`text-[11px] font-semibold shrink-0 ml-2 ${
+                              syncHelperStatus?.stignoreExists
+                                ? "text-success"
+                                : "text-muted"
+                            }`}
+                          >
+                            {syncHelperStatus?.stignoreExists
+                              ? "✓ Active"
+                              : "Not created"}
+                          </span>
+                        </div>
+
+                        {syncHelperStatus &&
+                        syncHelperStatus.conflictFiles.length > 0 ? (
+                          <div className="rounded-lg border border-warning/45 bg-warning/10 divide-y divide-warning/25 text-xs">
+                            {syncHelperStatus.conflictFiles.map((cf) => (
+                              <div
+                                key={cf.path}
+                                className="px-3 py-2 flex flex-wrap items-center justify-between gap-2"
+                              >
+                                <div className="min-w-0">
+                                  <div className="font-mono font-medium truncate">
+                                    {cf.fileName}
+                                  </div>
+                                  <div className="text-[11px] text-muted">
+                                    {formatBytes(cf.sizeBytes)} ·{" "}
+                                    {new Date(cf.modifiedAt).toLocaleString()}
+                                  </div>
+                                </div>
+                                <button
+                                  disabled={syncHelperBusy}
+                                  onClick={async () => {
+                                    setSyncHelperBusy(true);
+                                    try {
+                                      const rep =
+                                        await api.mergeSyncConflictDb(cf.path);
+                                      const st =
+                                        await api.getSyncHelperStatus();
+                                      setSyncHelperStatus(st);
+                                      await refreshLibraryAndInfo();
+                                      setBackupNotice(
+                                        `Merged conflict DB: ${rep.entriesUpdated} entries, ${rep.historyMerged} history, ${rep.bookmarksMerged} bookmarks, ${rep.bindingsMerged} bindings (archived safely).`
+                                      );
+                                    } catch (err) {
+                                      setErrorBanner(String(err));
+                                    } finally {
+                                      setSyncHelperBusy(false);
+                                    }
+                                  }}
+                                  className="px-3 py-1 rounded-full bg-accent text-accent-fg text-xs font-semibold cursor-pointer disabled:opacity-50 shrink-0"
+                                >
+                                  Merge &amp; Archive
+                                </button>
+                              </div>
+                            ))}
+                          </div>
+                        ) : (
+                          <div className="text-[11px] text-muted">
+                            No conflicted SQLite databases detected in{" "}
+                            <code>./data/</code>.
+                          </div>
+                        )}
+                      </section>
+
                       {/* Automatic Rolling SQLite Snapshots (./data/backups/) */}
                       <section className="rounded-xl border border-border bg-surface p-4 space-y-3">
                         <div className="flex flex-wrap items-center justify-between gap-2">
@@ -3020,6 +3818,14 @@ export function App() {
                         )}
                       </section>
 
+                      {/* Bulk Source Migration Wizard */}
+                      <BulkMigrateCard
+                        library={library}
+                        extHealth={extHealth}
+                        titleLanguage={settings?.titleLanguage}
+                        onLibraryChanged={refreshLibraryAndInfo}
+                      />
+
                       <section className="rounded-xl border border-border bg-surface p-4 space-y-2.5">
                         <div className="flex items-center gap-2">
                           <Activity className="h-4 w-4 text-accent" />
@@ -3070,6 +3876,7 @@ export function App() {
               </div>
             </div>
           )}
+          </Suspense>
         </div>
 
         {/* Mobile / Narrow Bottom Navigation Bar (Android-ready) */}
@@ -3096,6 +3903,7 @@ export function App() {
         </nav>
       </main>
 
+      <Suspense fallback={null}>
       {selectedEntryId !== null &&
         (() => {
           const selected = library.find((e) => e.id === selectedEntryId);
@@ -3104,10 +3912,15 @@ export function App() {
               entry={selected}
               allEntries={library}
               initialMode={selectedEntryInitialMode}
+              originRect={selectedOriginRect}
+              extHealth={extHealth}
+              settings={settings}
+              onUpdateSettings={patchSettings}
               titleLanguage={settings?.titleLanguage}
               onClose={() => {
                 setSelectedEntryId(null);
                 setSelectedEntryInitialMode(undefined);
+                setSelectedOriginRect(null);
               }}
               onLibraryChanged={refreshLibraryAndInfo}
               onOpenReader={(
@@ -3203,6 +4016,7 @@ export function App() {
           onLibraryUpdated={refreshLibraryAndInfo}
         />
       )}
+      </Suspense>
 
       <GlobalTooltip />
     </div>
