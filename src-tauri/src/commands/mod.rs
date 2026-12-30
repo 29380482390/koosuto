@@ -2311,8 +2311,9 @@ pub fn get_chapter_resume_page(
                     |r| Ok((r.get(0)?, r.get(1)?)),
                 )
                 .optional()?;
-            // If already finished, start fresh from page 0; otherwise resume exact page!
-            Ok(page.and_then(|(idx, completed)| if completed == 0 && idx > 0 { Some(idx) } else { None }))
+            // If already finished or recorded at page 0, explicitly return Some(0) so the reader
+            // starts at the top instead of falling back to a stale remote lastPageRead value.
+            Ok(page.map(|(idx, completed)| if completed == 0 { idx.max(0) } else { 0 }))
         })
         .map_err(|e| e.to_string())
 }
@@ -2930,6 +2931,75 @@ pub fn send_desktop_notification(
     crate::notifications::send_os_notification(&title, &body).map_err(|e| e.to_string())
 }
 
+fn parse_prefetch_media_url(raw: &str) -> Option<(String, Option<i64>, Option<String>)> {
+    let parsed = url::Url::parse(raw).ok()?;
+    if parsed.path() != "/remote" {
+        return None;
+    }
+    let mut target_url = None;
+    let mut entry_id = None;
+    let mut chapter_id = None;
+    for (k, v) in parsed.query_pairs() {
+        match k.as_ref() {
+            "url" if !v.trim().is_empty() => target_url = Some(v.into_owned()),
+            "entryId" => entry_id = v.parse::<i64>().ok(),
+            "chapterId" if !v.trim().is_empty() => chapter_id = Some(v.into_owned()),
+            _ => {}
+        }
+    }
+    Some((target_url?, entry_id, chapter_id))
+}
+
+/// Pre-warm remote chapter page URLs directly into `./data/cache/` on disk without decoding
+/// RGBA bitmaps inside WebKit. Bounded to 12 URLs and 2 concurrent fetches per request.
+#[tauri::command]
+pub async fn prefetch_media_urls(
+    state: State<'_, AppState>,
+    urls: Vec<String>,
+) -> Result<(), String> {
+    let cache = state.cache.clone();
+    let targets: Vec<(String, Option<i64>, Option<String>)> = urls
+        .into_iter()
+        .take(12)
+        .filter_map(|raw| parse_prefetch_media_url(&raw))
+        .collect();
+
+    if targets.is_empty() {
+        return Ok(());
+    }
+
+    tokio::spawn(async move {
+        let sem = std::sync::Arc::new(tokio::sync::Semaphore::new(2));
+        let mut handles = Vec::with_capacity(targets.len());
+        for (url, entry_id, chapter_id) in targets {
+            let cache = cache.clone();
+            let sem = sem.clone();
+            handles.push(tokio::spawn(async move {
+                let Ok(_permit) = sem.acquire().await else {
+                    return;
+                };
+                let _ = cache
+                    .get_or_fetch_page(&url, entry_id, chapter_id.as_deref())
+                    .await;
+            }));
+        }
+        for h in handles {
+            let _ = h.await;
+        }
+    });
+    Ok(())
+}
+
+/// Hint the OS allocator to release freed multi-MB page buffers back to the kernel
+/// (called when switching chapters or closing the reader).
+#[tauri::command]
+pub fn trim_process_memory() {
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    unsafe {
+        libc::malloc_trim(0);
+    }
+}
+
 #[tauri::command]
 pub fn match_local_series_to_anilist(
     state: State<'_, AppState>,
@@ -3064,5 +3134,28 @@ mod tests {
         assert_eq!(spark[12].chapters, 1);
         assert_eq!(spark[11].chapters, 1);
         assert_eq!(spark[10].chapters, 0);
+    }
+
+    #[test]
+    fn parses_remote_media_urls_for_disk_prefetch() {
+        let parsed = parse_prefetch_media_url(
+            "http://127.0.0.1:41234/remote?url=http%3A%2F%2F127.0.0.1%3A4567%2Fapi%2Fv1%2Fmanga%2F1%2Fchapter%2F2%2Fpage%2F3&entryId=42&chapterId=ch-99",
+        );
+        assert_eq!(
+            parsed,
+            Some((
+                "http://127.0.0.1:4567/api/v1/manga/1/chapter/2/page/3".to_string(),
+                Some(42),
+                Some("ch-99".to_string()),
+            ))
+        );
+        assert_eq!(
+            parse_prefetch_media_url("http://127.0.0.1:41234/local?path=%2Ftmp%2Fpage.png"),
+            None
+        );
+        assert_eq!(
+            parse_prefetch_media_url("http://127.0.0.1:41234/remote?url="),
+            None
+        );
     }
 }

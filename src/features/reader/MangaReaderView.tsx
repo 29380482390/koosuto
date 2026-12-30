@@ -1,4 +1,11 @@
-import { useEffect, useMemo, useRef, useState, useCallback } from "react";
+import {
+  useEffect,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+  useCallback,
+} from "react";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import {
   ArrowLeft,
@@ -80,6 +87,101 @@ interface MangaReaderViewProps {
   onOpenChapterList?: () => void;
   onUpdateSettings: (patch: Partial<AppSettings>) => Promise<void>;
   onLibraryUpdated: () => Promise<void>;
+}
+
+export interface PagePixelMetrics {
+  width: number;
+  height: number;
+  pixels: number;
+}
+
+/**
+ * Pixel-budgeted sliding window for Long-Strip mode:
+ * Keeps normal manga mounted across [-2..+3] pages (~36 MB RGBA) while capping massive
+ * 16,000px webtoon strips to [-1..+1] (~175 MB instead of 1.1+ GB!).
+ */
+export function computeLongStripWindow(
+  pageCount: number,
+  currentPage: number,
+  pageMetrics: Record<number, PagePixelMetrics>
+): { start: number; end: number } {
+  if (pageCount <= 0) return { start: 0, end: -1 };
+  const AHEAD_PIXEL_BUDGET = 26_000_000;
+  const BEHIND_PIXEL_BUDGET = 18_000_000;
+  const DEFAULT_PAGE_PIXELS = 2_000_000;
+  const MAX_AHEAD = 3;
+  const MAX_BEHIND = 2;
+
+  const clamped = Math.max(0, Math.min(pageCount - 1, currentPage));
+  const estPixels = (i: number) =>
+    pageMetrics[i]?.pixels ?? DEFAULT_PAGE_PIXELS;
+
+  let end = Math.min(pageCount - 1, clamped + 1);
+  let aheadPixels = end > clamped ? estPixels(end) : 0;
+  while (
+    end + 1 < pageCount &&
+    end - clamped < MAX_AHEAD &&
+    aheadPixels + estPixels(end + 1) <= AHEAD_PIXEL_BUDGET
+  ) {
+    end += 1;
+    aheadPixels += estPixels(end);
+  }
+
+  let start = Math.max(0, clamped - 1);
+  let behindPixels = start < clamped ? estPixels(start) : 0;
+  while (
+    start - 1 >= 0 &&
+    clamped - start < MAX_BEHIND &&
+    behindPixels + estPixels(start - 1) <= BEHIND_PIXEL_BUDGET
+  ) {
+    start -= 1;
+    behindPixels += estPixels(start);
+  }
+
+  return { start, end };
+}
+
+export interface SlotBounds {
+  top: number;
+  bottom: number;
+}
+
+/**
+ * Containment-first O(log N) lookup for Long-Strip page tracking.
+ * A page slot ALWAYS owns `targetY` whenever `top <= targetY <= bottom` — a shorter
+ * or unloaded neighbor's center can never steal `currentPage` from a tall webtoon strip.
+ */
+export function findLongStripPageAtY(
+  slots: SlotBounds[],
+  targetY: number
+): number {
+  const n = slots.length;
+  if (n === 0) return 0;
+  if (targetY <= slots[0].top) return 0;
+  if (targetY >= slots[n - 1].bottom) return n - 1;
+
+  let lo = 0;
+  let hi = n - 1;
+  while (lo <= hi) {
+    const mid = (lo + hi) >> 1;
+    const { top, bottom } = slots[mid];
+    if (targetY < top) {
+      hi = mid - 1;
+    } else if (targetY > bottom) {
+      lo = mid + 1;
+    } else {
+      return mid;
+    }
+  }
+
+  // `targetY` landed inside a vertical gap between `slots[hi]` and `slots[lo]`:
+  // keep the preceding page until `targetY` crosses closer to the next page's top.
+  const prevIdx = Math.max(0, Math.min(n - 1, hi));
+  const nextIdx = Math.max(0, Math.min(n - 1, lo));
+  if (prevIdx === nextIdx) return prevIdx;
+  const distPrev = Math.abs(targetY - slots[prevIdx].bottom);
+  const distNext = Math.abs(slots[nextIdx].top - targetY);
+  return distNext < distPrev ? nextIdx : prevIdx;
 }
 
 function resolveInitialMode(
@@ -236,12 +338,27 @@ export function MangaReaderView({
   const syncedChaptersRef = useRef<Set<string>>(new Set());
   const stripContainerRef = useRef<HTMLDivElement | null>(null);
   const pageRefs = useRef<Record<number, HTMLImageElement | null>>({});
+  const pageSlotRefs = useRef<Record<number, HTMLElement | null>>({});
+  const pageMetricsRef = useRef<
+    Record<number, { width: number; height: number; pixels: number }>
+  >({});
+  const [metricsTick, setMetricsTick] = useState(0);
+  const [stripViewportWidth, setStripViewportWidth] = useState<number>(() =>
+    typeof window !== "undefined" ? window.innerWidth : 1280
+  );
+  const [filmstripCenterIdx, setFilmstripCenterIdx] = useState(0);
   const preloadPoolRef = useRef<HTMLImageElement[]>([]);
   const scrollRafRef = useRef<number | null>(null);
   const syncBadgeTimerRef = useRef<number | null>(null);
   const pendingResumePageRef = useRef<number | null>(
     session.initialPage ?? null
   );
+  const pendingInitialAnchorRef = useRef<{
+    chapterId: string;
+    targetPage: number;
+    targetLoaded: boolean;
+    prevLoaded: boolean;
+  } | null>(null);
   const historyTimerRef = useRef<number | null>(null);
   const pendingHistory = useRef<(() => void) | null>(null);
   const historyWrite = useRef<Promise<void> | null>(null);
@@ -300,6 +417,7 @@ export function MangaReaderView({
     if (!chapter) return;
     let active = true;
     loadedChapter.current = null;
+    pendingInitialAnchorRef.current = null;
     setLoading(true);
     setError(null);
     setPages([]);
@@ -307,10 +425,15 @@ export function MangaReaderView({
     setTrimMap({});
     upscaledPagesRef.current = {};
     setUpscaledPages({});
+    clearUpscalerMemoryCache();
+    api.trimProcessMemory().catch(() => {});
     setUpscalingActiveIdx(null);
     setShowPagedEndCard(false);
     setLastSyncStatus(null);
     pageRefs.current = {};
+    pageSlotRefs.current = {};
+    pageMetricsRef.current = {};
+    setMetricsTick((t) => t + 1);
 
     const resolveResumePage = async (): Promise<number> => {
       if (pendingResumePageRef.current !== null) {
@@ -322,7 +445,7 @@ export function MangaReaderView({
         const saved = await api
           .getChapterResumePage(session.entry.id, chapter.id)
           .catch(() => null);
-        if (saved && saved > 0) return saved;
+        if (saved !== null) return saved;
       }
       return chapter.isRead ? 0 : chapter.lastPageRead ?? 0;
     };
@@ -342,22 +465,21 @@ export function MangaReaderView({
           Math.max(0, resumeIdx)
         );
         loadedChapter.current = chapter.id;
+        pendingInitialAnchorRef.current =
+          urls.length > 0
+            ? {
+                chapterId: chapter.id,
+                targetPage: clamped,
+                targetLoaded: false,
+                prevLoaded: clamped === 0,
+              }
+            : null;
         setPages(urls);
         setCurrentPage(clamped);
         setLoading(false);
 
-        if (clamped > 0 && mode === "long-strip") {
-          window.setTimeout(() => {
-            pageRefs.current[clamped]?.scrollIntoView({
-              behavior: "auto",
-              block: "start",
-            });
-          }, 120);
-        } else if (stripContainerRef.current) {
-          stripContainerRef.current.scrollTop = 0;
-        }
-
-        // Background preload next N unread chapters (defaults to 1 opening chapter, or up to settings.autoPreloadNextChapters)
+        // Background pre-warm next N unread chapters directly into Rust's ./data/cache/
+        // disk cache (zero WebKit RGBA bitmap decode overhead!)
         const chaptersAhead = Math.max(1, settings.autoPreloadNextChapters ?? 0);
         for (let offset = 1; offset <= chaptersAhead; offset++) {
           const targetIdx = chapterIdx - offset;
@@ -371,10 +493,10 @@ export function MangaReaderView({
             )
             .then((nextUrls) => {
               const limit = offset === 1 ? 4 : 2;
-              nextUrls.slice(0, limit).forEach((u) => {
-                const img = new Image();
-                img.src = u;
-              });
+              const toWarm = nextUrls.slice(0, limit);
+              if (toWarm.length > 0) {
+                api.prefetchMediaUrls(toWarm).catch(() => {});
+              }
             })
             .catch(() => {});
         }
@@ -390,14 +512,87 @@ export function MangaReaderView({
     };
   }, [chapter?.id, chapterIdx, session.providerType, session.entry?.id]);
 
-  // Background preload next N pages in current chapter (bounded pool, cleanly released on chapter switch/unmount)
+  // Immediately anchor initial scroll position right after the strip mounts
+  // so slow-loading chapters NEVER start at the bottom and resumes land cleanly at the page top.
+  useLayoutEffect(() => {
+    if (loading || mode !== "long-strip" || pages.length === 0) return;
+    const anchor = pendingInitialAnchorRef.current;
+    const container = stripContainerRef.current;
+    if (!anchor || anchor.chapterId !== chapter?.id || !container) return;
+
+    if (anchor.targetPage <= 0) {
+      container.scrollTop = 0;
+    } else {
+      const slot = pageSlotRefs.current[anchor.targetPage];
+      if (slot) {
+        container.scrollTop = slot.offsetTop;
+      }
+    }
+  }, [loading, chapter?.id, mode, pages.length]);
+
+  // Track strip viewport width so unloaded placeholder heights stay exact on resize
+  useEffect(() => {
+    const el = stripContainerRef.current;
+    if (!el || typeof ResizeObserver === "undefined") return;
+    setStripViewportWidth(el.clientWidth || window.innerWidth);
+    const ro = new ResizeObserver((entries) => {
+      const w = entries[0]?.contentRect.width;
+      if (w && w > 0) setStripViewportWidth(w);
+    });
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, [mode]);
+
+  // Pixel-budgeted sliding window for Long-Strip mode
+  const longStripWindow = useMemo(
+    () =>
+      computeLongStripWindow(
+        pages.length,
+        currentPage,
+        pageMetricsRef.current
+      ),
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [currentPage, pages.length, metricsTick]
+  );
+
+  // Estimate placeholder height for unloaded Long-Strip slots (exact for previously loaded pages)
+  const effectiveStripPx = Math.max(
+    240,
+    Math.min(stripViewportWidth, (stripViewportWidth * stripWidthPct) / 100)
+  );
+  const defaultPlaceholderHeight = useMemo(() => {
+    const heights = Object.values(pageMetricsRef.current).map((m) =>
+      Math.round(effectiveStripPx * (m.height / Math.max(1, m.width)))
+    );
+    if (heights.length === 0) return Math.round(effectiveStripPx * 1.45);
+    heights.sort((a, b) => a - b);
+    const med = heights[Math.floor(heights.length / 2)];
+    return Math.max(420, Math.min(2400, med));
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [effectiveStripPx, metricsTick]);
+
+  // Background preload upcoming pages in current chapter:
+  // - Long-strip: DOM window already mounts [start..end]; warm further pages directly into
+  //   Rust's disk cache with ZERO duplicate WebKit `new Image()` bitmap allocations!
+  // - Single / Spread: keep only 2 instant `new Image()` flips in WebKit and disk-warm the rest.
   useEffect(() => {
     if (pages.length === 0) return;
     const count = Math.max(2, settings.readerPreloadPages || 5);
+
+    if (mode === "long-strip") {
+      const diskStart = longStripWindow.end + 1;
+      const diskEnd = Math.min(pages.length - 1, diskStart + count - 1);
+      if (diskStart <= diskEnd) {
+        api.prefetchMediaUrls(pages.slice(diskStart, diskEnd + 1)).catch(() => {});
+      }
+      return;
+    }
+
     const pool: HTMLImageElement[] = [];
+    const domPreloadCount = Math.min(2, count);
     for (
       let i = currentPage + 1;
-      i <= Math.min(pages.length - 1, currentPage + count);
+      i <= Math.min(pages.length - 1, currentPage + domPreloadCount);
       i++
     ) {
       const img = new Image();
@@ -406,6 +601,13 @@ export function MangaReaderView({
       pool.push(img);
     }
     preloadPoolRef.current = pool;
+
+    const diskStart = currentPage + domPreloadCount + 1;
+    const diskEnd = Math.min(pages.length - 1, currentPage + count);
+    if (diskStart <= diskEnd) {
+      api.prefetchMediaUrls(pages.slice(diskStart, diskEnd + 1)).catch(() => {});
+    }
+
     return () => {
       for (const img of pool) {
         img.src = "";
@@ -414,7 +616,7 @@ export function MangaReaderView({
         preloadPoolRef.current = [];
       }
     };
-  }, [currentPage, pages, settings.readerPreloadPages]);
+  }, [currentPage, pages, settings.readerPreloadPages, mode, longStripWindow.end]);
 
   // Load bookmarks for this manga so we can highlight bookmarked pages & jump between them
   const loadBookmarks = useCallback(async () => {
@@ -581,11 +783,12 @@ export function MangaReaderView({
     }
   }, [currentPage]);
 
-  // Clear Discord presence & upscaler blob cache when leaving the reader
+  // Clear Discord presence, upscaler blob cache & hint OS allocator when leaving the reader
   useEffect(() => {
     return () => {
       api.clearDiscordPresence().catch(() => {});
       clearUpscalerMemoryCache();
+      api.trimProcessMemory().catch(() => {});
     };
   }, []);
 
@@ -754,6 +957,7 @@ export function MangaReaderView({
   // Auto-center active page thumbnail whenever filmstrip opens or currentPage changes
   useEffect(() => {
     if (!showFilmstrip || !filmstripRef.current) return;
+    setFilmstripCenterIdx(currentPage);
     const activeThumb = filmstripRef.current.querySelector<HTMLElement>(
       `[data-thumb-idx="${currentPage}"]`
     );
@@ -997,6 +1201,10 @@ export function MangaReaderView({
 
   const stepForward = useCallback(() => {
     if (mode === "long-strip") {
+      if (pendingInitialAnchorRef.current) {
+        if (pendingInitialAnchorRef.current.targetPage <= 0) return;
+        pendingInitialAnchorRef.current = null;
+      }
       stripContainerRef.current?.scrollBy({
         top: window.innerHeight * 0.78,
         behavior: "smooth",
@@ -1016,6 +1224,10 @@ export function MangaReaderView({
 
   const stepBackward = useCallback(() => {
     if (mode === "long-strip") {
+      if (pendingInitialAnchorRef.current) {
+        if (pendingInitialAnchorRef.current.targetPage <= 0) return;
+        pendingInitialAnchorRef.current = null;
+      }
       stripContainerRef.current?.scrollBy({
         top: -window.innerHeight * 0.78,
         behavior: "smooth",
@@ -1445,10 +1657,18 @@ export function MangaReaderView({
         clipPath = `inset(0 ${cropMarginPct}% 0 ${cropMarginPct}%)`;
       }
 
-      return {
-        filter: `brightness(${dimBright}%) contrast(${dimContrast}%) sepia(${dimSepia}%)`,
-        clipPath,
-      };
+      // Omit CSS `filter` completely when at neutral defaults — WebKitGTK otherwise allocates
+      // an extra full-resolution GPU compositing offscreen buffer for every single page image!
+      const hasFilter =
+        dimBright !== 100 || dimContrast !== 100 || dimSepia !== 0;
+      const style: React.CSSProperties = {};
+      if (hasFilter) {
+        style.filter = `brightness(${dimBright}%) contrast(${dimContrast}%) sepia(${dimSepia}%)`;
+      }
+      if (clipPath) {
+        style.clipPath = clipPath;
+      }
+      return style;
     },
     [
       brightness,
@@ -1479,30 +1699,63 @@ export function MangaReaderView({
     }
   }, [autoTrimMargins, pages]);
 
-  // rAF-throttled page tracking in scroll mode (prevents layout thrashing on fast 120Hz scrolling)
+  // rAF-throttled O(log N) containment-first page tracking in scroll mode
   const handleStripScroll = useCallback(() => {
     if (scrollRafRef.current !== null) return;
     scrollRafRef.current = window.requestAnimationFrame(() => {
       scrollRafRef.current = null;
       const el = stripContainerRef.current;
       if (!el || pages.length === 0) return;
-      const viewportMid = el.clientHeight * 0.45;
-      let bestIdx = 0;
-      let bestDist = Infinity;
+
+      // While starting a chapter at page 0, keep the viewport pinned at the very top
+      // until page 0 actually loads so slow pages can never jump the reader to the bottom.
+      const anchor = pendingInitialAnchorRef.current;
+      if (anchor && anchor.chapterId === chapter?.id) {
+        if (anchor.targetPage <= 0) {
+          if (el.scrollTop !== 0) {
+            el.scrollTop = 0;
+          }
+          setCurrentPage((prev) => (prev === 0 ? prev : 0));
+          return;
+        }
+        // For mid-chapter resume, don't let transient pre-load scroll events overwrite targetPage.
+        return;
+      }
+
+      const slots: SlotBounds[] = new Array(pages.length);
+      let lastBottom = 0;
       for (let i = 0; i < pages.length; i++) {
-        const img = pageRefs.current[i];
-        if (!img) continue;
-        const rect = img.getBoundingClientRect();
-        const mid = (rect.top + rect.bottom) / 2;
-        const dist = Math.abs(mid - viewportMid);
-        if (dist < bestDist) {
-          bestDist = dist;
-          bestIdx = i;
+        const slot = pageSlotRefs.current[i];
+        if (slot) {
+          const top = slot.offsetTop;
+          const bottom = top + slot.offsetHeight;
+          slots[i] = { top, bottom };
+          lastBottom = bottom;
+        } else {
+          slots[i] = { top: lastBottom, bottom: lastBottom };
         }
       }
+
+      // Measure near the upper third of the viewport so tall webtoon strips stay on their
+      // own page until the next strip genuinely enters the primary reading area.
+      const targetY = el.scrollTop + el.clientHeight * 0.3;
+      let bestIdx = findLongStripPageAtY(slots, targetY);
+
+      // If the user has scrolled all the way to the bottom of the final page (e.g. short last
+      // page above the end-of-chapter card), count the final page as reached.
+      const finalSlot = slots[pages.length - 1];
+      if (
+        el.scrollTop > 0 &&
+        finalSlot &&
+        finalSlot.bottom > 0 &&
+        el.scrollTop + el.clientHeight >= finalSlot.bottom - 24
+      ) {
+        bestIdx = pages.length - 1;
+      }
+
       setCurrentPage((prev) => (prev === bestIdx ? prev : bestIdx));
     });
-  }, [pages.length]);
+  }, [pages.length, chapter?.id]);
 
   const activeSpread = spreads[currentSpreadIdx] ?? [];
   const orderedSpread = isRtl ? [...activeSpread].reverse() : activeSpread;
@@ -1652,10 +1905,14 @@ export function MangaReaderView({
         className={`fixed top-3 inset-x-3 z-40 flex justify-center transition-all duration-180 ${
           hudVisible
             ? "opacity-100 translate-y-0 pointer-events-auto"
-            : "opacity-0 -translate-y-3 pointer-events-none"
+            : "opacity-0 -translate-y-3 pointer-events-none invisible"
         }`}
       >
-        <div className="w-full max-w-5xl flex items-center justify-between gap-3 px-3 py-1.5 rounded-full bg-neutral-950/86 text-white backdrop-blur-xl border border-white/14 shadow-2xl">
+        <div
+          className={`w-full max-w-5xl flex items-center justify-between gap-3 px-3 py-1.5 rounded-full bg-neutral-950/90 text-white border border-white/14 shadow-2xl ${
+            hudVisible ? "backdrop-blur-md" : ""
+          }`}
+        >
           <div className="flex items-center gap-2 min-w-0">
             <button
               onClick={onClose}
@@ -1907,9 +2164,10 @@ export function MangaReaderView({
                         pendingResumePageRef.current = bm.pageIndex;
                         setChapterIdx(targetChIdx);
                       } else {
+                        pendingInitialAnchorRef.current = null;
                         setCurrentPage(bm.pageIndex);
                         if (mode === "long-strip") {
-                          pageRefs.current[bm.pageIndex]?.scrollIntoView({
+                          (pageSlotRefs.current[bm.pageIndex] ?? pageRefs.current[bm.pageIndex])?.scrollIntoView({
                             behavior: "smooth",
                             block: "start",
                           });
@@ -2395,13 +2653,25 @@ export function MangaReaderView({
         </div>
       ) : mode === "long-strip" ? (
         <div
+          key={chapter?.id ?? "strip"}
           ref={stripContainerRef}
           data-native-scroll
           onScroll={handleStripScroll}
           onWheel={(e) => {
+            // Release mid-chapter resume lock on explicit user scroll (keep top-of-chapter lock until page 0 loads)
+            const anchor = pendingInitialAnchorRef.current;
+            if (anchor && anchor.targetPage > 0) {
+              pendingInitialAnchorRef.current = null;
+            }
             // Scrolling up intentionally pauses hands-free auto-scroll
             if (autoScroll && e.deltaY < -10) {
               setAutoScroll(false);
+            }
+          }}
+          onTouchStart={() => {
+            const anchor = pendingInitialAnchorRef.current;
+            if (anchor && anchor.targetPage > 0) {
+              pendingInitialAnchorRef.current = null;
             }
           }}
           onClick={() => {
@@ -2412,7 +2682,7 @@ export function MangaReaderView({
               setHudPinned((v) => !v);
             }
           }}
-          className="h-full w-full overflow-y-auto overflow-x-hidden m-0 p-0"
+          className="relative h-full w-full overflow-y-auto overflow-x-hidden m-0 p-0"
         >
           <div
             className="mx-auto flex flex-col items-center p-0 m-0"
@@ -2424,7 +2694,44 @@ export function MangaReaderView({
           >
             {pages.map((_url, idx) => {
               const isWide = Boolean(wideFlags[idx]);
-              if (splitWideSpreads && isWide) {
+              const isMounted =
+                idx >= longStripWindow.start && idx <= longStripWindow.end;
+              const recorded = pageMetricsRef.current[idx];
+              const isSplitWide = splitWideSpreads && isWide;
+              const slotStyle: React.CSSProperties = recorded
+                ? isSplitWide
+                  ? {
+                      height: `${Math.max(
+                        240,
+                        Math.round(
+                          2 *
+                            (effectiveStripPx *
+                              2 *
+                              (recorded.height / Math.max(1, recorded.width))) +
+                            pageGapPx
+                        )
+                      )}px`,
+                    }
+                  : { aspectRatio: `${recorded.width} / ${recorded.height}` }
+                : { height: `${defaultPlaceholderHeight}px` };
+
+              if (!isMounted) {
+                return (
+                  <div
+                    key={`${chapter?.id}:${idx}`}
+                    ref={(el) => {
+                      pageSlotRefs.current[idx] = el;
+                      pageRefs.current[idx] = null;
+                    }}
+                    style={slotStyle}
+                    className="w-full bg-white/[0.02] flex items-center justify-center text-[11px] text-white/25 tabular-nums select-none"
+                  >
+                    {idx + 1}
+                  </div>
+                );
+              }
+
+              if (isSplitWide) {
                 // Render right half then left half (JP manga RTL) or left then right (KR/CN)
                 const halves =
                   session.entry?.countryOfOrigin === "JP"
@@ -2434,6 +2741,7 @@ export function MangaReaderView({
                   <div
                     key={`${chapter?.id}:${idx}`}
                     ref={(el) => {
+                      pageSlotRefs.current[idx] = el;
                       pageRefs.current[idx] = el?.querySelector("img") ?? null;
                     }}
                     className="w-full flex flex-col"
@@ -2448,8 +2756,8 @@ export function MangaReaderView({
                           src={getDisplayPageUrl(idx)}
                           crossOrigin="anonymous"
                           alt={`Page ${idx + 1} (${side})`}
-                          loading={idx < 4 ? "eager" : "lazy"}
                           decoding="async"
+                          draggable={false}
                           style={{
                             ...getPageImageStyle(idx),
                             width: "200%",
@@ -2465,33 +2773,112 @@ export function MangaReaderView({
               }
 
               return (
-                <img
+                <div
                   key={`${chapter?.id}:${idx}`}
                   ref={(el) => {
-                    pageRefs.current[idx] = el;
+                    pageSlotRefs.current[idx] = el;
                   }}
-                  src={getDisplayPageUrl(idx)}
-                  crossOrigin="anonymous"
-                  alt={`Page ${idx + 1}`}
-                  loading={idx < 4 ? "eager" : "lazy"}
-                  decoding="async"
-                  onLoad={(ev) => {
-                    const img = ev.currentTarget;
-                    if (img.naturalWidth > img.naturalHeight * 1.15) {
-                      setWideFlags((prev) =>
-                        prev[idx] ? prev : { ...prev, [idx]: true }
+                  style={
+                    recorded
+                      ? { aspectRatio: `${recorded.width} / ${recorded.height}` }
+                      : { minHeight: `${defaultPlaceholderHeight}px` }
+                  }
+                  className="w-full"
+                >
+                  <img
+                    ref={(el) => {
+                      pageRefs.current[idx] = el;
+                    }}
+                    src={getDisplayPageUrl(idx)}
+                    crossOrigin="anonymous"
+                    alt={`Page ${idx + 1}`}
+                    decoding="async"
+                    draggable={false}
+                    onLoad={(ev) => {
+                      const img = ev.currentTarget;
+                      const container = stripContainerRef.current;
+                      const anchor = pendingInitialAnchorRef.current;
+                      const isAnchoredThisChapter = Boolean(
+                        anchor && anchor.chapterId === chapter?.id
                       );
-                    }
-                    if (autoTrimMargins) {
-                      const trim = detectScannerMargins(img);
-                      if (trim) {
-                        setTrimMap((prev) => ({ ...prev, [idx]: trim }));
+
+                      if (img.naturalWidth > 0 && img.naturalHeight > 0) {
+                        const prev = pageMetricsRef.current[idx];
+                        if (!prev && !isAnchoredThisChapter) {
+                          // If an unmeasured page above the current scroll top just expanded,
+                          // keep the visible reading position anchored (WebKitGTK lacks overflow-anchor).
+                          const slot = pageSlotRefs.current[idx];
+                          if (
+                            container &&
+                            slot &&
+                            slot.offsetTop + defaultPlaceholderHeight <=
+                              container.scrollTop + 4
+                          ) {
+                            const delta =
+                              slot.offsetHeight - defaultPlaceholderHeight;
+                            if (Math.abs(delta) > 2) {
+                              container.scrollTop += delta;
+                            }
+                          }
+                        }
+                        if (
+                          !prev ||
+                          prev.width !== img.naturalWidth ||
+                          prev.height !== img.naturalHeight
+                        ) {
+                          pageMetricsRef.current[idx] = {
+                            width: img.naturalWidth,
+                            height: img.naturalHeight,
+                            pixels: img.naturalWidth * img.naturalHeight,
+                          };
+                          setMetricsTick((t) => t + 1);
+                        }
                       }
-                    }
-                  }}
-                  style={getPageImageStyle(idx)}
-                  className="w-full h-auto block m-0 p-0"
-                />
+
+                      if (isAnchoredThisChapter && anchor && container) {
+                        if (anchor.targetPage <= 0) {
+                          container.scrollTop = 0;
+                          if (idx === 0) {
+                            pendingInitialAnchorRef.current = null;
+                          }
+                        } else {
+                          if (idx === anchor.targetPage) anchor.targetLoaded = true;
+                          if (idx === anchor.targetPage - 1) anchor.prevLoaded = true;
+                          const targetSlot = pageSlotRefs.current[anchor.targetPage];
+                          if (targetSlot) {
+                            container.scrollTop = targetSlot.offsetTop;
+                          }
+                          if (anchor.targetLoaded && anchor.prevLoaded) {
+                            pendingInitialAnchorRef.current = null;
+                          }
+                        }
+                      }
+                      if (img.naturalWidth > img.naturalHeight * 1.15) {
+                        setWideFlags((prev) =>
+                          prev[idx] ? prev : { ...prev, [idx]: true }
+                        );
+                      }
+                      if (autoTrimMargins) {
+                        const trim = detectScannerMargins(img);
+                        if (trim) {
+                          setTrimMap((prev) => ({ ...prev, [idx]: trim }));
+                        }
+                      }
+                    }}
+                    onError={() => {
+                      const anchor = pendingInitialAnchorRef.current;
+                      if (
+                        anchor &&
+                        anchor.chapterId === chapter?.id &&
+                        idx === anchor.targetPage
+                      ) {
+                        pendingInitialAnchorRef.current = null;
+                      }
+                    }}
+                    style={getPageImageStyle(idx)}
+                    className="w-full h-auto block m-0 p-0"
+                  />
+                </div>
               );
             })}
 
@@ -2844,24 +3231,39 @@ export function MangaReaderView({
         >
           <div
             ref={filmstripRef}
+            onScroll={(e) => {
+              const el = e.currentTarget;
+              const estIdx = Math.max(
+                0,
+                Math.min(
+                  pages.length - 1,
+                  Math.round((el.scrollLeft + el.clientWidth / 2) / 78)
+                )
+              );
+              setFilmstripCenterIdx((prev) =>
+                Math.abs(prev - estIdx) >= 3 ? estIdx : prev
+              );
+            }}
             onWheel={(e) => {
               if (filmstripRef.current && Math.abs(e.deltaY) > 0) {
                 e.preventDefault();
                 filmstripRef.current.scrollLeft += e.deltaY * 1.4;
               }
             }}
-            className="w-full max-w-5xl rounded-2xl bg-neutral-950/90 backdrop-blur-xl border border-white/14 shadow-2xl p-3 flex items-center gap-2.5 overflow-x-auto"
+            className="w-full max-w-5xl rounded-2xl bg-neutral-950/92 backdrop-blur-md border border-white/14 shadow-2xl p-3 flex items-center gap-2.5 overflow-x-auto"
           >
             {pages.map((url, idx) => {
               const active = idx === currentPage;
+              const thumbMounted = Math.abs(idx - filmstripCenterIdx) <= 14;
               return (
                 <button
                   key={`${chapter?.id}:thumb:${idx}`}
                   data-thumb-idx={idx}
                   onClick={() => {
+                    pendingInitialAnchorRef.current = null;
                     setCurrentPage(idx);
                     if (mode === "long-strip") {
-                      pageRefs.current[idx]?.scrollIntoView({
+                      (pageSlotRefs.current[idx] ?? pageRefs.current[idx])?.scrollIntoView({
                         behavior: "auto",
                         block: "start",
                       });
@@ -2873,13 +3275,19 @@ export function MangaReaderView({
                       : "opacity-65 hover:opacity-100"
                   }`}
                 >
-                  <img
-                    src={url}
-                    alt={`Page ${idx + 1}`}
-                    loading="lazy"
-                    decoding="async"
-                    className="h-24 w-17 object-cover bg-neutral-900 block"
-                  />
+                  {thumbMounted ? (
+                    <img
+                      src={url}
+                      alt={`Page ${idx + 1}`}
+                      loading="lazy"
+                      decoding="async"
+                      className="h-24 w-17 object-cover bg-neutral-900 block"
+                    />
+                  ) : (
+                    <div className="h-24 w-17 bg-neutral-900 flex items-center justify-center text-[11px] text-white/35 tabular-nums">
+                      {idx + 1}
+                    </div>
+                  )}
                   <span
                     className={`absolute bottom-1 inset-x-1 text-center text-[10px] font-bold rounded py-0.2 tabular-nums ${
                       active
@@ -2906,10 +3314,14 @@ export function MangaReaderView({
         className={`fixed bottom-3 inset-x-3 z-40 flex justify-center transition-all duration-180 ${
           hudVisible
             ? "opacity-100 translate-y-0 pointer-events-auto"
-            : "opacity-0 translate-y-3 pointer-events-none"
+            : "opacity-0 translate-y-3 pointer-events-none invisible"
         }`}
       >
-        <div className="relative w-full max-w-4xl flex items-center gap-3 px-4 py-2 rounded-full bg-neutral-950/86 text-white backdrop-blur-xl border border-white/14 shadow-2xl text-xs">
+        <div
+          className={`relative w-full max-w-4xl flex items-center gap-3 px-4 py-2 rounded-full bg-neutral-950/90 text-white border border-white/14 shadow-2xl text-xs ${
+            hudVisible ? "backdrop-blur-md" : ""
+          }`}
+        >
           <button
             onClick={() => setShowFilmstrip((v) => !v)}
             className="tabular-nums font-semibold shrink-0 px-2.5 py-1 rounded-full bg-white/10 hover:bg-white/20 cursor-pointer transition-colors"
@@ -2964,9 +3376,10 @@ export function MangaReaderView({
               value={currentPage}
               onChange={(e) => {
                 const target = Number(e.target.value);
+                pendingInitialAnchorRef.current = null;
                 setCurrentPage(target);
                 if (mode === "long-strip") {
-                  pageRefs.current[target]?.scrollIntoView({
+                  (pageSlotRefs.current[target] ?? pageRefs.current[target])?.scrollIntoView({
                     behavior: "auto",
                     block: "start",
                   });

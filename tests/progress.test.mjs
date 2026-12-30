@@ -125,3 +125,58 @@ test("all library layouts discard stale +1 badges and show a real next chapter",
     assert.match(partial, /25%/);
   }
 });
+
+test("suspended library unmounts cover grids while fullscreen reader is active", async () => {
+  const { LibraryView } = await vite.ssrLoadModule("/src/features/library/LibraryView.tsx");
+  const entry = {
+    id: 1, titleRomaji: "Fixture", customLists: [], synonyms: [], status: "CURRENT",
+    coverUrl: "https://example.com/cover.jpg",
+    binding: { providerType: "local", sourceName: "Folder" },
+    progress: 10, latestAvailable: 12, unreadCount: 2,
+    resume: { entryId: 1, titleRomaji: "Fixture", chapterNumber: 11, nextUp: true, totalPages: 0 },
+  };
+  const activeHtml = renderToStaticMarkup(createElement(LibraryView, {
+    entries: [entry], continueItems: continueShelf([entry]), updatesByEntry: {},
+    settings: { libraryLayout: "comfortable" }, suspended: false,
+  }));
+  const suspendedHtml = renderToStaticMarkup(createElement(LibraryView, {
+    entries: [entry], continueItems: continueShelf([entry]), updatesByEntry: {},
+    settings: { libraryLayout: "comfortable" }, suspended: true,
+  }));
+  assert.match(activeHtml, /data-flip-id="1"/);
+  assert.match(activeHtml, /<img /);
+  assert.doesNotMatch(suspendedHtml, /data-flip-id="1"/);
+  assert.doesNotMatch(suspendedHtml, /<img /);
+});
+
+test("long-strip window keeps normal manga smooth and bounds tall webtoon RGBA memory", async () => {
+  const { computeLongStripWindow } = await vite.ssrLoadModule("/src/features/reader/MangaReaderView.tsx");
+  // Standard 1000x1500 manga pages (1.5 MP each) -> mounts [-2..+3] (6 pages)
+  const mangaMetrics = Object.fromEntries(
+    Array.from({ length: 20 }, (_, i) => [i, { width: 1000, height: 1500, pixels: 1_500_000 }])
+  );
+  assert.deepEqual(computeLongStripWindow(20, 5, mangaMetrics), { start: 3, end: 8 });
+
+  // Massive 940x16375 webtoon strips (~15.4 MP / ~61.6 MB RGBA each) -> caps to [-1..+1] (3 pages)
+  const webtoonMetrics = Object.fromEntries(
+    Array.from({ length: 20 }, (_, i) => [i, { width: 940, height: 16375, pixels: 15_392_500 }])
+  );
+  assert.deepEqual(computeLongStripWindow(20, 5, webtoonMetrics), { start: 4, end: 6 });
+  assert.deepEqual(computeLongStripWindow(20, 0, webtoonMetrics), { start: 0, end: 1 });
+  assert.deepEqual(computeLongStripWindow(20, 19, webtoonMetrics), { start: 18, end: 19 });
+});
+
+test("long-strip page lookup keeps ownership on a tall first strip until the next strip is reached", async () => {
+  const { findLongStripPageAtY } = await vite.ssrLoadModule("/src/features/reader/MangaReaderView.tsx");
+  // Tall 16,000px first webtoon strip followed by an unloaded 1,400px placeholder and another 16,000px strip
+  const slots = [
+    { top: 0, bottom: 16000 },
+    { top: 16000, bottom: 17400 },
+    { top: 17400, bottom: 33400 },
+  ];
+  assert.equal(findLongStripPageAtY(slots, 0), 0);
+  assert.equal(findLongStripPageAtY(slots, 12500), 0);
+  assert.equal(findLongStripPageAtY(slots, 15999), 0);
+  assert.equal(findLongStripPageAtY(slots, 16001), 1);
+  assert.equal(findLongStripPageAtY(slots, 25000), 2);
+});

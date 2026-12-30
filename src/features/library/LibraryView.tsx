@@ -100,6 +100,7 @@ interface LibraryViewProps {
   continueItems: ContinueReadingItem[];
   account: TrackerAccount | null;
   settings: AppSettings | null;
+  suspended?: boolean;
   extHealth?: ExtensionHealthItem[];
   pendingSyncs: number;
   updatesByEntry: Record<number, UpdateFeedItem>;
@@ -126,6 +127,7 @@ export function LibraryView({
   continueItems,
   account,
   settings,
+  suspended = false,
   extHealth = [],
   pendingSyncs,
   updatesByEntry,
@@ -218,6 +220,11 @@ export function LibraryView({
   } | null>(null);
   const searchInputRef = useRef<HTMLInputElement | null>(null);
   const libraryGridRef = useRef<HTMLDivElement | null>(null);
+  const suspendedGridHeightRef = useRef<number>(0);
+
+  if (!suspended && libraryGridRef.current && libraryGridRef.current.offsetHeight > 0) {
+    suspendedGridHeightRef.current = libraryGridRef.current.offsetHeight;
+  }
 
   useEffect(() => {
     api
@@ -907,8 +914,8 @@ export function LibraryView({
         </div>
       )}
 
-      {/* Cinematic Continue Reading Spotlight Shelf (Blurred Cover Backdrop + Exact Page Resume!) */}
-      {(settings?.showContinueShelf ?? true) && continueItems.length > 0 && (
+      {/* Cinematic Continue Reading Spotlight Shelf (unmounted while fullscreen reader is active) */}
+      {!suspended && (settings?.showContinueShelf ?? true) && continueItems.length > 0 && (
         <section className="space-y-3">
           <div className="text-xs font-semibold uppercase tracking-wider text-muted flex items-center gap-1.5">
             <Play className="h-3.5 w-3.5 text-accent" />
@@ -1403,8 +1410,18 @@ export function LibraryView({
         )}
       </div>
 
-      {/* Manga Grid OR High-Speed List View */}
-      {filtered.length === 0 ? (
+      {/* Manga Grid OR High-Speed List View (unmounts heavy cover bitmaps while fullscreen reader is active) */}
+      {suspended ? (
+        <div
+          ref={libraryGridRef}
+          style={{
+            minHeight:
+              suspendedGridHeightRef.current > 0
+                ? `${suspendedGridHeightRef.current}px`
+                : undefined,
+          }}
+        />
+      ) : filtered.length === 0 ? (
         <div className="rounded-xl border border-border/80 bg-surface p-10 text-center space-y-3">
           <div className="text-sm font-medium">
             {syncingServer && !entries.length ? "Loading your Suwayomi library…" : search.trim()

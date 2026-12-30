@@ -455,14 +455,26 @@ class MangaWebGLUpscaler {
       if (texPass2) gl.deleteTexture(texPass2);
       gl.bindFramebuffer(gl.FRAMEBUFFER, null);
       gl.bindTexture(gl.TEXTURE_2D, null);
+      // Release the up-to-4096x4096 (~64 MB) output framebuffer between pages
+      if (this.canvas) {
+        this.canvas.width = 1;
+        this.canvas.height = 1;
+      }
+    }
+  }
+
+  releaseBuffers(): void {
+    if (this.canvas) {
+      this.canvas.width = 1;
+      this.canvas.height = 1;
     }
   }
 }
 
 const sharedWebGL = new MangaWebGLUpscaler();
 
-// Bounded LRU ObjectURL cache (max 24 pages) to prevent RAM growth while scrolling long chapters.
-const MAX_CACHE_ITEMS = 24;
+// Bounded LRU ObjectURL cache (max 8 upscaled 2x pages) to keep WebKit RAM tight during long chapters.
+const MAX_CACHE_ITEMS = 8;
 const lruCache = new Map<string, UpscaledPageResult>();
 
 function cacheGet(key: string): UpscaledPageResult | undefined {
@@ -498,6 +510,7 @@ export function clearUpscalerMemoryCache(): void {
     }
   }
   lruCache.clear();
+  sharedWebGL.releaseBuffers();
 }
 
 export function buildAiUpscaleUrl(
