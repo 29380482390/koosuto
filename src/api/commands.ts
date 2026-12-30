@@ -31,7 +31,6 @@ export interface AppInfo {
   paths: AppPaths;
   db: DbHealth;
   anilistRedirectUri: string;
-  anilistPinRedirectUri: string;
 }
 
 export interface ReaderKeybinds {
@@ -469,6 +468,7 @@ export interface TrackerAccount {
   username: string;
   avatarUrl: string | null;
   updatedAt: string;
+  source?: "direct" | "suwayomi";
 }
 
 export interface SourceBindingInfo {
@@ -490,11 +490,30 @@ export interface SuwayomiLibrary {
   syncedAt: string;
 }
 
+export interface SuwayomiTrackSearchHit {
+  remoteId: string;
+  title: string;
+  coverUrl: string | null;
+  summary: string | null;
+  publishingStatus: string | null;
+  publishingType: string | null;
+  startDate: string | null;
+  totalChapters: number | null;
+  trackingUrl: string | null;
+  confidence: number;
+  exactMatch: boolean;
+}
+
 export interface LibraryEntry {
   unreadCount: number | null;
   latestAvailable: number | null;
   resume: ContinueReadingItem | null;
-  suwayomi?: { categoryIds: number[]; unread: number; tracked: boolean } | null;
+  suwayomi?: {
+    categoryIds: number[];
+    unread: number;
+    tracked: boolean;
+    trackIgnored?: boolean;
+  } | null;
   id: number;
   anilistId: number | null;
   localOnly: boolean;
@@ -753,14 +772,32 @@ export const api = {
   getAnilistAccount: () => invoke<TrackerAccount | null>("get_anilist_account"),
   anilistLoginWithToken: (token: string) =>
     invoke<TrackerAccount>("anilist_login_with_token", { token }),
-  anilistStartOauth: (clientId: string, pinMode: boolean) =>
-    invoke<TrackerAccount | null>("anilist_start_oauth", { clientId, pinMode }),
+  anilistStartOauth: (clientId?: string) =>
+    invoke<TrackerAccount>("anilist_start_oauth", {
+      clientId: clientId?.trim() ? clientId.trim() : null,
+    }),
+  anilistCancelOauth: () => invoke<void>("anilist_cancel_oauth"),
   anilistLogout: () => invoke<void>("anilist_logout"),
   anilistPullLibrary: () => invoke<number>("anilist_pull_library"),
   getLibraryEntries: () => invoke<LibraryEntry[]>("get_library_entries"),
   getSuwayomiLibrary: () => invoke<SuwayomiLibrary | null>("get_suwayomi_library"),
   syncSuwayomiLibrary: (retry = false) =>
     invoke<SuwayomiLibrary>("sync_suwayomi_library", { retry }),
+  suwayomiRefreshAnilistProfile: () =>
+    invoke<TrackerAccount | null>("suwayomi_refresh_anilist_profile"),
+  suwayomiSetAnilistUsername: (username: string) =>
+    invoke<TrackerAccount>("suwayomi_set_anilist_username", { username }),
+  suwayomiSearchAnilistTracker: (query: string, referenceTitle?: string | null) =>
+    invoke<SuwayomiTrackSearchHit[]>("suwayomi_search_anilist_tracker", {
+      query,
+      referenceTitle: referenceTitle ?? null,
+    }),
+  suwayomiBindAnilistTrack: (entryId: number, remoteId: string) =>
+    invoke<void>("suwayomi_bind_anilist_track", { entryId, remoteId }),
+  suwayomiUnbindAnilistTrack: (entryId: number) =>
+    invoke<void>("suwayomi_unbind_anilist_track", { entryId }),
+  suwayomiSetTrackIgnored: (entryId: number, ignored: boolean) =>
+    invoke<void>("suwayomi_set_track_ignored", { entryId, ignored }),
   updateEntryProgress: (
     entryId: number,
     progress: number,

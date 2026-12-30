@@ -1,17 +1,42 @@
 import { useLayoutEffect, useRef } from "react";
 
+interface RelRect {
+  left: number;
+  top: number;
+  width: number;
+  height: number;
+}
+
+function measureRelativeRects(container: HTMLElement, nodes: HTMLElement[]) {
+  const containerRect = container.getBoundingClientRect();
+  const rects = new Map<string, RelRect>();
+  for (const el of nodes) {
+    const id = el.dataset.flipId;
+    if (!id) continue;
+    const r = el.getBoundingClientRect();
+    rects.set(id, {
+      left: r.left - containerRect.left,
+      top: r.top - containerRect.top,
+      width: r.width,
+      height: r.height,
+    });
+  }
+  return { containerRect, rects };
+}
+
 /**
  * Lightweight, zero-dependency GPU-composited FLIP layout animator.
  * Smoothly animates `[data-flip-id]` children whenever they reorder (sort/pin/filter),
- * change layout mode (Grid / Cover Wall / Wide / Showcase / Compact / List), or reflow on resize.
- * Only animates elements currently near the viewport so large AniList libraries stay 60fps.
+ * change layout mode (Grid / Cover Wall / Wide / Showcase / Compact / List), or reflow on width resize.
+ * Measures positions relative to `container` so scrolling never creates phantom vertical deltas.
  */
 export function useFlipLayout(
   containerRef: React.RefObject<HTMLElement | null>,
   deps: readonly unknown[]
 ) {
-  const prevRectsRef = useRef<Map<string, DOMRect>>(new Map());
+  const prevRectsRef = useRef<Map<string, RelRect>>(new Map());
   const prevLayoutModeRef = useRef<unknown>(deps[0]);
+  const prevWidthRef = useRef<number>(0);
 
   useLayoutEffect(() => {
     const container = containerRef.current;
@@ -24,14 +49,11 @@ export function useFlipLayout(
     const nodes = Array.from(
       container.querySelectorAll<HTMLElement>("[data-flip-id]")
     );
-    const nextRects = new Map<string, DOMRect>();
+    const { containerRect, rects: nextRects } = measureRelativeRects(
+      container,
+      nodes
+    );
     const vh = window.innerHeight || 1000;
-
-    for (const el of nodes) {
-      const id = el.dataset.flipId;
-      if (!id) continue;
-      nextRects.set(id, el.getBoundingClientRect());
-    }
 
     const prevRects = prevRectsRef.current;
     const layoutChanged = prevLayoutModeRef.current !== deps[0];
@@ -46,7 +68,9 @@ export function useFlipLayout(
         if (!next || next.width === 0 || next.height === 0) continue;
 
         // Skip off-screen cards to keep large libraries instant
-        if (next.bottom < -120 || next.top > vh + 120) continue;
+        const viewportTop = containerRect.top + next.top;
+        const viewportBottom = viewportTop + next.height;
+        if (viewportBottom < -120 || viewportTop > vh + 120) continue;
 
         const prev = prevRects.get(id);
         if (!prev) {
@@ -100,29 +124,41 @@ export function useFlipLayout(
 
     prevRectsRef.current = nextRects;
     prevLayoutModeRef.current = deps[0];
+    prevWidthRef.current = container.clientWidth;
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, deps);
 
-  // Also capture fresh rects smoothly during window resize so column reflows animate nicely
+  // Only animate column reflows when container WIDTH actually changes (never on height/scroll updates)
   useLayoutEffect(() => {
     const container = containerRef.current;
     if (!container || typeof ResizeObserver === "undefined") return;
+    prevWidthRef.current = container.clientWidth;
     let raf = 0;
     const ro = new ResizeObserver(() => {
       if (raf) cancelAnimationFrame(raf);
       raf = requestAnimationFrame(() => {
-        const reducedMotion = window.matchMedia(
-          "(prefers-reduced-motion: reduce)"
-        ).matches;
+        const nextWidth = container.clientWidth;
+        const widthChanged =
+          prevWidthRef.current > 0 && Math.abs(nextWidth - prevWidthRef.current) > 2;
+        prevWidthRef.current = nextWidth;
+
         const nodes = Array.from(
           container.querySelectorAll<HTMLElement>("[data-flip-id]")
         );
-        const nextRects = new Map<string, DOMRect>();
-        const vh = window.innerHeight || 1000;
-        for (const el of nodes) {
-          const id = el.dataset.flipId;
-          if (id) nextRects.set(id, el.getBoundingClientRect());
+        const { containerRect, rects: nextRects } = measureRelativeRects(
+          container,
+          nodes
+        );
+
+        if (!widthChanged) {
+          prevRectsRef.current = nextRects;
+          return;
         }
+
+        const reducedMotion = window.matchMedia(
+          "(prefers-reduced-motion: reduce)"
+        ).matches;
+        const vh = window.innerHeight || 1000;
 
         if (!reducedMotion && prevRectsRef.current.size > 0) {
           const toAnimate: HTMLElement[] = [];
@@ -131,8 +167,10 @@ export function useFlipLayout(
             if (!id) continue;
             const prev = prevRectsRef.current.get(id);
             const next = nextRects.get(id);
-            if (!prev || !next || next.bottom < -120 || next.top > vh + 120)
-              continue;
+            if (!prev || !next) continue;
+            const viewportTop = containerRect.top + next.top;
+            const viewportBottom = viewportTop + next.height;
+            if (viewportBottom < -120 || viewportTop > vh + 120) continue;
             const dx = prev.left - next.left;
             const dy = prev.top - next.top;
             if (Math.abs(dx) < 3 && Math.abs(dy) < 3) continue;

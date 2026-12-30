@@ -48,6 +48,7 @@ import { pickEntryTitle } from "@/presets";
 import { ThemedSelect } from "@/components/ThemedSelect";
 import { CoverImage } from "@/components/CoverImage";
 import { AutoMatchModal } from "@/features/matcher/AutoMatchModal";
+import { RetrackUntrackedModal } from "@/components/RetrackUntrackedModal";
 import { useFlipLayout } from "@/hooks/useFlipLayout";
 import { extractCoverPalette, type CoverPalette } from "@/utils/coverPalette";
 
@@ -208,6 +209,8 @@ export function LibraryView({
   const [showAddLocal, setShowAddLocal] = useState(false);
   const [showAutoMatch, setShowAutoMatch] = useState(false);
   const [localTitle, setLocalTitle] = useState("");
+  const [retrackOpen, setRetrackOpen] = useState(false);
+  const [retrackFocusEntry, setRetrackFocusEntry] = useState<LibraryEntry | null>(null);
   const [contextMenu, setContextMenu] = useState<{
     entry: LibraryEntry;
     x: number;
@@ -647,7 +650,7 @@ export function LibraryView({
         messages.push(`${report.total} server manga · ${report.tracked} linked to AniList`);
         if (report.pending) messages.push(`${report.pending} AniList updates still pending`);
       }
-      if (account) {
+      if (account && account.source !== "suwayomi") {
         if (pendingSyncs > 0 && !settings?.incognitoMode) await api.flushAnilistSyncQueue();
         const count = await api.anilistPullLibrary();
         await onRefresh();
@@ -752,6 +755,22 @@ export function LibraryView({
     [filtered]
   );
 
+  const untrackedSuwayomiCount = useMemo(
+    () =>
+      entries.filter(
+        (e) => e.suwayomi && !e.suwayomi.tracked && !e.suwayomi.trackIgnored
+      ).length,
+    [entries]
+  );
+
+  const ignoredSuwayomiCount = useMemo(
+    () =>
+      entries.filter(
+        (e) => e.suwayomi && !e.suwayomi.tracked && e.suwayomi.trackIgnored
+      ).length,
+    [entries]
+  );
+
   // Smooth GPU FLIP animations when cards move, reorder (sort/pin/filter), change layout, or reflow on resize
   useFlipLayout(libraryGridRef, [layout, flipOrderKey]);
 
@@ -773,8 +792,18 @@ export function LibraryView({
           </h1>
           {remoteConfigured && serverLibrary?.connected ? (
             <span className="text-xs text-muted inline-flex items-center gap-1.5">
-              <CheckCircle2 className="h-3.5 w-3.5 text-success" />
-              AniList via Suwayomi · {serverLibrary.tracked} linked
+              {account?.source === "suwayomi" && account.avatarUrl ? (
+                <img
+                  src={account.avatarUrl}
+                  alt={account.username}
+                  className="h-4 w-4 rounded-full object-cover shrink-0"
+                />
+              ) : (
+                <CheckCircle2 className="h-3.5 w-3.5 text-success" />
+              )}
+              {account?.source === "suwayomi" && account.viewerId > 0
+                ? `${account.username} via Suwayomi · ${serverLibrary.tracked} linked`
+                : `AniList via Suwayomi · ${serverLibrary.tracked} linked`}
             </span>
           ) : !account && !remoteConfigured && (
             <button
@@ -805,6 +834,27 @@ export function LibraryView({
               </span>
             )}
           </button>
+
+          {remoteConfigured &&
+            serverLibrary?.connected &&
+            (untrackedSuwayomiCount > 0 || ignoredSuwayomiCount > 0) && (
+              <button
+                onClick={() => {
+                  setRetrackFocusEntry(null);
+                  setRetrackOpen(true);
+                }}
+                className="pill-btn inline-flex items-center gap-2 px-3.5 py-2 bg-surface text-[13px] font-medium cursor-pointer"
+                title="Link untracked remote Suwayomi manga to AniList (supports alternate names & Not-on-AniList skip)"
+              >
+                <Link2 className="h-4 w-4 text-accent" />
+                Retrack
+                {untrackedSuwayomiCount > 0 && (
+                  <span className="ml-0.5 px-1.5 py-0.5 rounded-full bg-accent text-accent-fg text-[11px] font-bold leading-none">
+                    {untrackedSuwayomiCount}
+                  </span>
+                )}
+              </button>
+            )}
 
           {account || remoteConfigured ? (
             <button
@@ -2106,6 +2156,22 @@ export function LibraryView({
                 {entry.binding ? "Switch / Migrate Source" : "Match Source"}
               </button>
 
+              {remoteConfigured && serverLibrary?.connected && entry.suwayomi && (
+                <button
+                  onClick={() => {
+                    setContextMenu(null);
+                    setRetrackFocusEntry(entry);
+                    setRetrackOpen(true);
+                  }}
+                  className="w-full px-2.5 py-2 rounded-lg hover:bg-window flex items-center gap-2 text-left cursor-pointer"
+                >
+                  <Link2 className="h-3.5 w-3.5 text-accent" />
+                  {entry.suwayomi.tracked
+                    ? "Change AniList Match…"
+                    : "Track on AniList…"}
+                </button>
+              )}
+
               {(!entry.localOnly || entry.suwayomi) && (
                   <button
                     onClick={() => {
@@ -2258,6 +2324,18 @@ export function LibraryView({
           await onRefresh();
           setToast("Finished batch source binding.");
         }}
+      />
+
+      <RetrackUntrackedModal
+        open={retrackOpen}
+        entries={entries}
+        focusEntry={retrackFocusEntry}
+        titleLanguage={titleLang}
+        onClose={() => {
+          setRetrackOpen(false);
+          setRetrackFocusEntry(null);
+        }}
+        onUpdated={onRefresh}
       />
     </div>
   );

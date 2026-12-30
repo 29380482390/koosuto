@@ -90,6 +90,8 @@ body,
   height: 100%;
   margin: 0;
   padding: 0;
+  overflow: hidden;
+  overscroll-behavior: none;
   background-color: transparent;
   color: var(--os-window-fg);
   font-family: var(--app-font-family);
@@ -97,6 +99,12 @@ body,
   text-rendering: optimizeLegibility;
   -webkit-font-smoothing: antialiased;
   -moz-osx-font-smoothing: grayscale;
+}
+
+.app-scroll-area {
+  -webkit-overflow-scrolling: touch;
+  overscroll-behavior-y: contain;
+  touch-action: pan-x pan-y;
 }
 
 /*
@@ -394,7 +402,7 @@ input.rounded-full {
 }
 
 .animate-view-enter {
-  animation: viewEnter 180ms var(--ease-out-smooth) both;
+  animation: viewEnter 180ms var(--ease-out-smooth) backwards;
 }
 
 .animate-fade-soft {
@@ -464,10 +472,9 @@ input.rounded-full {
   background: transparent;
 }
 
-/* Rendering performance optimization for large AniList libraries */
+/* Style containment without content-visibility height-faking (which causes scroll jitter on WebKitGTK) */
 .library-card-perf {
-  content-visibility: auto;
-  contain-intrinsic-size: 220px 340px;
+  contain: style;
 }
 
 /* Smooth Skeleton Shimmer & Cover Image Fade-In (GPU-composited opacity only) */

@@ -7,6 +7,10 @@ use anyhow::Result;
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 
+fn default_account_source() -> String {
+    "direct".to_string()
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct TrackerAccount {
@@ -14,6 +18,8 @@ pub struct TrackerAccount {
     pub username: String,
     pub avatar_url: Option<String>,
     pub updated_at: String,
+    #[serde(default = "default_account_source")]
+    pub source: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

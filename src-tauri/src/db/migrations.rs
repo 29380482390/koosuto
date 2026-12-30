@@ -226,6 +226,39 @@ const MIGRATIONS: &[(i64, &str)] = &[(
     r#"
     ALTER TABLE library_entries ADD COLUMN upscale_mode TEXT NOT NULL DEFAULT 'off';
     "#,
+), (
+    10,
+    r#"
+    CREATE TABLE IF NOT EXISTS suwayomi_libraries (
+        scope TEXT PRIMARY KEY,
+        categories_json TEXT NOT NULL,
+        tracker_id INTEGER,
+        connected INTEGER NOT NULL,
+        synced_at TEXT NOT NULL
+    );
+    ALTER TABLE suwayomi_libraries ADD COLUMN anilist_user_id INTEGER;
+    ALTER TABLE suwayomi_libraries ADD COLUMN anilist_username TEXT;
+    ALTER TABLE suwayomi_libraries ADD COLUMN anilist_avatar_url TEXT;
+    ALTER TABLE suwayomi_libraries ADD COLUMN anilist_profile_updated_at TEXT;
+    "#,
+), (
+    11,
+    r#"
+    CREATE TABLE IF NOT EXISTS suwayomi_items (
+        scope TEXT NOT NULL REFERENCES suwayomi_libraries(scope),
+        manga_id INTEGER NOT NULL,
+        entry_id INTEGER NOT NULL REFERENCES library_entries(id) ON DELETE CASCADE,
+        active INTEGER NOT NULL DEFAULT 1,
+        category_ids TEXT NOT NULL,
+        unread INTEGER NOT NULL,
+        record_id INTEGER,
+        anilist_id INTEGER,
+        pending_json TEXT,
+        PRIMARY KEY(scope, manga_id),
+        UNIQUE(scope, entry_id)
+    );
+    ALTER TABLE suwayomi_items ADD COLUMN track_ignored INTEGER NOT NULL DEFAULT 0;
+    "#,
 )];
 
 pub fn run_migrations(conn: &Connection) -> Result<()> {
@@ -384,6 +417,11 @@ fn ensure_schema_integrity(conn: &Connection) -> Result<()> {
     ensure_column(conn, "chapter_history", "last_page_url", "TEXT")?;
     ensure_column(conn, "source_bindings", "server_scope", "TEXT")?;
     ensure_column(conn, "source_bindings", "chapter_index", "TEXT")?;
+    ensure_column(conn, "suwayomi_libraries", "anilist_user_id", "INTEGER")?;
+    ensure_column(conn, "suwayomi_libraries", "anilist_username", "TEXT")?;
+    ensure_column(conn, "suwayomi_libraries", "anilist_avatar_url", "TEXT")?;
+    ensure_column(conn, "suwayomi_libraries", "anilist_profile_updated_at", "TEXT")?;
+    ensure_column(conn, "suwayomi_items", "track_ignored", "INTEGER NOT NULL DEFAULT 0")?;
 
     Ok(())
 }

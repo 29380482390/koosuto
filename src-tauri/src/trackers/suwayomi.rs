@@ -3,14 +3,19 @@ use crate::db::{AppSettings, Database};
 use crate::engine::{resolve_graphql_url, Connection, EngineManager};
 use crate::providers::RemoteChapter;
 use crate::reading::{cache_source, ChapterIndex};
+use crate::trackers::{
+    anilist::{parse_anilist_manga_id, AniListClient},
+    TrackerAccount,
+};
 use anyhow::{ensure, Context, Result};
 use rusqlite::{params, OptionalExtension, Transaction};
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::{collections::HashSet, sync::Arc, time::Duration};
 
 const TIMEOUT: Duration = Duration::from_secs(60);
+const PROFILE_REFRESH_SECS: i64 = 24 * 60 * 60;
 const STATUSES: [&str; 6] = [
     "CURRENT",
     "COMPLETED",
@@ -19,6 +24,18 @@ const STATUSES: [&str; 6] = [
     "PLANNING",
     "REPEATING",
 ];
+
+fn deserialize_opt_i64<'de, D>(deserializer: D) -> std::result::Result<Option<i64>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let val = Option::<Value>::deserialize(deserializer)?;
+    Ok(match val {
+        Some(Value::Number(n)) => n.as_i64(),
+        Some(Value::String(s)) => s.trim().parse::<i64>().ok(),
+        _ => None,
+    })
+}
 
 // Manga, category and tracking record IDs are local to a server and account.
 pub fn scope(cfg: &AppSettings) -> String {
@@ -45,6 +62,24 @@ pub struct Membership {
     pub category_ids: Vec<i64>,
     pub unread: usize,
     pub tracked: bool,
+    #[serde(default)]
+    pub track_ignored: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TrackSearchHit {
+    pub remote_id: String,
+    pub title: String,
+    pub cover_url: Option<String>,
+    pub summary: Option<String>,
+    pub publishing_status: Option<String>,
+    pub publishing_type: Option<String>,
+    pub start_date: Option<String>,
+    pub total_chapters: Option<i32>,
+    pub tracking_url: Option<String>,
+    pub confidence: f64,
+    pub exact_match: bool,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -114,6 +149,8 @@ struct Track {
     id: i64,
     tracker_id: i64,
     remote_id: String,
+    #[serde(default, deserialize_with = "deserialize_opt_i64")]
+    library_id: Option<i64>,
     status: usize,
     score: f64,
     last_chapter_read: f64,
@@ -223,7 +260,236 @@ const LIBRARY: &str = r#"
       }
     }"#;
 
-pub async fn pull(db: &Database, engine: &EngineManager) -> Result<LibraryInfo> {
+/// Return the AniList account linked on the active remote Suwayomi server (if any).
+/// Returns a resolved profile (`viewer_id > 0`) when public metadata was fetched from AniList,
+/// or a placeholder `"AniList (Suwayomi)"` (`viewer_id == 0`) while connected with no public entries yet.
+pub fn linked_anilist_account(db: &Database) -> Result<Option<TrackerAccount>> {
+    let key = scope(&db.get_settings()?);
+    if key.is_empty() {
+        return Ok(None);
+    }
+    db.with_conn(|conn| {
+        let row: Option<(bool, String, Option<i64>, Option<String>, Option<String>, Option<String>)> =
+            conn.query_row(
+                "SELECT connected, synced_at, anilist_user_id, anilist_username, anilist_avatar_url, anilist_profile_updated_at
+                 FROM suwayomi_libraries WHERE scope = ?1",
+                [&key],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?)),
+            )
+            .optional()?;
+        let Some((connected, synced_at, user_id, username, avatar_url, profile_updated_at)) = row else {
+            return Ok(None);
+        };
+        if !connected {
+            return Ok(None);
+        }
+        let Some(name) = username.filter(|s| !s.trim().is_empty()) else {
+            return Ok(Some(TrackerAccount {
+                viewer_id: 0,
+                username: "AniList (Suwayomi)".to_string(),
+                avatar_url: None,
+                updated_at: synced_at,
+                source: "suwayomi".to_string(),
+            }));
+        };
+        Ok(Some(TrackerAccount {
+            viewer_id: user_id.unwrap_or(0),
+            username: name,
+            avatar_url: avatar_url.filter(|s| !s.trim().is_empty()),
+            updated_at: profile_updated_at.unwrap_or(synced_at),
+            source: "suwayomi".to_string(),
+        }))
+    })
+}
+
+pub fn save_linked_anilist_profile(db: &Database, account: &TrackerAccount) -> Result<()> {
+    let key = scope(&db.get_settings()?);
+    ensure!(!key.is_empty(), "Connect to a remote Suwayomi server first.");
+    let now = chrono::Utc::now().to_rfc3339();
+    db.with_conn(|conn| {
+        conn.execute(
+            "UPDATE suwayomi_libraries
+             SET anilist_user_id = ?2,
+                 anilist_username = ?3,
+                 anilist_avatar_url = ?4,
+                 anilist_profile_updated_at = ?5
+             WHERE scope = ?1",
+            params![key, account.viewer_id, account.username, account.avatar_url, now],
+        )?;
+        Ok(())
+    })
+}
+
+fn should_refresh_profile(db: &Database, key: &str) -> Result<bool> {
+    db.with_conn(|conn| {
+        let row: Option<(Option<i64>, Option<String>, Option<String>)> = conn
+            .query_row(
+                "SELECT anilist_user_id, anilist_username, anilist_profile_updated_at
+                 FROM suwayomi_libraries WHERE scope = ?1 AND connected = 1",
+                [key],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .optional()?;
+        let Some((Some(uid), Some(name), Some(ts))) = row else {
+            return Ok(true);
+        };
+        if uid <= 0 || name.trim().is_empty() {
+            return Ok(true);
+        }
+        let Ok(parsed) = chrono::DateTime::parse_from_rfc3339(&ts) else {
+            return Ok(true);
+        };
+        let age = chrono::Utc::now()
+            .signed_duration_since(parsed.with_timezone(&chrono::Utc))
+            .num_seconds();
+        Ok(age >= PROFILE_REFRESH_SECS)
+    })
+}
+
+fn cached_profile_user_id(db: &Database, key: &str) -> Result<Option<i64>> {
+    db.with_conn(|conn| {
+        let id: Option<i64> = conn
+            .query_row(
+                "SELECT anilist_user_id FROM suwayomi_libraries WHERE scope = ?1 AND connected = 1",
+                [key],
+                |r| r.get(0),
+            )
+            .optional()?
+            .flatten();
+        Ok(id.filter(|v| *v > 0))
+    })
+}
+
+async fn fetch_fallback_library_ids(connection: &Connection, tracker_id: i64) -> Vec<i64> {
+    #[derive(Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct TrackLibNode {
+        #[serde(default, deserialize_with = "deserialize_opt_i64")]
+        library_id: Option<i64>,
+    }
+    #[derive(Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct Resp {
+        track_records: Nodes<TrackLibNode>,
+    }
+
+    let query = r#"
+        query ($trackerId: Int!) {
+          trackRecords(condition: { trackerId: $trackerId }, first: 10) {
+            nodes { libraryId }
+          }
+        }"#;
+    let Ok(resp) = connection
+        .graphql::<Resp>(query, json!({ "trackerId": tracker_id }), TIMEOUT)
+        .await
+    else {
+        return Vec::new();
+    };
+    resp.track_records
+        .nodes
+        .into_iter()
+        .filter_map(|n| n.library_id.filter(|id| *id > 0))
+        .collect()
+}
+
+async fn resolve_and_cache_profile(
+    db: &Database,
+    connection: &Connection,
+    key: &str,
+    tracker_id: i64,
+    anilist: &AniListClient,
+    candidate_library_ids: &[i64],
+) {
+    // 1. If we already know the user ID (from earlier detection or public username), refresh directly.
+    if let Ok(Some(uid)) = cached_profile_user_id(db, key) {
+        if let Ok(Some(fresh)) = anilist.fetch_public_user_by_id(uid).await {
+            let _ = save_profile_for_scope(db, key, &fresh);
+            return;
+        }
+    }
+
+    // 2. Otherwise inspect AniList MediaList entry IDs (`libraryId`) from Suwayomi track records.
+    let mut ids: Vec<i64> = Vec::new();
+    let mut seen = HashSet::new();
+    for &id in candidate_library_ids {
+        if id > 0 && seen.insert(id) {
+            ids.push(id);
+            if ids.len() >= 8 {
+                break;
+            }
+        }
+    }
+    if ids.is_empty() {
+        for id in fetch_fallback_library_ids(connection, tracker_id).await {
+            if id > 0 && seen.insert(id) {
+                ids.push(id);
+                if ids.len() >= 8 {
+                    break;
+                }
+            }
+        }
+    }
+
+    for lib_id in ids {
+        match anilist.fetch_user_by_media_list_id(lib_id).await {
+            Ok(Some(profile)) => {
+                let _ = save_profile_for_scope(db, key, &profile);
+                return;
+            }
+            Ok(None) => continue, // Entry may be private or deleted on AniList; try next
+            Err(_) => break,      // Network/rate-limit error; retry on next sync
+        }
+    }
+}
+
+fn save_profile_for_scope(db: &Database, key: &str, account: &TrackerAccount) -> Result<()> {
+    let now = chrono::Utc::now().to_rfc3339();
+    db.with_conn(|conn| {
+        conn.execute(
+            "UPDATE suwayomi_libraries
+             SET anilist_user_id = ?2,
+                 anilist_username = ?3,
+                 anilist_avatar_url = ?4,
+                 anilist_profile_updated_at = ?5
+             WHERE scope = ?1",
+            params![key, account.viewer_id, account.username, account.avatar_url, now],
+        )?;
+        Ok(())
+    })
+}
+
+pub async fn refresh_linked_anilist_profile(
+    db: &Database,
+    engine: &EngineManager,
+    anilist: &AniListClient,
+) -> Result<Option<TrackerAccount>> {
+    let connection = engine.connection().await;
+    let cfg = db.get_settings()?;
+    let key = scope(&cfg);
+    ensure!(
+        !key.is_empty() && connection.matches(&cfg),
+        "Connect to a remote Suwayomi server first."
+    );
+    let tracker_id: Option<i64> = db.with_conn(|conn| {
+        let id: Option<i64> = conn
+            .query_row(
+                "SELECT tracker_id FROM suwayomi_libraries WHERE scope = ?1 AND connected = 1",
+                [&key],
+                |r| r.get(0),
+            )
+            .optional()?
+            .flatten();
+        Ok(id)
+    })?;
+    let Some(tid) = tracker_id else {
+        return Ok(None);
+    };
+    let fallback_ids = fetch_fallback_library_ids(&connection, tid).await;
+    resolve_and_cache_profile(db, &connection, &key, tid, anilist, &fallback_ids).await;
+    linked_anilist_account(db)
+}
+
+pub async fn pull(db: &Database, engine: &EngineManager, anilist: &AniListClient) -> Result<LibraryInfo> {
     let _guard = engine.library_sync.lock().await;
     let connection = engine.connection().await;
     let cfg = db.get_settings()?;
@@ -260,7 +526,7 @@ pub async fn pull(db: &Database, engine: &EngineManager) -> Result<LibraryInfo> 
     let mut seen = HashSet::new();
     let mut expected = None;
     let with_tracks = LIBRARY.replace("#TRACKS",
-        "trackRecords { nodes { id trackerId remoteId status score lastChapterRead totalChapters } }");
+        "trackRecords { nodes { id trackerId remoteId libraryId status score lastChapterRead totalChapters } }");
     loop {
         let query = if tracker.is_some() {
             with_tracks.as_str()
@@ -323,6 +589,22 @@ pub async fn pull(db: &Database, engine: &EngineManager) -> Result<LibraryInfo> 
         tracker.as_ref(),
         &mangas,
     )?;
+
+    // Resolve and cache the linked AniList profile (username, avatar, userId) via public AniList
+    // GraphQL so users already linked on Suwayomi never have to sign in a second time.
+    if let Some(t) = tracker.as_ref().filter(|t| t.is_logged_in && !t.is_token_expired) {
+        if should_refresh_profile(db, &key).unwrap_or(true) {
+            let candidate_ids: Vec<i64> = mangas
+                .iter()
+                .filter_map(|m| m.track_records.as_ref())
+                .flat_map(|r| r.nodes.iter())
+                .filter(|r| r.tracker_id == t.id)
+                .filter_map(|r| r.library_id.filter(|id| *id > 0))
+                .collect();
+            resolve_and_cache_profile(db, &connection, &key, t.id, anilist, &candidate_ids).await;
+        }
+    }
+
     info(db)?.context("Remote server changed during sync.")
 }
 
@@ -344,12 +626,17 @@ fn merge(
     let tracker_id = tracker.map(|t| t.id);
     db.with_conn(|conn| {
         let tx = conn.unchecked_transaction()?;
+        let connected = tracker.is_some_and(|t| t.is_logged_in && !t.is_token_expired);
         tx.execute(
             "INSERT INTO suwayomi_libraries(scope,categories_json,tracker_id,connected,synced_at)
              VALUES (?1,?2,?3,?4,?5) ON CONFLICT(scope) DO UPDATE SET
                categories_json=excluded.categories_json, tracker_id=excluded.tracker_id,
-               connected=excluded.connected, synced_at=excluded.synced_at",
-            params![key,serde_json::to_string(categories)?,tracker_id,tracker.is_some_and(|t| t.is_logged_in && !t.is_token_expired),now],
+               connected=excluded.connected, synced_at=excluded.synced_at,
+               anilist_user_id=CASE WHEN excluded.connected=1 THEN anilist_user_id ELSE NULL END,
+               anilist_username=CASE WHEN excluded.connected=1 THEN anilist_username ELSE NULL END,
+               anilist_avatar_url=CASE WHEN excluded.connected=1 THEN anilist_avatar_url ELSE NULL END,
+               anilist_profile_updated_at=CASE WHEN excluded.connected=1 THEN anilist_profile_updated_at ELSE NULL END",
+            params![key,serde_json::to_string(categories)?,tracker_id,connected,now],
         )?;
         // Only a complete, successful pull can retire missing items. Keep their history
         // and preferences so a later re-add restores the same local entry.
@@ -404,7 +691,8 @@ fn merge(
                     pending_json=CASE WHEN ?8 OR (record_id IS excluded.record_id AND anilist_id IS excluded.anilist_id)
                                       THEN pending_json END,
                     record_id=CASE WHEN ?8 THEN record_id ELSE excluded.record_id END,
-                    anilist_id=CASE WHEN ?8 THEN anilist_id ELSE excluded.anilist_id END",
+                    anilist_id=CASE WHEN ?8 THEN anilist_id ELSE excluded.anilist_id END,
+                    track_ignored=CASE WHEN NOT ?8 AND excluded.record_id IS NOT NULL THEN 0 ELSE track_ignored END",
                 params![key,m.id,entry_id,serde_json::to_string(&ids)?,m.unread_count,record,media,tracker.is_none()],
             )?;
             tx.execute(
@@ -726,6 +1014,517 @@ pub async fn save_page(
     Ok(())
 }
 
+fn strip_bracketed_tags(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut depth_round = 0usize;
+    let mut depth_square = 0usize;
+    for ch in raw.chars() {
+        match ch {
+            '(' => depth_round += 1,
+            ')' => depth_round = depth_round.saturating_sub(1),
+            '[' => depth_square += 1,
+            ']' => depth_square = depth_square.saturating_sub(1),
+            _ if depth_round == 0 && depth_square == 0 => out.push(ch),
+            _ => {}
+        }
+    }
+    let cleaned = out.split_whitespace().collect::<Vec<_>>().join(" ");
+    if cleaned.is_empty() {
+        raw.trim().to_string()
+    } else {
+        cleaned
+    }
+}
+
+fn normalize_for_match(raw: &str) -> String {
+    let stripped = strip_bracketed_tags(raw);
+    let mut out = String::with_capacity(stripped.len());
+    let mut prev_space = true;
+    for ch in stripped.chars() {
+        if ch.is_alphanumeric() {
+            for lc in ch.to_lowercase() {
+                out.push(lc);
+            }
+            prev_space = false;
+        } else if !prev_space {
+            out.push(' ');
+            prev_space = true;
+        }
+    }
+    out.trim().to_string()
+}
+
+pub(crate) fn score_track_title(reference: &str, candidate: &str) -> f64 {
+    let a = normalize_for_match(reference);
+    let b = normalize_for_match(candidate);
+    if a.is_empty() || b.is_empty() {
+        return 0.0;
+    }
+    if a == b {
+        return 1.0;
+    }
+    let a_tokens: HashSet<&str> = a.split_whitespace().collect();
+    let b_tokens: HashSet<&str> = b.split_whitespace().collect();
+    if a_tokens.is_empty() || b_tokens.is_empty() {
+        return 0.0;
+    }
+    let inter = a_tokens.intersection(&b_tokens).count() as f64;
+    if inter == 0.0 {
+        return 0.0;
+    }
+    let union = a_tokens.union(&b_tokens).count() as f64;
+    let dice = (2.0 * inter) / (a_tokens.len() as f64 + b_tokens.len() as f64);
+    let jaccard = inter / union;
+    (0.5 * dice + 0.5 * jaccard).clamp(0.0, 0.99)
+}
+
+async fn resolve_anilist_tracker_id(
+    db: &Database,
+    connection: &Connection,
+    key: &str,
+) -> Result<i64> {
+    let cached: Option<i64> = db.with_conn(|conn| {
+        let row: Option<(Option<i64>, bool)> = conn
+            .query_row(
+                "SELECT tracker_id, connected FROM suwayomi_libraries WHERE scope = ?1",
+                [key],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+        Ok(row.and_then(|(id, connected)| if connected { id } else { None }))
+    })?;
+    if let Some(id) = cached {
+        return Ok(id);
+    }
+
+    let trackers: Trackers = connection
+        .graphql(
+            "{ trackers { nodes { id name isLoggedIn isTokenExpired } } }",
+            json!({}),
+            TIMEOUT,
+        )
+        .await?;
+    let tracker = trackers
+        .trackers
+        .nodes
+        .into_iter()
+        .find(|t| t.name.eq_ignore_ascii_case("AniList"))
+        .context("AniList tracker is not available on this Suwayomi server.")?;
+    ensure!(
+        tracker.is_logged_in && !tracker.is_token_expired,
+        "Sign in to AniList on your Suwayomi server first."
+    );
+    Ok(tracker.id)
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RawTrackSearchItem {
+    remote_id: Value,
+    title: String,
+    #[serde(default)]
+    cover_url: Option<String>,
+    #[serde(default)]
+    summary: Option<String>,
+    #[serde(default)]
+    publishing_status: Option<String>,
+    #[serde(default)]
+    publishing_type: Option<String>,
+    #[serde(default)]
+    start_date: Option<String>,
+    #[serde(default)]
+    total_chapters: Option<i32>,
+    #[serde(default)]
+    tracking_url: Option<String>,
+}
+
+impl RawTrackSearchItem {
+    fn remote_id_string(&self) -> Option<String> {
+        match &self.remote_id {
+            Value::String(s) if !s.trim().is_empty() => Some(s.trim().to_string()),
+            Value::Number(n) => Some(n.to_string()),
+            _ => None,
+        }
+    }
+}
+
+async fn run_suwayomi_tracker_search(
+    connection: &Connection,
+    tracker_id: i64,
+    query: &str,
+) -> Result<Vec<RawTrackSearchItem>> {
+    #[derive(Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct SearchPayload {
+        track_searches: Vec<RawTrackSearchItem>,
+    }
+    #[derive(Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct Resp {
+        search_tracker: SearchPayload,
+    }
+
+    let gql = r#"
+        query SearchTracker($trackerId: Int!, $query: String!) {
+          searchTracker(input: { trackerId: $trackerId, query: $query }) {
+            trackSearches {
+              remoteId
+              title
+              coverUrl
+              summary
+              publishingStatus
+              publishingType
+              startDate
+              totalChapters
+              trackingUrl
+            }
+          }
+        }"#;
+
+    let resp: Resp = connection
+        .graphql(
+            gql,
+            json!({ "trackerId": tracker_id, "query": query }),
+            TIMEOUT,
+        )
+        .await?;
+    Ok(resp.search_tracker.track_searches)
+}
+
+/// Search AniList through the remote Suwayomi server (populating Suwayomi's TrackSearchTable
+/// so `bindTrack` can link the chosen entry immediately). Supports normal titles, alternate
+/// names, and direct AniList URLs / numeric IDs (`https://anilist.co/manga/30002` or `#30002`).
+pub async fn search_anilist_tracker(
+    db: &Database,
+    engine: &EngineManager,
+    anilist: &AniListClient,
+    query: &str,
+    reference_title: Option<&str>,
+) -> Result<Vec<TrackSearchHit>> {
+    let trimmed = query.trim();
+    ensure!(!trimmed.is_empty(), "Enter a manga title or AniList URL to search.");
+    let cfg = db.get_settings()?;
+    let key = scope(&cfg);
+    let connection = engine.connection().await;
+    ensure!(
+        !key.is_empty() && connection.matches(&cfg),
+        "Connect to a remote Suwayomi server first."
+    );
+    let tracker_id = resolve_anilist_tracker_id(db, &connection, &key).await?;
+
+    let mut pinned_remote_id: Option<String> = None;
+    let mut raw_items: Vec<RawTrackSearchItem>;
+
+    if let Some(anilist_id) = parse_anilist_manga_id(trimmed) {
+        let target_id = anilist_id.to_string();
+        pinned_remote_id = Some(target_id.clone());
+        let titles = anilist
+            .fetch_media_titles_by_id(anilist_id)
+            .await?
+            .with_context(|| format!("AniList manga #{anilist_id} was not found."))?;
+        raw_items = run_suwayomi_tracker_search(&connection, tracker_id, &titles.0).await?;
+        let found = raw_items
+            .iter()
+            .any(|item| item.remote_id_string().as_deref() == Some(target_id.as_str()));
+        if !found {
+            if let Some(eng) = titles.1.as_deref().filter(|e| !e.eq_ignore_ascii_case(&titles.0)) {
+                let extra = run_suwayomi_tracker_search(&connection, tracker_id, eng).await?;
+                for item in extra {
+                    if let Some(rid) = item.remote_id_string() {
+                        if !raw_items
+                            .iter()
+                            .any(|existing| existing.remote_id_string().as_deref() == Some(rid.as_str()))
+                        {
+                            raw_items.push(item);
+                        }
+                    }
+                }
+            }
+        }
+    } else {
+        raw_items = run_suwayomi_tracker_search(&connection, tracker_id, trimmed).await?;
+        if raw_items.is_empty() {
+            let cleaned = strip_bracketed_tags(trimmed);
+            if !cleaned.is_empty() && !cleaned.eq_ignore_ascii_case(trimmed) {
+                raw_items = run_suwayomi_tracker_search(&connection, tracker_id, &cleaned).await?;
+            }
+        }
+    }
+
+    let ref_title = reference_title
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(trimmed);
+
+    let mut seen = HashSet::new();
+    let mut hits: Vec<TrackSearchHit> = Vec::new();
+    for item in raw_items {
+        let Some(rid) = item.remote_id_string() else {
+            continue;
+        };
+        if !seen.insert(rid.clone()) {
+            continue;
+        }
+        let is_pinned = pinned_remote_id.as_deref() == Some(rid.as_str());
+        let confidence = if is_pinned {
+            1.0
+        } else {
+            score_track_title(ref_title, &item.title)
+        };
+        hits.push(TrackSearchHit {
+            remote_id: rid,
+            title: item.title,
+            cover_url: item.cover_url.filter(|s| !s.trim().is_empty()),
+            summary: item.summary.filter(|s| !s.trim().is_empty()),
+            publishing_status: item.publishing_status.filter(|s| !s.trim().is_empty()),
+            publishing_type: item.publishing_type.filter(|s| !s.trim().is_empty()),
+            start_date: item.start_date.filter(|s| !s.trim().is_empty()),
+            total_chapters: item.total_chapters.filter(|n| *n > 0),
+            tracking_url: item.tracking_url.filter(|s| !s.trim().is_empty()),
+            confidence,
+            exact_match: is_pinned || confidence >= 0.92,
+        });
+    }
+
+    hits.sort_by(|a, b| {
+        b.exact_match
+            .cmp(&a.exact_match)
+            .then_with(|| b.confidence.total_cmp(&a.confidence))
+    });
+
+    Ok(hits)
+}
+
+/// Bind a remote Suwayomi library entry to an AniList `remote_id` on the Suwayomi server,
+/// immediately sync higher local progress if present, and update Koosuto's SQLite tables.
+pub async fn bind_anilist_track(
+    db: &Database,
+    engine: &EngineManager,
+    anilist: &AniListClient,
+    entry_id: i64,
+    remote_id: &str,
+) -> Result<()> {
+    let _guard = engine.library_sync.lock().await;
+    let remote_id_trimmed = remote_id.trim();
+    let media_id: i64 = remote_id_trimmed
+        .parse()
+        .ok()
+        .filter(|id| *id > 0)
+        .context("Invalid AniList manga ID.")?;
+
+    let cfg = db.get_settings()?;
+    let key = scope(&cfg);
+    let connection = engine.connection().await;
+    ensure!(
+        !key.is_empty() && connection.matches(&cfg),
+        "Connect to a remote Suwayomi server first."
+    );
+    let tracker_id = resolve_anilist_tracker_id(db, &connection, &key).await?;
+
+    let (manga_id, existing_record_id, existing_anilist_id, local_progress, private_mode): (
+        i64,
+        Option<i64>,
+        Option<i64>,
+        i32,
+        bool,
+    ) = db.with_conn(|conn| {
+        conn.query_row(
+            "SELECT s.manga_id, s.record_id, s.anilist_id, e.progress, e.private_mode
+             FROM suwayomi_items s
+             JOIN library_entries e ON e.id = s.entry_id
+             WHERE s.scope = ?1 AND s.entry_id = ?2 AND s.active = 1",
+            params![key, entry_id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get::<_, i32>(4)? != 0)),
+        )
+        .optional()
+        .map_err(Into::into)
+    })?
+    .context("This manga is not linked to the active remote Suwayomi server.")?;
+
+    // If re-matching to a different AniList ID, cleanly unbind the old server record first.
+    if let Some(old_rec) = existing_record_id {
+        if existing_anilist_id != Some(media_id) {
+            let _: Value = connection
+                .graphql(
+                    "mutation ($input: UnbindTrackInput!) { unbindTrack(input: $input) { trackRecord { id } } }",
+                    json!({ "input": { "recordId": old_rec, "deleteRemoteTrack": false } }),
+                    TIMEOUT,
+                )
+                .await?;
+        }
+    }
+
+    #[derive(Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct BindPayload {
+        track_record: Track,
+    }
+    #[derive(Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct BindResp {
+        bind_track: BindPayload,
+    }
+
+    let bind_resp: BindResp = connection
+        .graphql(
+            r#"mutation ($input: BindTrackInput!) {
+                bindTrack(input: $input) {
+                  trackRecord {
+                    id trackerId remoteId libraryId status score lastChapterRead totalChapters
+                  }
+                }
+              }"#,
+            json!({
+                "input": {
+                    "mangaId": manga_id,
+                    "trackerId": tracker_id,
+                    "remoteId": remote_id_trimmed,
+                }
+            }),
+            TIMEOUT,
+        )
+        .await?;
+
+    let rec = bind_resp.bind_track.track_record;
+    let remote_progress = rec.last_chapter_read.max(0.0) as i32;
+    let mut final_progress = remote_progress.max(local_progress);
+    let mut final_status = rec
+        .status
+        .checked_sub(1)
+        .and_then(|i| STATUSES.get(i))
+        .copied()
+        .unwrap_or(if final_progress > 0 { "CURRENT" } else { "PLANNING" });
+
+    // Push higher local progress to AniList through Suwayomi immediately when not private/incognito.
+    if !cfg.incognito_mode && !private_mode && local_progress > remote_progress {
+        let mut update_input = json!({
+            "recordId": rec.id,
+            "lastChapterRead": local_progress,
+        });
+        if cfg.auto_move_planning_to_reading && final_status == "PLANNING" && local_progress >= 1 {
+            update_input["status"] = json!(1); // READING
+            final_status = "CURRENT";
+        }
+        if connection
+            .graphql::<Value>(
+                "mutation ($input: UpdateTrackInput!) { updateTrack(input: $input) { trackRecord { id } } }",
+                json!({ "input": update_input }),
+                TIMEOUT,
+            )
+            .await
+            .is_err()
+        {
+            final_progress = remote_progress;
+        }
+    }
+
+    let total = (rec.total_chapters > 0).then_some(rec.total_chapters);
+    let score = (rec.score > 0.0).then_some(rec.score / 10.0);
+    let now = chrono::Utc::now().to_rfc3339();
+
+    db.with_conn(|conn| {
+        let tx = conn.unchecked_transaction()?;
+        tx.execute(
+            "UPDATE suwayomi_items
+             SET record_id = ?3, anilist_id = ?4, track_ignored = 0, pending_json = NULL
+             WHERE scope = ?1 AND entry_id = ?2",
+            params![key, entry_id, rec.id, media_id],
+        )?;
+        tx.execute(
+            "UPDATE library_entries
+             SET local_only = 0,
+                 status = ?2,
+                 progress = MAX(progress, ?3),
+                 total_chapters = COALESCE(?4, total_chapters),
+                 score = COALESCE(?5, score),
+                 local_updated_at = ?6
+             WHERE id = ?1",
+            params![entry_id, final_status, final_progress, total, score, now],
+        )?;
+        tx.commit()?;
+        Ok(())
+    })?;
+
+    // If we didn't have the linked AniList profile cached yet, resolve it right away from this new record.
+    if let Some(lib_id) = rec.library_id.filter(|id| *id > 0) {
+        if cached_profile_user_id(db, &key).ok().flatten().is_none() {
+            if let Ok(Some(profile)) = anilist.fetch_user_by_media_list_id(lib_id).await {
+                let _ = save_profile_for_scope(db, &key, &profile);
+            }
+        }
+    }
+
+    Ok(())
+}
+
+/// Unbind an AniList track record on the remote Suwayomi server (keeps the AniList list entry intact).
+pub async fn unbind_anilist_track(
+    db: &Database,
+    engine: &EngineManager,
+    entry_id: i64,
+) -> Result<()> {
+    let _guard = engine.library_sync.lock().await;
+    let cfg = db.get_settings()?;
+    let key = scope(&cfg);
+    let connection = engine.connection().await;
+    ensure!(
+        !key.is_empty() && connection.matches(&cfg),
+        "Connect to a remote Suwayomi server first."
+    );
+
+    let record_id: Option<i64> = db.with_conn(|conn| {
+        conn.query_row(
+            "SELECT record_id FROM suwayomi_items WHERE scope = ?1 AND entry_id = ?2 AND active = 1",
+            params![key, entry_id],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(Into::into)
+    })?
+    .flatten();
+
+    if let Some(rec_id) = record_id {
+        let _: Value = connection
+            .graphql(
+                "mutation ($input: UnbindTrackInput!) { unbindTrack(input: $input) { trackRecord { id } } }",
+                json!({ "input": { "recordId": rec_id, "deleteRemoteTrack": false } }),
+                TIMEOUT,
+            )
+            .await?;
+    }
+
+    db.with_conn(|conn| {
+        let tx = conn.unchecked_transaction()?;
+        tx.execute(
+            "UPDATE suwayomi_items SET record_id = NULL, anilist_id = NULL, pending_json = NULL
+             WHERE scope = ?1 AND entry_id = ?2",
+            params![key, entry_id],
+        )?;
+        tx.execute(
+            "UPDATE library_entries SET local_only = 1
+             WHERE id = ?1 AND suwayomi_only = 1 AND anilist_id IS NULL",
+            params![entry_id],
+        )?;
+        tx.commit()?;
+        Ok(())
+    })?;
+
+    Ok(())
+}
+
+/// Mark or unmark an untracked Suwayomi entry as "Not on AniList / Skip" so bulk Retrack ignores it.
+pub fn set_track_ignored(db: &Database, entry_id: i64, ignored: bool) -> Result<()> {
+    let key = scope(&db.get_settings()?);
+    ensure!(!key.is_empty(), "Connect to a remote Suwayomi server first.");
+    db.with_conn(|conn| {
+        conn.execute(
+            "UPDATE suwayomi_items SET track_ignored = ?3 WHERE scope = ?1 AND entry_id = ?2",
+            params![key, entry_id, i32::from(ignored)],
+        )?;
+        Ok(())
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -909,14 +1708,15 @@ mod tests {
                 write_response(&mut stream, "200 OK", &[], reply.to_string().as_bytes()).await;
             }
         });
-        let report = pull(&db, &engine).await?;
+        let anilist_client = AniListClient::new();
+        let report = pull(&db, &engine, &anilist_client).await?;
         assert_eq!(
             (report.total, report.tracked, report.connected),
             (2, 0, false)
         );
         assert_eq!(report.categories[0].id, 0);
         assert_eq!(report.categories.len(), 2);
-        assert!(pull(&db, &engine).await.is_err());
+        assert!(pull(&db, &engine, &anilist_client).await.is_err());
         server.await?;
         let entries = list_library_entries(&db)?;
         assert_eq!(entries.len(), 2);
@@ -1011,6 +1811,215 @@ mod tests {
         db.save_settings(&cfg)?;
         save_page(&db, &engine, id, &source, "42", 19, true).await?;
         server.await?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn pull_resolves_and_caches_linked_anilist_profile_without_double_login() -> Result<()> {
+        let suwayomi_listener = TcpListener::bind("127.0.0.1:0").await?;
+        let anilist_listener = TcpListener::bind("127.0.0.1:0").await?;
+        let (db, _, engine) = fixture(&format!("http://{}", suwayomi_listener.local_addr()?));
+        let anilist_client =
+            AniListClient::with_graphql_url(format!("http://{}", anilist_listener.local_addr()?));
+
+        let suwayomi_srv = tokio::spawn(async move {
+            for step in 0..3 {
+                let (mut stream, _) = suwayomi_listener.accept().await.unwrap();
+                let (_, _, _body) = read_request(&mut stream).await;
+                let reply = match step {
+                    0 => json!({"data":{"categories":{"nodes":[
+                        {"id":0,"order":0,"name":"Default","isDefaultCategory":true}
+                    ]}}}),
+                    1 => json!({"data":{"trackers":{"nodes":[
+                        {"id":2,"name":"AniList","isLoggedIn":true,"isTokenExpired":false}
+                    ]}}}),
+                    _ => {
+                        let mut m = manga(1);
+                        m["trackRecords"]["nodes"][1]["libraryId"] = json!("987654");
+                        json!({"data":{"mangas":{"totalCount":1,"nodes":[m]}}})
+                    }
+                };
+                write_response(&mut stream, "200 OK", &[], reply.to_string().as_bytes()).await;
+            }
+        });
+
+        let anilist_srv = tokio::spawn(async move {
+            let (mut stream, _) = anilist_listener.accept().await.unwrap();
+            let (_, _, body) = read_request(&mut stream).await;
+            let doc: Value = serde_json::from_slice(&body).unwrap();
+            assert_eq!(doc["variables"]["id"], 987654);
+            let reply = json!({
+                "data": {
+                    "MediaList": {
+                        "user": {
+                            "id": 12345,
+                            "name": "RemoteReader",
+                            "avatar": {
+                                "large": "https://s4.anilist.co/avatar/large/12345.png",
+                                "medium": "https://s4.anilist.co/avatar/medium/12345.png"
+                            }
+                        }
+                    }
+                }
+            });
+            write_response(&mut stream, "200 OK", &[], reply.to_string().as_bytes()).await;
+        });
+
+        let report = pull(&db, &engine, &anilist_client).await?;
+        assert!(report.connected);
+        suwayomi_srv.await?;
+        anilist_srv.await?;
+
+        // No direct AniList login was performed, yet linked account is resolved with avatar!
+        assert!(get_account(&db)?.is_none());
+        let linked = linked_anilist_account(&db)?.expect("linked AniList profile");
+        assert_eq!(linked.viewer_id, 12345);
+        assert_eq!(linked.username, "RemoteReader");
+        assert_eq!(
+            linked.avatar_url.as_deref(),
+            Some("https://s4.anilist.co/avatar/large/12345.png")
+        );
+        assert_eq!(linked.source, "suwayomi");
+        Ok(())
+    }
+
+    #[test]
+    fn title_scoring_prevents_spinoff_false_positives_and_matches_editions() {
+        assert_eq!(score_track_title("Solo Leveling", "Solo Leveling"), 1.0);
+        assert_eq!(
+            score_track_title("Solo Leveling (Official)", "Solo Leveling"),
+            1.0
+        );
+        assert_eq!(
+            score_track_title("Berserk [Colored]", "Berserk"),
+            1.0
+        );
+        assert!(
+            score_track_title("Berserk", "Berserk: The Flame Dragon Knight") < 0.5,
+            "spin-offs must not be marked high confidence"
+        );
+        assert!(
+            score_track_title("Chainsaw Man", "Jujutsu Kaisen") == 0.0
+        );
+    }
+
+    #[tokio::test]
+    async fn search_bind_unbind_and_ignore_suwayomi_anilist_track() -> Result<()> {
+        let suwayomi_listener = TcpListener::bind("127.0.0.1:0").await?;
+        let anilist_listener = TcpListener::bind("127.0.0.1:0").await?;
+        let (db, cfg, engine) = fixture(&format!("http://{}", suwayomi_listener.local_addr()?));
+        let connection = engine.connection().await;
+        let anilist_client =
+            AniListClient::with_graphql_url(format!("http://{}", anilist_listener.local_addr()?));
+
+        // Seed an untracked Suwayomi manga with 5 chapters read locally
+        let mut m = manga(1);
+        m["trackRecords"] = json!({"nodes": []});
+        m["latestReadChapter"] = json!({"chapterNumber": 5.0});
+        let rows = [serde_json::from_value(m)?];
+        merge(&db, &cfg, &connection, &[], Some(&anilist()), &rows)?;
+
+        let entry = list_library_entries(&db)?.remove(0);
+        assert!(entry.local_only);
+        assert!(!entry.suwayomi.as_ref().unwrap().tracked);
+        assert!(!entry.suwayomi.as_ref().unwrap().track_ignored);
+
+        // Failsafe: mark ignored ("Not on AniList") and un-ignore
+        set_track_ignored(&db, entry.id, true)?;
+        assert!(list_library_entries(&db)?[0].suwayomi.as_ref().unwrap().track_ignored);
+        set_track_ignored(&db, entry.id, false)?;
+        assert!(!list_library_entries(&db)?[0].suwayomi.as_ref().unwrap().track_ignored);
+
+        let suwayomi_srv = tokio::spawn(async move {
+            for step in 0..4 {
+                let (mut stream, _) = suwayomi_listener.accept().await.unwrap();
+                let (_, _, body) = read_request(&mut stream).await;
+                let doc: Value = serde_json::from_slice(&body).unwrap();
+                let reply = match step {
+                    0 => {
+                        // searchTracker via pasted AniList URL (resolved title "Berserk")
+                        assert_eq!(doc["variables"]["trackerId"], 2);
+                        assert_eq!(doc["variables"]["query"], "Berserk");
+                        json!({"data":{"searchTracker":{"trackSearches":[
+                            {"remoteId":"30002","title":"Berserk","totalChapters":380,"publishingType":"MANGA"},
+                            {"remoteId":"99999","title":"Berserk: Flame Dragon","totalChapters":10,"publishingType":"NOVEL"}
+                        ]}}})
+                    }
+                    1 => {
+                        // bindTrack
+                        assert_eq!(doc["variables"]["input"]["mangaId"], 1);
+                        assert_eq!(doc["variables"]["input"]["trackerId"], 2);
+                        assert_eq!(doc["variables"]["input"]["remoteId"], "30002");
+                        json!({"data":{"bindTrack":{"trackRecord":{
+                            "id":77,"trackerId":2,"remoteId":"30002","libraryId":"555001",
+                            "status":5,"score":0.0,"lastChapterRead":0.0,"totalChapters":380
+                        }}}})
+                    }
+                    2 => {
+                        // Immediate progress sync since local progress (5) > remote (0)
+                        assert_eq!(doc["variables"]["input"]["recordId"], 77);
+                        assert_eq!(doc["variables"]["input"]["lastChapterRead"], 5);
+                        assert_eq!(doc["variables"]["input"]["status"], 1);
+                        json!({"data":{"updateTrack":{"trackRecord":{"id":77}}}})
+                    }
+                    _ => {
+                        // unbindTrack
+                        assert_eq!(doc["variables"]["input"]["recordId"], 77);
+                        assert_eq!(doc["variables"]["input"]["deleteRemoteTrack"], false);
+                        json!({"data":{"unbindTrack":{"trackRecord":{"id":77}}}})
+                    }
+                };
+                write_response(&mut stream, "200 OK", &[], reply.to_string().as_bytes()).await;
+            }
+        });
+
+        let anilist_srv = tokio::spawn(async move {
+            for step in 0..2 {
+                let (mut stream, _) = anilist_listener.accept().await.unwrap();
+                let (_, _, body) = read_request(&mut stream).await;
+                let doc: Value = serde_json::from_slice(&body).unwrap();
+                let reply = if step == 0 {
+                    assert_eq!(doc["variables"]["id"], 30002);
+                    json!({"data":{"Media":{"title":{"romaji":"Berserk","english":"Berserk","native":"ベルセルク"}}}})
+                } else {
+                    assert_eq!(doc["variables"]["id"], 555001);
+                    json!({"data":{"MediaList":{"user":{"id":99,"name":"GutsFan","avatar":{"large":"https://cdn/guts.png","medium":null}}}}})
+                };
+                write_response(&mut stream, "200 OK", &[], reply.to_string().as_bytes()).await;
+            }
+        });
+
+        // Search by pasted AniList URL (different-name failsafe)
+        let hits = search_anilist_tracker(
+            &db,
+            &engine,
+            &anilist_client,
+            "https://anilist.co/manga/30002/Berserk/",
+            Some("Edition"),
+        )
+        .await?;
+        assert_eq!(hits.len(), 2);
+        assert_eq!(hits[0].remote_id, "30002");
+        assert!(hits[0].exact_match);
+
+        // Bind track -> pushes progress 5 & moves to CURRENT, caches AniList profile
+        bind_anilist_track(&db, &engine, &anilist_client, entry.id, "30002").await?;
+        let after_bind = list_library_entries(&db)?.remove(0);
+        assert!(!after_bind.local_only);
+        assert_eq!(after_bind.anilist_id, Some(30002));
+        assert_eq!(after_bind.progress, 5);
+        assert_eq!(after_bind.status, "CURRENT");
+        assert!(after_bind.suwayomi.as_ref().unwrap().tracked);
+        assert_eq!(linked_anilist_account(&db)?.unwrap().username, "GutsFan");
+
+        // Unbind track -> reverts to untracked local_only
+        unbind_anilist_track(&db, &engine, entry.id).await?;
+        let after_unbind = list_library_entries(&db)?.remove(0);
+        assert!(after_unbind.local_only);
+        assert!(!after_unbind.suwayomi.as_ref().unwrap().tracked);
+
+        suwayomi_srv.await?;
+        anilist_srv.await?;
         Ok(())
     }
 }
