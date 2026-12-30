@@ -1106,6 +1106,9 @@ export const api = {
     invoke<void>("record_reading_heartbeat", { activeSeconds, pagesTurned }),
   sendDesktopNotification: (title: string, body: string) =>
     invoke<void>("send_desktop_notification", { title, body }),
+  prefetchMediaUrls: (urls: string[]) =>
+    invoke<void>("prefetch_media_urls", { urls }),
+  trimProcessMemory: () => invoke<void>("trim_process_memory"),
   matchLocalSeriesToAnilist: (params: {
     localPath: string;
     seriesTitle: string;

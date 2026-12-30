@@ -333,6 +333,8 @@ pub fn run() {
             commands::read_cover_bytes,
             commands::record_reading_heartbeat,
             commands::send_desktop_notification,
+            commands::prefetch_media_urls,
+            commands::trim_process_memory,
             commands::match_local_series_to_anilist,
         ])
         .build(tauri::generate_context!())

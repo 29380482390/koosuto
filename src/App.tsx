@@ -1262,6 +1262,7 @@ export function App() {
                 continueItems={continueItems}
                 account={account}
                 settings={settings}
+                suspended={Boolean(readerSession)}
                 extHealth={extHealth}
                 pendingSyncs={appInfo?.db.pendingSyncs ?? 0}
                 updatesByEntry={updatesByEntry}
