@@ -1,30 +1,26 @@
 import { useState } from "react";
 import {
-  CheckCircle2,
-  ExternalLink,
-  KeyRound,
-  Loader2,
   ArrowRight,
   ArrowLeft,
   Shield,
   Sparkles,
-  Copy,
-  Check,
 } from "lucide-react";
 import {
-  api,
   type AppInfo,
   type AppSettings,
   type BootstrapProgress,
   type EngineStatus,
+  type SuwayomiLibrary,
   type TrackerAccount,
 } from "@/api/commands";
+import { AniListAccountCard } from "@/components/AniListAccountCard";
 import { ExtensionsManager } from "@/features/extensions/ExtensionsManager";
 
 interface SetupWizardProps {
   appInfo: AppInfo | null;
   settings: AppSettings;
   account: TrackerAccount | null;
+  serverLibrary?: SuwayomiLibrary | null;
   engine: EngineStatus | null;
   progress: BootstrapProgress | null;
   onAccountChange: (acct: TrackerAccount | null) => void;
@@ -38,6 +34,7 @@ export function SetupWizard({
   appInfo,
   settings,
   account,
+  serverLibrary,
   engine,
   progress,
   onAccountChange,
@@ -47,66 +44,6 @@ export function SetupWizard({
   onComplete,
 }: SetupWizardProps) {
   const [step, setStep] = useState<1 | 2 | 3>(1);
-  const [clientId, setClientId] = useState(settings.anilistClientId);
-  const [pastedToken, setPastedToken] = useState("");
-  const [busy, setBusy] = useState(false);
-  const [importedCount, setImportedCount] = useState<number | null>(null);
-  const [error, setError] = useState<string | null>(null);
-  const [copiedKey, setCopiedKey] = useState<string | null>(null);
-
-  const copyText = async (key: string, text: string) => {
-    try {
-      await navigator.clipboard.writeText(text);
-      setCopiedKey(key);
-      window.setTimeout(() => setCopiedKey(null), 1800);
-    } catch {
-      // ignore
-    }
-  };
-
-  const redirectUri =
-    appInfo?.anilistRedirectUri ?? "http://127.0.0.1:45781/callback";
-  const pinRedirectUri =
-    appInfo?.anilistPinRedirectUri ?? "https://anilist.co/api/v2/oauth/pin";
-
-  const importAfterLogin = async (acct: TrackerAccount) => {
-    onAccountChange(acct);
-    try {
-      const count = await api.anilistPullLibrary();
-      setImportedCount(count);
-    } catch (err) {
-      setError(`Signed in as ${acct.username}, but library pull failed: ${err}`);
-    }
-  };
-
-  const handleBrowserOAuth = async (pinMode: boolean) => {
-    setBusy(true);
-    setError(null);
-    try {
-      const acct = await api.anilistStartOauth(clientId, pinMode);
-      if (acct) {
-        await importAfterLogin(acct);
-      }
-    } catch (err) {
-      setError(String(err));
-    } finally {
-      setBusy(false);
-    }
-  };
-
-  const handleTokenLogin = async () => {
-    setBusy(true);
-    setError(null);
-    try {
-      const acct = await api.anilistLoginWithToken(pastedToken);
-      setPastedToken("");
-      await importAfterLogin(acct);
-    } catch (err) {
-      setError(String(err));
-    } finally {
-      setBusy(false);
-    }
-  };
 
   return (
     <div className="max-w-3xl mx-auto py-4 space-y-5">
@@ -149,169 +86,26 @@ export function SetupWizard({
         ))}
       </div>
 
-      {error && (
-        <div className="rounded-md border border-danger/40 bg-danger/10 p-3 text-xs text-danger">
-          {error}
-        </div>
-      )}
-
       {/* Step 1: AniList Authentication */}
       {step === 1 && (
         <div className="rounded-lg border border-border bg-surface p-5 space-y-4">
           <div className="space-y-1">
             <h2 className="text-base font-semibold">Connect AniList (optional)</h2>
             <p className="text-xs text-muted">
-              Using a remote Suwayomi server? Choose “Skip for now” and connect under
-              Settings → Engine &amp; Storage. Your library, categories and any existing
-              AniList tracking will load from the server. A direct AniList login also
-              imports your custom lists.
+              Using a remote Suwayomi server that already has AniList linked? Choose
+              “Skip for now” and connect your server under Settings → Engine &amp; Storage
+              — your library, tracking, and AniList profile will appear automatically
+              without logging in twice.
             </p>
           </div>
 
-          {account ? (
-            <div className="flex items-center justify-between gap-3 rounded-md border border-success/40 bg-success/10 p-3.5">
-              <div className="flex items-center gap-3">
-                {account.avatarUrl && (
-                  <img
-                    src={account.avatarUrl}
-                    alt=""
-                    className="h-10 w-10 rounded-full object-cover"
-                  />
-                )}
-                <div>
-                  <div className="text-sm font-semibold flex items-center gap-1.5">
-                    <CheckCircle2 className="h-4 w-4 text-success" />
-                    Connected as {account.username}
-                  </div>
-                  <div className="text-xs text-muted">
-                    {importedCount !== null
-                      ? `Imported ${importedCount} manga entries into local SQLite library.`
-                      : "Ready to sync manga lists."}
-                  </div>
-                </div>
-              </div>
-              <button
-                onClick={async () => {
-                  await api.anilistLogout();
-                  onAccountChange(null);
-                  setImportedCount(null);
-                }}
-                className="text-xs text-muted hover:text-danger underline cursor-pointer"
-              >
-                Disconnect
-              </button>
-            </div>
-          ) : (
-            <div className="space-y-4">
-              {/* Option A: Browser OAuth via localhost callback or PIN */}
-              <div className="rounded-md border border-border bg-window p-3.5 space-y-3">
-                <div className="text-xs font-semibold">
-                  Option A — Browser OAuth2 (Recommended)
-                </div>
-                <div className="text-[11px] text-muted leading-relaxed space-y-2">
-                  <div>
-                    1. Create a free Client ID at{" "}
-                    <button
-                      type="button"
-                      onClick={() =>
-                        api.openExternalUrl(
-                          "https://anilist.co/settings/developer"
-                        )
-                      }
-                      className="inline-flex items-center gap-1 text-accent font-medium underline hover:opacity-85 cursor-pointer"
-                    >
-                      anilist.co/settings/developer
-                      <ExternalLink className="h-3 w-3" />
-                    </button>
-                  </div>
-                  <div className="flex flex-wrap items-center gap-1.5">
-                    <span>2. Set Redirect URL to</span>
-                    <button
-                      type="button"
-                      onClick={() => copyText("localhost", redirectUri)}
-                      className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-surface border border-border text-fg font-mono hover:border-accent cursor-pointer"
-                      title="Click to copy localhost callback URL"
-                    >
-                      {redirectUri}
-                      {copiedKey === "localhost" ? (
-                        <Check className="h-3 w-3 text-success" />
-                      ) : (
-                        <Copy className="h-3 w-3 text-muted" />
-                      )}
-                    </button>
-                    <span>(1-click sign-in) or</span>
-                    <button
-                      type="button"
-                      onClick={() => copyText("pin", pinRedirectUri)}
-                      className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-surface border border-border text-fg font-mono hover:border-accent cursor-pointer"
-                      title="Click to copy official AniList PIN Redirect URL"
-                    >
-                      {pinRedirectUri}
-                      {copiedKey === "pin" ? (
-                        <Check className="h-3 w-3 text-success" />
-                      ) : (
-                        <Copy className="h-3 w-3 text-muted" />
-                      )}
-                    </button>
-                    <span>(PIN page).</span>
-                  </div>
-                </div>
-
-                <div className="flex flex-wrap gap-2">
-                  <input
-                    type="text"
-                    value={clientId}
-                    onChange={(e) => setClientId(e.target.value)}
-                    placeholder="AniList Client ID (e.g. 12345)"
-                    className="flex-1 min-w-[180px] rounded-md border border-border bg-surface px-3 py-1.5 text-sm text-fg focus:outline-none focus:border-accent"
-                  />
-                  <button
-                    onClick={() => handleBrowserOAuth(false)}
-                    disabled={busy || !clientId.trim()}
-                    className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-md bg-accent text-accent-fg text-xs font-medium cursor-pointer disabled:opacity-50"
-                  >
-                    {busy ? (
-                      <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                    ) : (
-                      <ExternalLink className="h-3.5 w-3.5" />
-                    )}
-                    Sign in via Localhost Callback
-                  </button>
-                  <button
-                    onClick={() => handleBrowserOAuth(true)}
-                    disabled={busy || !clientId.trim()}
-                    className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-md border border-border bg-surface text-xs font-medium cursor-pointer disabled:opacity-50"
-                  >
-                    Open PIN Page
-                  </button>
-                </div>
-              </div>
-
-              {/* Option B: Paste Token from AniList PIN Flow */}
-              <div className="rounded-md border border-border bg-window p-3.5 space-y-2.5">
-                <div className="text-xs font-semibold flex items-center gap-1.5">
-                  <KeyRound className="h-3.5 w-3.5 text-accent" />
-                  Option B — Paste AniList Access Token (from PIN flow)
-                </div>
-                <div className="flex gap-2">
-                  <input
-                    type="password"
-                    value={pastedToken}
-                    onChange={(e) => setPastedToken(e.target.value)}
-                    placeholder="Paste token copied from anilist.co/api/v2/oauth/pin..."
-                    className="flex-1 rounded-md border border-border bg-surface px-3 py-1.5 text-sm text-fg focus:outline-none focus:border-accent"
-                  />
-                  <button
-                    onClick={handleTokenLogin}
-                    disabled={busy || !pastedToken.trim()}
-                    className="px-3 py-1.5 rounded-md bg-accent text-accent-fg text-xs font-medium cursor-pointer disabled:opacity-50"
-                  >
-                    Verify &amp; Import
-                  </button>
-                </div>
-              </div>
-            </div>
-          )}
+          <AniListAccountCard
+            appInfo={appInfo}
+            settings={settings}
+            account={account}
+            serverLibrary={serverLibrary}
+            onAccountChange={onAccountChange}
+          />
 
           <div className="flex justify-end pt-2">
             <button

@@ -56,6 +56,7 @@ export function CoverImage({
         alt={alt}
         loading={eager ? "eager" : "lazy"}
         decoding="async"
+        draggable={false}
         onLoad={() => setLoaded(true)}
         onError={() => setFailed(true)}
         className={`cover-fade h-full w-full object-cover ${

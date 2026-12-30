@@ -44,6 +44,7 @@ import {
   CloudCog,
   AlertTriangle,
   Wand2,
+  User,
 } from "lucide-react";
 import {
   api,
@@ -73,6 +74,7 @@ import { useSmoothScroll } from "@/hooks/useSmoothScroll";
 import { WindowControls } from "@/components/WindowControls";
 import { ThemeStudioPreview } from "@/components/ThemeStudioPreview";
 import { BulkMigrateCard } from "@/components/BulkMigrateCard";
+import { AniListAccountCard } from "@/components/AniListAccountCard";
 import { LAYOUT_PRESETS, READER_PRESETS, pickEntryTitle } from "@/presets";
 import {
   DEFAULT_READER_KEYBINDS,
@@ -1066,18 +1068,31 @@ export function App() {
 
           {account && (
             <button
-              onClick={() => setShowWizard(true)}
+              onClick={() => {
+                setSettingsSection("sync");
+                navigateTab("settings");
+              }}
               className="pill-btn hidden sm:inline-flex items-center gap-2 h-9 px-2.5 bg-window/75 text-xs cursor-pointer"
-              title={`AniList: ${account.username}`}
+              title={
+                account.source === "suwayomi"
+                  ? account.viewerId > 0
+                    ? `AniList: ${account.username} (via Suwayomi)`
+                    : "AniList linked via Suwayomi"
+                  : `AniList: ${account.username}`
+              }
             >
-              {account.avatarUrl && (
+              {account.avatarUrl ? (
                 <img
                   src={account.avatarUrl}
-                  alt=""
+                  alt={account.username}
                   className="h-5 w-5 rounded-full object-cover shrink-0"
                 />
+              ) : (
+                <span className="h-5 w-5 rounded-full bg-surface border border-border flex items-center justify-center shrink-0">
+                  <User className="h-3 w-3 text-accent" />
+                </span>
               )}
-              <span className="hidden min-[1340px]:inline max-w-[96px] truncate text-xs font-medium">
+              <span className="hidden min-[1340px]:inline max-w-[110px] truncate text-xs font-medium">
                 {account.username}
               </span>
             </button>
@@ -1200,7 +1215,7 @@ export function App() {
 
         <div
           key={showWizard ? "wizard" : tab}
-          className="animate-view-enter flex-1 overflow-y-auto px-5 py-6 md:px-8 md:py-7"
+          className="animate-view-enter app-scroll-area flex-1 overflow-y-auto px-5 py-6 md:px-8 md:py-7"
         >
           <Suspense
             fallback={
@@ -1215,6 +1230,7 @@ export function App() {
               appInfo={appInfo}
               settings={settings}
               account={account}
+              serverLibrary={serverLibrary}
               engine={engine}
               progress={progress}
               onAccountChange={(acct) => {
@@ -2630,6 +2646,24 @@ export function App() {
                             when a bound extension fails 3+ times)
                           </span>
                         </label>
+                      </div>
+
+                      {/* AniList Account */}
+                      <div className="border-t border-border pt-4 space-y-2.5">
+                        <div className="flex items-center gap-2 font-semibold text-sm">
+                          <User className="h-4 w-4 text-accent" />
+                          AniList Account
+                        </div>
+                        <AniListAccountCard
+                          appInfo={appInfo}
+                          settings={settings}
+                          account={account}
+                          serverLibrary={serverLibrary}
+                          onAccountChange={(acct) => {
+                            setAccount(acct);
+                            refreshLibraryAndInfo().catch(() => {});
+                          }}
+                        />
                       </div>
 
                       {/* Secondary Trackers (MyAnimeList & MangaUpdates) */}
@@ -4318,7 +4352,8 @@ export function App() {
           return selected ? (
             <MangaDetailModal
               entry={selected}
-              directAniList={!!account}
+              directAniList={!!account && account.source !== "suwayomi"}
+              suwayomiAnilistConnected={remoteConfigured && !!serverLibrary?.connected}
               allEntries={library}
               initialMode={selectedEntryInitialMode}
               originRect={selectedOriginRect}
@@ -4399,7 +4434,7 @@ export function App() {
         onSyncAnilist={() => {
           const sync = async () => {
             if (remoteConfigured) await syncServer(true);
-            if (account || !remoteConfigured) {
+            if ((account && account.source !== "suwayomi") || !remoteConfigured) {
               await api.anilistPullLibrary();
               await refreshLibraryAndInfo();
             }

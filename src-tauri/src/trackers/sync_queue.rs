@@ -45,6 +45,7 @@ pub fn get_account(db: &Database) -> Result<Option<TrackerAccount>> {
                         username: r.get(1)?,
                         avatar_url: r.get(2)?,
                         updated_at: r.get(3)?,
+                        source: "direct".to_string(),
                     })
                 },
             )
@@ -219,7 +220,7 @@ pub fn list_library_entries(db: &Database) -> Result<Vec<LibraryEntry>> {
                 e.reader_mode_override, e.scanlator_preference, e.anilist_updated_at, e.local_updated_at,
                 b.provider_type, b.source_id, b.source_name, b.manga_id, b.manga_url, b.manga_title, b.bound_at,
                 e.pinned, e.custom_cover_url, s.category_ids, s.unread, s.record_id IS NOT NULL,
-                e.upscale_mode
+                e.upscale_mode, COALESCE(s.track_ignored, 0)
             FROM library_entries e
             LEFT JOIN source_bindings b ON b.library_entry_id = e.id
                 AND (b.server_scope IS NULL OR b.server_scope=?1)
@@ -285,6 +286,7 @@ pub fn list_library_entries(db: &Database) -> Result<Vec<LibraryEntry>> {
                         category_ids: serde_json::from_str(&ids).unwrap_or_default(),
                         unread: r.get(30)?,
                         tracked: r.get(31)?,
+                        track_ignored: r.get::<_, i32>(33).unwrap_or(0) != 0,
                     }),
                     None => None,
                 },
@@ -726,6 +728,7 @@ mod tests {
                 username: "tester".into(),
                 avatar_url: None,
                 updated_at: "2026-01-01T00:00:00Z".into(),
+                source: "direct".into(),
             })
         }
         async fn fetch_manga_lists(&self, _t: &str, _u: i64) -> Result<Vec<TrackerMediaEntry>> {
@@ -772,6 +775,7 @@ mod tests {
             username: "tester".into(),
             avatar_url: None,
             updated_at: "2026-01-01T00:00:00Z".into(),
+            source: "direct".into(),
         };
         save_account(&db, "tok", &acct).unwrap();
 

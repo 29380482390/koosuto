@@ -25,8 +25,8 @@ use crate::providers::{PagedMangaList, RemoteManga, SourceInfo, SourceProvider};
 use crate::reading::{self, ChapterIndex};
 use crate::theme::{resolve_theme_from_settings, ThemeTokens};
 use crate::trackers::anilist::{
-    await_localhost_oauth_token, AniListClient, AniListMangaStats, AniListMediaDetails,
-    ANILIST_OAUTH_REDIRECT_URI, ANILIST_PIN_REDIRECT_URI,
+    extract_access_token, AniListClient, AniListMangaStats, AniListMediaDetails,
+    LocalOAuthSession, ANILIST_OAUTH_REDIRECT_URI,
 };
 use crate::trackers::{suwayomi, sync_queue};
 use crate::trackers::{
@@ -50,6 +50,7 @@ pub struct AppState {
     pub flaresolverr: FlareSolverrClient,
     pub flare_manager: FlareSolverrManager,
     pub anilist: AniListClient,
+    pub oauth_cancel: std::sync::Mutex<Option<tokio::sync::oneshot::Sender<()>>>,
     pub discord_rpc: DiscordRpcManager,
     pub upscaler: UpscalerManager,
 }
@@ -64,7 +65,6 @@ pub struct AppInfo {
     pub paths: AppPaths,
     pub db: DbHealth,
     pub anilist_redirect_uri: String,
-    pub anilist_pin_redirect_uri: String,
 }
 
 #[tauri::command]
@@ -78,7 +78,6 @@ pub fn get_app_info(state: State<'_, AppState>) -> Result<AppInfo, String> {
         paths: state.paths.clone(),
         db,
         anilist_redirect_uri: ANILIST_OAUTH_REDIRECT_URI.to_string(),
-        anilist_pin_redirect_uri: ANILIST_PIN_REDIRECT_URI.to_string(),
     })
 }
 
@@ -403,7 +402,10 @@ pub fn open_path_in_explorer(app: AppHandle, path: String) -> Result<(), String>
 
 #[tauri::command]
 pub fn get_anilist_account(state: State<'_, AppState>) -> Result<Option<TrackerAccount>, String> {
-    sync_queue::get_account(&state.db).map_err(|e| e.to_string())
+    if let Some(direct) = sync_queue::get_account(&state.db).map_err(|e| e.to_string())? {
+        return Ok(Some(direct));
+    }
+    suwayomi::linked_anilist_account(&state.db).map_err(|e| e.to_string())
 }
 
 #[tauri::command]
@@ -412,16 +414,14 @@ pub async fn anilist_login_with_token(
     state: State<'_, AppState>,
     token: String,
 ) -> Result<TrackerAccount, String> {
-    let trimmed = token.trim();
-    if trimmed.is_empty() {
-        return Err("Access token cannot be empty.".to_string());
-    }
+    let extracted = extract_access_token(&token)
+        .ok_or_else(|| "Paste a valid AniList access token or OAuth callback URL.".to_string())?;
     let account = state
         .anilist
-        .fetch_viewer(trimmed)
+        .fetch_viewer(&extracted)
         .await
         .map_err(|e| e.to_string())?;
-    sync_queue::save_account(&state.db, trimmed, &account).map_err(|e| e.to_string())?;
+    sync_queue::save_account(&state.db, &extracted, &account).map_err(|e| e.to_string())?;
     let _ = app.emit("anilist://authenticated", account.clone());
     Ok(account)
 }
@@ -430,41 +430,54 @@ pub async fn anilist_login_with_token(
 pub async fn anilist_start_oauth(
     app: AppHandle,
     state: State<'_, AppState>,
-    client_id: String,
-    pin_mode: bool,
-) -> Result<Option<TrackerAccount>, String> {
-    let id = client_id.trim();
-    if id.is_empty() {
-        return Err("Enter your AniList OAuth Client ID first (from anilist.co/settings/developer).".to_string());
+    client_id: Option<String>,
+) -> Result<TrackerAccount, String> {
+    // Cancel any previous in-flight OAuth listener so re-clicking Sign In never conflicts.
+    if let Ok(mut guard) = state.oauth_cancel.lock() {
+        if let Some(prev) = guard.take() {
+            let _ = prev.send(());
+        }
     }
 
-    // Persist client ID for future re-logins
-    if let Ok(mut cfg) = state.db.get_settings() {
-        cfg.anilist_client_id = id.to_string();
-        let _ = state.db.save_settings(&cfg);
+    let custom_id = client_id.as_deref().map(str::trim).unwrap_or("");
+    let (auth_url, session) = if custom_id.is_empty() {
+        LocalOAuthSession::bind_suwayomi()
+            .await
+            .map_err(|e| e.to_string())?
+    } else {
+        if let Ok(mut cfg) = state.db.get_settings() {
+            cfg.anilist_client_id = custom_id.to_string();
+            let _ = state.db.save_settings(&cfg);
+        }
+        LocalOAuthSession::bind_custom(custom_id)
+            .await
+            .map_err(|e| e.to_string())?
+    };
+
+    let (cancel_tx, cancel_rx) = tokio::sync::oneshot::channel();
+    if let Ok(mut guard) = state.oauth_cancel.lock() {
+        *guard = Some(cancel_tx);
     }
 
-    let auth_url = AniListClient::build_implicit_oauth_url(id);
+    let token_fut = tokio::spawn(session.await_token(cancel_rx));
 
-    if pin_mode {
-        app.opener()
-            .open_url(&auth_url, None::<&str>)
-            .map_err(|e| format!("Failed to open browser: {e}"))?;
-        return Ok(None);
+    if let Err(e) = app.opener().open_url(&auth_url, None::<&str>) {
+        if let Ok(mut guard) = state.oauth_cancel.lock() {
+            if let Some(tx) = guard.take() {
+                let _ = tx.send(());
+            }
+        }
+        return Err(format!("Failed to open browser: {e}"));
     }
-
-    // Start localhost listener BEFORE opening the system browser
-    let token_fut = tokio::spawn(await_localhost_oauth_token());
-    tokio::time::sleep(std::time::Duration::from_millis(80)).await;
-
-    app.opener()
-        .open_url(&auth_url, None::<&str>)
-        .map_err(|e| format!("Failed to open browser: {e}"))?;
 
     let token = token_fut
         .await
         .map_err(|e| format!("OAuth listener panicked: {e}"))?
         .map_err(|e| e.to_string())?;
+
+    if let Ok(mut guard) = state.oauth_cancel.lock() {
+        let _ = guard.take();
+    }
 
     let account = state
         .anilist
@@ -473,7 +486,16 @@ pub async fn anilist_start_oauth(
         .map_err(|e| e.to_string())?;
     sync_queue::save_account(&state.db, &token, &account).map_err(|e| e.to_string())?;
     let _ = app.emit("anilist://authenticated", account.clone());
-    Ok(Some(account))
+    Ok(account)
+}
+
+#[tauri::command]
+pub fn anilist_cancel_oauth(state: State<'_, AppState>) {
+    if let Ok(mut guard) = state.oauth_cancel.lock() {
+        if let Some(tx) = guard.take() {
+            let _ = tx.send(());
+        }
+    }
 }
 
 #[tauri::command]
@@ -499,7 +521,79 @@ pub async fn sync_suwayomi_library(state: State<'_, AppState>, retry: bool) -> R
     if retry {
         let _ = suwayomi::retry_pending(&state.db, &state.engine).await;
     }
-    suwayomi::pull(&state.db, &state.engine).await.map_err(|e| e.to_string())
+    suwayomi::pull(&state.db, &state.engine, &state.anilist)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub async fn suwayomi_refresh_anilist_profile(
+    state: State<'_, AppState>,
+) -> Result<Option<TrackerAccount>, String> {
+    suwayomi::refresh_linked_anilist_profile(&state.db, &state.engine, &state.anilist)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub async fn suwayomi_set_anilist_username(
+    state: State<'_, AppState>,
+    username: String,
+) -> Result<TrackerAccount, String> {
+    let account = state
+        .anilist
+        .fetch_public_user_by_name(&username)
+        .await
+        .map_err(|e| e.to_string())?;
+    suwayomi::save_linked_anilist_profile(&state.db, &account).map_err(|e| e.to_string())?;
+    Ok(account)
+}
+
+#[tauri::command]
+pub async fn suwayomi_search_anilist_tracker(
+    state: State<'_, AppState>,
+    query: String,
+    reference_title: Option<String>,
+) -> Result<Vec<suwayomi::TrackSearchHit>, String> {
+    suwayomi::search_anilist_tracker(
+        &state.db,
+        &state.engine,
+        &state.anilist,
+        &query,
+        reference_title.as_deref(),
+    )
+    .await
+    .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub async fn suwayomi_bind_anilist_track(
+    state: State<'_, AppState>,
+    entry_id: i64,
+    remote_id: String,
+) -> Result<(), String> {
+    suwayomi::bind_anilist_track(&state.db, &state.engine, &state.anilist, entry_id, &remote_id)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub async fn suwayomi_unbind_anilist_track(
+    state: State<'_, AppState>,
+    entry_id: i64,
+) -> Result<(), String> {
+    suwayomi::unbind_anilist_track(&state.db, &state.engine, entry_id)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub fn suwayomi_set_track_ignored(
+    state: State<'_, AppState>,
+    entry_id: i64,
+    ignored: bool,
+) -> Result<(), String> {
+    suwayomi::set_track_ignored(&state.db, entry_id, ignored).map_err(|e| e.to_string())
 }
 
 #[tauri::command]
@@ -2031,6 +2125,34 @@ pub async fn get_anilist_manga_stats(
         })
         .map_err(|e| e.to_string())?;
 
+    let direct_creds: Option<(String, String)> = state
+        .db
+        .with_conn(|conn| {
+            conn.query_row(
+                "SELECT access_token, COALESCE(username, '') FROM anilist_account WHERE id = 1",
+                [],
+                |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
+            )
+            .optional()
+            .map_err(Into::into)
+        })
+        .unwrap_or(None)
+        .filter(|(t, _)| !t.trim().is_empty());
+
+    let suwayomi_linked = if direct_creds.is_none() {
+        suwayomi::linked_anilist_account(&state.db)
+            .ok()
+            .flatten()
+            .filter(|a| a.viewer_id > 0)
+    } else {
+        None
+    };
+
+    let active_username: Option<&str> = direct_creds
+        .as_ref()
+        .map(|(_, u)| u.as_str())
+        .or_else(|| suwayomi_linked.as_ref().map(|a| a.username.as_str()));
+
     let cached: Option<AniListMangaStats> = state
         .db
         .with_conn(|conn| {
@@ -2043,7 +2165,11 @@ pub async fn get_anilist_manga_stats(
                 .optional()?;
             Ok(raw.and_then(|s| serde_json::from_str::<AniListMangaStats>(&s).ok()))
         })
-        .unwrap_or(None);
+        .unwrap_or(None)
+        .filter(|c| match active_username {
+            Some(u) if !u.is_empty() => c.username.eq_ignore_ascii_case(u),
+            _ => false,
+        });
 
     let want_refresh = force_refresh.unwrap_or(false) || cached.is_none();
     if !want_refresh {
@@ -2053,27 +2179,27 @@ pub async fn get_anilist_manga_stats(
         });
     }
 
-    let token_opt: Option<String> = state
-        .db
-        .with_conn(|conn| {
-            let tok: Option<String> = conn
-                .query_row(
-                    "SELECT access_token FROM anilist_account WHERE id = 1",
-                    [],
-                    |r| r.get(0),
-                )
-                .optional()?;
-            Ok(tok)
-        })
-        .unwrap_or(None);
-    let Some(token) = token_opt.filter(|t| !t.trim().is_empty()) else {
+    let fetched = if let Some((token, _)) = direct_creds {
+        Some(state.anilist.fetch_manga_statistics(&token).await)
+    } else if let Some(linked) = suwayomi_linked {
+        Some(
+            state
+                .anilist
+                .fetch_manga_statistics_by_user_id(linked.viewer_id)
+                .await,
+        )
+    } else {
+        None
+    };
+
+    let Some(res) = fetched else {
         return Ok(StatsDashboardPayload {
             anilist: None,
             local,
         });
     };
 
-    match state.anilist.fetch_manga_statistics(&token).await {
+    match res {
         Ok(fresh) => {
             if let Ok(json) = serde_json::to_string(&fresh) {
                 let now = chrono::Utc::now().to_rfc3339();

@@ -1,19 +1,57 @@
 import { useEffect } from "react";
 
+interface ScrollState {
+  target: number;
+  current: number;
+  lastApplied: number;
+  raf: number;
+  lastTs: number;
+}
+
+const SCROLL_KEYS = new Set([
+  "ArrowUp",
+  "ArrowDown",
+  "PageUp",
+  "PageDown",
+  "Home",
+  "End",
+  " ",
+]);
+
 /**
  * Lightweight frame-rate independent (60Hz..180Hz) inertia wheel smooth-scrolling
- * across all vertically scrollable app views. Automatically skips pinch-zoom, horizontal scroll,
- * trackpad fine-grain gestures, reduced-motion, and `[data-native-scroll]` containers.
+ * for discrete mouse wheels across vertically scrollable app views.
+ *
+ * Strictly defers to native OS scrolling for touchscreens, trackpads/touchpads,
+ * pinch-zoom, horizontal scroll, scrollbar drags, keyboard scroll, reduced-motion,
+ * and `[data-native-scroll]` containers.
  */
 export function useSmoothScroll(enabled: boolean) {
   useEffect(() => {
     if (!enabled) return;
     if (window.matchMedia("(prefers-reduced-motion: reduce)").matches) return;
 
-    const states = new WeakMap<
-      HTMLElement,
-      { target: number; current: number; raf: number; lastTs: number }
-    >();
+    const states = new Map<HTMLElement, ScrollState>();
+    let isTouching = false;
+    let lastTouchTs = -Infinity;
+    let lastTrackpadTs = -Infinity;
+    let lastWheelTs = -Infinity;
+    let lastAbsDeltaY = 0;
+
+    const stopElement = (el: HTMLElement) => {
+      const st = states.get(el);
+      if (st) {
+        if (st.raf) cancelAnimationFrame(st.raf);
+        states.delete(el);
+      }
+    };
+
+    const stopAll = () => {
+      for (const st of states.values()) {
+        if (st.raf) cancelAnimationFrame(st.raf);
+      }
+      states.clear();
+    };
 
     const findScrollable = (start: EventTarget | null): HTMLElement | null => {
       let node = start instanceof HTMLElement ? start : null;
@@ -32,13 +70,83 @@ export function useSmoothScroll(enabled: boolean) {
       return null;
     };
 
+    const onTouchStart = () => {
+      isTouching = true;
+      lastTouchTs = performance.now();
+      stopAll();
+    };
+
+    const onTouchMove = () => {
+      isTouching = true;
+      lastTouchTs = performance.now();
+      stopAll();
+    };
+
+    const onTouchEnd = () => {
+      isTouching = false;
+      lastTouchTs = performance.now();
+    };
+
+    const onPointerDown = (e: PointerEvent) => {
+      if (e.pointerType === "touch" || e.pointerType === "pen") {
+        isTouching = true;
+        lastTouchTs = performance.now();
+      }
+      // Cancels in-flight wheel animation if the user grabs a scrollbar or taps mid-scroll
+      stopAll();
+    };
+
+    const onPointerUp = (e: PointerEvent) => {
+      if (e.pointerType === "touch" || e.pointerType === "pen") {
+        isTouching = false;
+        lastTouchTs = performance.now();
+      }
+    };
+
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (SCROLL_KEYS.has(e.key)) {
+        stopAll();
+      }
+    };
+
     const onWheel = (e: WheelEvent) => {
-      if (e.ctrlKey || e.metaKey || e.shiftKey || Math.abs(e.deltaY) < 0.5) {
+      if (e.ctrlKey || e.metaKey || e.shiftKey) {
         return;
       }
-      // Trackpads emit many tiny pixel deltas (< 28px); let OS kinetic trackpad scrolling handle those natively!
-      if (e.deltaMode === 0 && Math.abs(e.deltaY) < 24) {
+
+      const now = performance.now();
+
+      // Never intercept wheel/scroll events synthesized during or shortly after a touch gesture
+      if (isTouching || now - lastTouchTs < 1500) {
+        stopAll();
         return;
+      }
+
+      const absY = Math.abs(e.deltaY);
+      const absX = Math.abs(e.deltaX);
+      if (absY < 0.5) return;
+
+      // Distinguish discrete mouse wheels from touchpads / precision scroll devices:
+      // Touchpads emit DOM_DELTA_PIXEL (0) events with small deltas, non-zero deltaX,
+      // or rapid continuous bursts whose velocity changes frame-to-frame.
+      if (e.deltaMode === 0) {
+        const dtWheel = now - lastWheelTs;
+        const varyingRapidBurst =
+          dtWheel < 32 && lastAbsDeltaY > 0 && Math.abs(absY - lastAbsDeltaY) > 1.5;
+        const looksLikeTrackpad =
+          absX > 0 || absY < 45 || varyingRapidBurst;
+
+        lastWheelTs = now;
+        lastAbsDeltaY = absY;
+
+        if (looksLikeTrackpad || now - lastTrackpadTs < 700) {
+          lastTrackpadTs = now;
+          stopAll();
+          return;
+        }
+      } else {
+        lastWheelTs = now;
+        lastAbsDeltaY = absY;
       }
 
       const el = findScrollable(e.target);
@@ -57,46 +165,59 @@ export function useSmoothScroll(enabled: boolean) {
       // Allow boundary handoff if already at top/bottom edge
       const atTop = el.scrollTop <= 0 && deltaPx < 0;
       const atBottom = el.scrollTop >= maxScroll - 1 && deltaPx > 0;
-      if (atTop || atBottom) return;
+      if (atTop || atBottom) {
+        stopElement(el);
+        return;
+      }
 
       e.preventDefault();
 
       let st = states.get(el);
-      if (!st) {
+      if (!st || !st.raf || Math.abs(el.scrollTop - st.lastApplied) > 2) {
+        if (st?.raf) cancelAnimationFrame(st.raf);
         st = {
           target: el.scrollTop,
           current: el.scrollTop,
+          lastApplied: el.scrollTop,
           raf: 0,
-          lastTs: performance.now(),
+          lastTs: now,
         };
         states.set(el, st);
-      }
-
-      // If user dragged scrollbar externally, re-sync current & target
-      if (Math.abs(el.scrollTop - st.current) > 40) {
-        st.current = el.scrollTop;
-        st.target = el.scrollTop;
       }
 
       st.target = Math.max(0, Math.min(maxScroll, st.target + deltaPx));
 
       if (!st.raf) {
-        st.lastTs = performance.now();
-        const step = (now: number) => {
+        st.lastTs = now;
+        const step = (ts: number) => {
           const cur = states.get(el);
           if (!cur) return;
-          const dt = Math.min(0.05, Math.max(0.001, (now - cur.lastTs) / 1000));
-          cur.lastTs = now;
 
-          // Exponential smoothing: buttery on 60Hz, 120Hz, 144Hz, and 180Hz identically
+          // Yield immediately if native scrolling (touch, trackpad, scrollbar, script) moved scrollTop
+          if (Math.abs(el.scrollTop - cur.lastApplied) > 2) {
+            cur.raf = 0;
+            states.delete(el);
+            return;
+          }
+
+          const dt = Math.min(0.05, Math.max(0.001, (ts - cur.lastTs) / 1000));
+          cur.lastTs = ts;
+
+          const liveMax = Math.max(0, el.scrollHeight - el.clientHeight);
+          cur.target = Math.max(0, Math.min(liveMax, cur.target));
+
+          // Exponential smoothing: identical feel across 60Hz, 120Hz, 144Hz, and 180Hz
           const alpha = 1 - Math.exp(-15 * dt);
           cur.current += (cur.target - cur.current) * alpha;
           el.scrollTop = cur.current;
+          cur.lastApplied = el.scrollTop;
 
           if (Math.abs(cur.target - cur.current) < 0.6) {
             el.scrollTop = cur.target;
             cur.current = cur.target;
+            cur.lastApplied = el.scrollTop;
             cur.raf = 0;
+            states.delete(el);
             return;
           }
           cur.raf = requestAnimationFrame(step);
@@ -106,8 +227,25 @@ export function useSmoothScroll(enabled: boolean) {
     };
 
     window.addEventListener("wheel", onWheel, { passive: false });
+    window.addEventListener("touchstart", onTouchStart, { passive: true });
+    window.addEventListener("touchmove", onTouchMove, { passive: true });
+    window.addEventListener("touchend", onTouchEnd, { passive: true });
+    window.addEventListener("touchcancel", onTouchEnd, { passive: true });
+    window.addEventListener("pointerdown", onPointerDown, { passive: true });
+    window.addEventListener("pointerup", onPointerUp, { passive: true });
+    window.addEventListener("pointercancel", onPointerUp, { passive: true });
+    window.addEventListener("keydown", onKeyDown, { passive: true });
     return () => {
+      stopAll();
       window.removeEventListener("wheel", onWheel);
+      window.removeEventListener("touchstart", onTouchStart);
+      window.removeEventListener("touchmove", onTouchMove);
+      window.removeEventListener("touchend", onTouchEnd);
+      window.removeEventListener("touchcancel", onTouchEnd);
+      window.removeEventListener("pointerdown", onPointerDown);
+      window.removeEventListener("pointerup", onPointerUp);
+      window.removeEventListener("pointercancel", onPointerUp);
+      window.removeEventListener("keydown", onKeyDown);
     };
   }, [enabled]);
 }

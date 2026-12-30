@@ -316,7 +316,9 @@ export function ActivityStatsDrawer({
             ))}
           </div>
 
-          {activeTab === "stats" && account && (
+          {activeTab === "stats" &&
+            account &&
+            (account.source !== "suwayomi" || account.viewerId > 0) && (
             <button
               onClick={() => loadAll(true)}
               disabled={refreshingStats}

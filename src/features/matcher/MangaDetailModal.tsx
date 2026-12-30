@@ -64,12 +64,14 @@ import {
 import { pickEntryTitle } from "@/presets";
 import { ThemedSelect } from "@/components/ThemedSelect";
 import { CoverImage } from "@/components/CoverImage";
+import { RetrackUntrackedModal } from "@/components/RetrackUntrackedModal";
 import { predictReleaseCadence } from "@/utils/cadence";
 import { extractCoverPalette, type CoverPalette } from "@/utils/coverPalette";
 
 interface MangaDetailModalProps {
   entry: LibraryEntry;
   directAniList: boolean;
+  suwayomiAnilistConnected?: boolean;
   allEntries?: LibraryEntry[];
   initialMode?: "chapters" | "matcher";
   originRect?: DOMRect | null;
@@ -102,6 +104,7 @@ function formatRelativeDate(epochMs: number | null): string {
 export function MangaDetailModal({
   entry,
   directAniList,
+  suwayomiAnilistConnected = false,
   allEntries = [],
   initialMode,
   originRect = null,
@@ -116,6 +119,8 @@ export function MangaDetailModal({
   const [mode, setMode] = useState<"matcher" | "chapters" | "related" | "cover">(
     initialMode ?? (entry.binding ? "chapters" : "matcher")
   );
+  const [showRetrackModal, setShowRetrackModal] = useState(false);
+  const [unbindingTrack, setUnbindingTrack] = useState(false);
   // Shared-Element Cover Morph (Grid Card -> Modal Poster)
   const posterRef = useRef<HTMLButtonElement | null>(null);
   const [morphHidden, setMorphHidden] = useState(Boolean(originRect && entry.coverUrl));
@@ -2341,6 +2346,81 @@ export function MangaDetailModal({
                   </div>
                 </div>
               )}
+              {/* Suwayomi AniList Tracking Link Controls */}
+              {entry.suwayomi && suwayomiAnilistConnected && (
+                <div className="pt-2 border-t border-border/70 space-y-2">
+                  {entry.suwayomi.tracked ? (
+                    <div className="flex items-center justify-between gap-1.5">
+                      <button
+                        type="button"
+                        onClick={() => setShowRetrackModal(true)}
+                        className="inline-flex items-center gap-1 px-2 py-1 rounded-md border border-border bg-window text-[11px] text-muted hover:text-fg hover:border-accent cursor-pointer"
+                      >
+                        <Link2 className="h-3 w-3 text-accent" />
+                        Change Match
+                      </button>
+                      <button
+                        type="button"
+                        disabled={unbindingTrack}
+                        onClick={async () => {
+                          setUnbindingTrack(true);
+                          try {
+                            await api.suwayomiUnbindAnilistTrack(entry.id);
+                            await onLibraryChanged();
+                            showTempNotice("Unlinked AniList tracking on Suwayomi");
+                          } catch (err) {
+                            showTempNotice(`Unlink failed: ${err}`);
+                          } finally {
+                            setUnbindingTrack(false);
+                          }
+                        }}
+                        className="text-[11px] text-muted hover:text-danger underline cursor-pointer disabled:opacity-45"
+                      >
+                        {unbindingTrack ? "Unlinking…" : "Unlink"}
+                      </button>
+                    </div>
+                  ) : (
+                    <div className="space-y-1.5">
+                      <div className="text-[11px] text-muted">
+                        {entry.suwayomi.trackIgnored
+                          ? "Marked as not on AniList (skipped during Retrack)."
+                          : "Not linked to AniList on Suwayomi — progress stays on server only."}
+                      </div>
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        <button
+                          type="button"
+                          onClick={() => setShowRetrackModal(true)}
+                          className="flex-1 inline-flex items-center justify-center gap-1.5 px-2.5 py-1.5 rounded-lg bg-accent text-accent-fg text-[11px] font-semibold cursor-pointer hover:opacity-92"
+                        >
+                          <Link2 className="h-3 w-3" />
+                          Track on AniList
+                        </button>
+                        <button
+                          type="button"
+                          onClick={async () => {
+                            const nextIgnored = !entry.suwayomi?.trackIgnored;
+                            await api.suwayomiSetTrackIgnored(entry.id, nextIgnored);
+                            await onLibraryChanged();
+                            showTempNotice(
+                              nextIgnored
+                                ? "Marked as not on AniList"
+                                : "Restored to Retrack queue"
+                            );
+                          }}
+                          className="px-2 py-1.5 rounded-lg border border-border bg-window text-[11px] text-muted hover:text-fg cursor-pointer"
+                          title={
+                            entry.suwayomi.trackIgnored
+                              ? "Include this manga in Retrack scans again"
+                              : "Skip this manga during Retrack (not on AniList)"
+                          }
+                        >
+                          {entry.suwayomi.trackIgnored ? "Un-skip" : "Not on AniList"}
+                        </button>
+                      </div>
+                    </div>
+                  )}
+                </div>
+              )}
             </div>
 
             {/* Per-Manga Reader Mode Override */}
@@ -2646,6 +2726,18 @@ export function MangaDetailModal({
           </aside>
         </div>
       </div>
+
+      <RetrackUntrackedModal
+        open={showRetrackModal}
+        entries={[entry]}
+        focusEntry={entry}
+        titleLanguage={titleLanguage}
+        onClose={() => setShowRetrackModal(false)}
+        onUpdated={async () => {
+          await onLibraryChanged();
+          showTempNotice("Updated AniList tracking on Suwayomi");
+        }}
+      />
 
       {/* Shared-Element Cover Morph Floating Portal Clone */}
       {morphClone &&
