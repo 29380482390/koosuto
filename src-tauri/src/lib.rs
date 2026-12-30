@@ -160,8 +160,29 @@ pub fn run() {
             let bg_flare_manager = state_ref.flare_manager.clone();
             tauri::async_runtime::spawn(async move {
                 if let Ok(cfg) = bg_db.get_settings() {
-                    // Start/reuse FlareSolverr first so Suwayomi receives its effective URL.
-                    let flare_status = bg_flare_manager.ensure_started(&cfg).await;
+                    if cfg.engine_mode == "remote" {
+                        // Remote servers own their proxy and extension configuration.
+                        // Check remote health first and inspect FlareSolverr read-only so
+                        // packaged FlareSolverr stays disabled whenever the remote server has it active
+                        // (and never starts prematurely while disconnected).
+                        let st = bg_engine.health_check(&handle).await;
+                        if st.is_ok() {
+                            let remote_flare = bg_suwayomi
+                                .get_remote_flaresolverr_status()
+                                .await
+                                .ok()
+                                .flatten()
+                                .map(|r| (r.enabled, r.url));
+                            let flare_status = bg_flare_manager
+                                .sync_with_remote(&cfg, remote_flare)
+                                .await;
+                            let _ = handle.emit("flaresolverr://status", &flare_status);
+                        }
+                        return;
+                    }
+
+                    // Local sidecar mode: start/reuse FlareSolverr first so Suwayomi receives its effective URL.
+                    let flare_status = bg_flare_manager.sync_with_remote(&cfg, None).await;
                     let _ = handle.emit("flaresolverr://status", &flare_status);
                     let effective_cfg = flare_status.effective_settings(&cfg);
 
@@ -181,9 +202,6 @@ pub fn run() {
                                 .apply_flaresolverr_settings(&effective_cfg)
                                 .await;
                         }
-                    } else if cfg.engine_mode == "remote" {
-                        // Remote servers own their proxy and extension configuration.
-                        let _ = bg_engine.health_check(&handle).await;
                     }
                 }
             });

@@ -21,7 +21,7 @@ const DEFAULT_LOCAL_PORT: u16 = 8191;
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct FlareSolverrRuntimeStatus {
-    /// "disabled" | "stopped" | "starting" | "running" | "missing" | "error"
+    /// "disabled" | "stopped" | "starting" | "running" | "remote" | "missing" | "error"
     pub state: String,
     /// Effective URL Koosuto uses (bundled fallback port when applicable).
     pub url: String,
@@ -29,6 +29,11 @@ pub struct FlareSolverrRuntimeStatus {
     pub configured_url: String,
     /// True when Koosuto spawned and manages the bundled FlareSolverr process.
     pub managed: bool,
+    /// True when FlareSolverr is active on the connected remote Suwayomi server
+    /// (packaged local FlareSolverr is automatically disabled in this state).
+    pub remote_active: bool,
+    /// Read-only FlareSolverr URL reported by the remote Suwayomi server (if readable).
+    pub remote_url: Option<String>,
     pub bundled_available: bool,
     pub binary_path: String,
     pub version: Option<String>,
@@ -37,10 +42,13 @@ pub struct FlareSolverrRuntimeStatus {
 
 impl FlareSolverrRuntimeStatus {
     /// Clone settings with `flaresolverr_url` pointed at the effective runtime URL
-    /// (for example a bundled fallback port) when the sidecar is running.
+    /// (for example a bundled fallback port) when the sidecar is running, or with local
+    /// FlareSolverr disabled when active in the remote Suwayomi environment.
     pub fn effective_settings(&self, settings: &AppSettings) -> AppSettings {
         let mut next = settings.clone();
-        if self.state == "running" || self.state == "starting" {
+        if self.remote_active || self.state == "remote" {
+            next.flaresolverr_enabled = false;
+        } else if self.state == "running" || self.state == "starting" {
             next.flaresolverr_url = self.url.clone();
         }
         next
@@ -52,6 +60,8 @@ struct SidecarInner {
     managed_url: Option<String>,
     requested_url: Option<String>,
     active_url: Option<String>,
+    remote_active: bool,
+    remote_url: Option<String>,
     state: String,
     version: Option<String>,
     last_error: Option<String>,
@@ -99,6 +109,8 @@ impl FlareSolverrManager {
                 managed_url: None,
                 requested_url: None,
                 active_url: None,
+                remote_active: false,
+                remote_url: None,
                 state: "stopped".to_string(),
                 version: None,
                 last_error: None,
@@ -137,12 +149,104 @@ impl FlareSolverrManager {
         self.build_status(&inner, settings)
     }
 
+    /// Clear cached remote FlareSolverr detection (for example on remote sign-out).
+    pub async fn clear_remote_status(&self) {
+        let mut inner = self.inner.lock().await;
+        inner.remote_active = false;
+        inner.remote_url = None;
+        if inner.state == "remote" {
+            inner.state = "stopped".to_string();
+        }
+    }
+
+    /// Synchronize local/packaged FlareSolverr with the active engine mode and optional
+    /// read-only remote Suwayomi FlareSolverr status (`Some((enabled, url))`).
+    ///
+    /// When connected to a remote Suwayomi server that has FlareSolverr active, the packaged
+    /// local FlareSolverr is ALWAYS stopped and disabled so the two never conflict.
+    pub async fn sync_with_remote(
+        &self,
+        settings: &AppSettings,
+        remote: Option<(bool, Option<String>)>,
+    ) -> FlareSolverrRuntimeStatus {
+        if settings.engine_mode == "remote" {
+            if let Some((true, remote_url)) = remote {
+                let _start_guard = self.start_lock.lock().await;
+                self.stop_child().await;
+                let configured_url = normalize_base_url(&settings.flaresolverr_url);
+                let timeout_secs = settings.flaresolverr_timeout_secs.clamp(5, 300) as u64;
+                self.client
+                    .update_config(FlareSolverrConfig {
+                        enabled: false,
+                        url: configured_url,
+                        timeout_secs,
+                    })
+                    .await;
+                let mut inner = self.inner.lock().await;
+                inner.remote_active = true;
+                inner.remote_url = remote_url;
+                inner.state = "remote".to_string();
+                inner.active_url = None;
+                inner.version = None;
+                inner.last_error = None;
+                return self.build_status(&inner, settings);
+            }
+            // Remote server does not have FlareSolverr active (or status could not be read).
+            // Clear remote override while keeping local/packaged FlareSolverr strictly isolated.
+            {
+                let mut inner = self.inner.lock().await;
+                inner.remote_active = false;
+                inner.remote_url = None;
+                if inner.state == "remote" {
+                    inner.state = "stopped".to_string();
+                }
+            }
+        } else {
+            let mut inner = self.inner.lock().await;
+            inner.remote_active = false;
+            inner.remote_url = None;
+            if inner.state == "remote" {
+                inner.state = "stopped".to_string();
+            }
+        }
+
+        self.ensure_started(settings).await
+    }
+
     /// Ensure FlareSolverr is available for the current settings, starting the bundled copy
     /// when needed. Safe to call repeatedly; concurrent callers are serialized.
     pub async fn ensure_started(&self, settings: &AppSettings) -> FlareSolverrRuntimeStatus {
         let _start_guard = self.start_lock.lock().await;
         let configured_url = normalize_base_url(&settings.flaresolverr_url);
         let timeout_secs = settings.flaresolverr_timeout_secs.clamp(5, 300) as u64;
+
+        // If remote Suwayomi already has FlareSolverr active, packaged FlareSolverr stays disabled.
+        if settings.engine_mode == "remote" {
+            let remote_active = self.inner.lock().await.remote_active;
+            if remote_active {
+                self.stop_child().await;
+                self.client
+                    .update_config(FlareSolverrConfig {
+                        enabled: false,
+                        url: configured_url,
+                        timeout_secs,
+                    })
+                    .await;
+                let mut inner = self.inner.lock().await;
+                inner.state = "remote".to_string();
+                inner.active_url = None;
+                inner.version = None;
+                inner.last_error = None;
+                return self.build_status(&inner, settings);
+            }
+        } else {
+            let mut inner = self.inner.lock().await;
+            inner.remote_active = false;
+            inner.remote_url = None;
+            if inner.state == "remote" {
+                inner.state = "stopped".to_string();
+            }
+        }
 
         if !settings.flaresolverr_enabled {
             self.stop_child().await;
@@ -575,9 +679,27 @@ impl FlareSolverrManager {
     ) -> FlareSolverrRuntimeStatus {
         let configured_url = normalize_base_url(&settings.flaresolverr_url);
         let binary = self.paths.flaresolverr_binary();
+        if settings.engine_mode == "remote" && inner.remote_active {
+            return FlareSolverrRuntimeStatus {
+                state: "remote".to_string(),
+                url: inner.remote_url.clone().unwrap_or_default(),
+                configured_url,
+                managed: false,
+                remote_active: true,
+                remote_url: inner.remote_url.clone(),
+                bundled_available: is_executable_file(&binary),
+                binary_path: binary.to_string_lossy().to_string(),
+                version: None,
+                last_error: None,
+            };
+        }
         let enabled = settings.flaresolverr_enabled;
         let state = if enabled {
-            inner.state.clone()
+            if inner.state == "remote" {
+                "stopped".to_string()
+            } else {
+                inner.state.clone()
+            }
         } else {
             "disabled".to_string()
         };
@@ -594,6 +716,8 @@ impl FlareSolverrManager {
             url,
             configured_url,
             managed: inner.child.is_some() && enabled,
+            remote_active: false,
+            remote_url: None,
             bundled_available: is_executable_file(&binary),
             binary_path: binary.to_string_lossy().to_string(),
             version: inner.version.clone(),
@@ -914,6 +1038,41 @@ http.server.HTTPServer((os.environ["HOST"], int(os.environ["PORT"])), Handler).s
             }
             assert!(!alive, "child process should be killed with sidecar process group");
         }
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn disables_packaged_flaresolverr_when_remote_server_has_it_active() {
+        let root = unique_root("remote-active");
+        let paths = test_paths(&root, "flaresolverr-remote");
+        let mut settings = settings_for("http://127.0.0.1:8191".to_string());
+        settings.engine_mode = "remote".to_string();
+        settings.flaresolverr_enabled = true;
+
+        let client = FlareSolverrClient::new(FlareSolverrConfig::from_settings(&settings));
+        let manager = FlareSolverrManager::new(paths, client.clone());
+
+        let status = manager
+            .sync_with_remote(&settings, Some((true, Some("http://flaresolverr:8191".into()))))
+            .await;
+
+        assert_eq!(status.state, "remote");
+        assert!(status.remote_active);
+        assert!(!status.managed);
+        assert_eq!(status.remote_url.as_deref(), Some("http://flaresolverr:8191"));
+        assert!(!client.is_enabled().await, "local FlareSolverr client must be disabled");
+        assert!(
+            !status.effective_settings(&settings).flaresolverr_enabled,
+            "effective runtime settings must disable local FlareSolverr without altering saved prefs"
+        );
+        assert!(settings.flaresolverr_enabled);
+
+        // Subsequent ensure_started calls while remote is active must keep packaged FlareSolverr disabled.
+        let again = manager.ensure_started(&settings).await;
+        assert_eq!(again.state, "remote");
+        assert!(again.remote_active);
+        assert!(!again.managed);
 
         let _ = fs::remove_dir_all(&root);
     }

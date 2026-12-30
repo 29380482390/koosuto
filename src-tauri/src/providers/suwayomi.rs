@@ -27,6 +27,13 @@ pub struct DownloadQueueStatus {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct RemoteFlareSolverrStatus {
+    pub enabled: bool,
+    pub url: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct ExtensionInfo {
     pub pkg_name: String,
     pub name: String,
@@ -135,9 +142,50 @@ impl SuwayomiProvider {
         Ok(resp.set_settings.settings.extension_repos)
     }
 
-    /// Push FlareSolverr Cloudflare bypass settings to a running Suwayomi server live.
-    /// Best-effort: server.conf is also written before engine start so restarts persist it.
+    /// Read-only inspection of the remote Suwayomi server's FlareSolverr configuration.
+    /// Never mutates remote server settings and returns `Ok(None)` in sidecar mode.
+    pub async fn get_remote_flaresolverr_status(&self) -> Result<Option<RemoteFlareSolverrStatus>> {
+        if self.engine.status().await.mode != "remote" {
+            return Ok(None);
+        }
+
+        #[derive(Deserialize)]
+        struct Resp {
+            settings: SettingsNode,
+        }
+        #[derive(Deserialize)]
+        struct SettingsNode {
+            #[serde(rename = "flareSolverrEnabled")]
+            flare_solverr_enabled: bool,
+            #[serde(rename = "flareSolverrUrl", default)]
+            flare_solverr_url: Option<String>,
+        }
+
+        let resp: Resp = self
+            .graphql_with_timeout(
+                r#"query { settings { flareSolverrEnabled flareSolverrUrl } }"#,
+                serde_json::json!({}),
+                Duration::from_secs(5),
+            )
+            .await?;
+
+        Ok(Some(RemoteFlareSolverrStatus {
+            enabled: resp.settings.flare_solverr_enabled,
+            url: resp
+                .settings
+                .flare_solverr_url
+                .map(|u| u.trim().to_string())
+                .filter(|u| !u.is_empty()),
+        }))
+    }
+
+    /// Push FlareSolverr Cloudflare bypass settings to the LOCAL sidecar Suwayomi server live.
+    /// Hard-guarded to sidecar mode so Koosuto NEVER modifies a remote Suwayomi server's
+    /// FlareSolverr status or URL.
     pub async fn apply_flaresolverr_settings(&self, settings: &AppSettings) -> Result<()> {
+        if settings.engine_mode != "sidecar" || self.engine.status().await.mode != "sidecar" {
+            return Ok(());
+        }
         let timeout_secs = settings.flaresolverr_timeout_secs.clamp(5, 300);
         let _: serde_json::Value = self
             .graphql_with_timeout(
@@ -701,5 +749,70 @@ impl SourceProvider for SuwayomiProvider {
                 }
             })
             .collect())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::cache::test_http::{read_request, write_response};
+    use crate::paths::AppPaths;
+    use tokio::net::TcpListener;
+
+    #[tokio::test]
+    async fn remote_mode_never_writes_flaresolverr_settings_and_reads_status_only() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let cfg = AppSettings {
+            engine_mode: "remote".into(),
+            remote_suwayomi_url: format!("http://{addr}"),
+            remote_suwayomi_auth_mode: "none".into(),
+            flaresolverr_enabled: false,
+            flaresolverr_url: "http://127.0.0.1:8191".into(),
+            ..AppSettings::default()
+        };
+        let root = std::env::temp_dir().join(format!(
+            "koosuto-remote-flare-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let paths = AppPaths::at_root(root.clone(), true).unwrap();
+        let engine = EngineManager::new(paths, &cfg);
+        let provider = SuwayomiProvider::new(engine);
+
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let (_, _, body) = read_request(&mut stream).await;
+            let doc: serde_json::Value = serde_json::from_slice(&body).unwrap();
+            let query = doc["query"].as_str().unwrap();
+            assert!(
+                !query.contains("mutation") && !query.contains("setSettings"),
+                "remote server must NEVER receive FlareSolverr mutations: {query}"
+            );
+            let reply = serde_json::json!({
+                "data": {
+                    "settings": {
+                        "flareSolverrEnabled": true,
+                        "flareSolverrUrl": "http://flaresolverr:8191"
+                    }
+                }
+            });
+            write_response(&mut stream, "200 OK", &[], reply.to_string().as_bytes()).await;
+        });
+
+        // Must be a total no-op in remote mode (does not even connect to the server)
+        provider.apply_flaresolverr_settings(&cfg).await.unwrap();
+
+        // Read-only query should inspect remote FlareSolverr cleanly
+        let remote = provider
+            .get_remote_flaresolverr_status()
+            .await
+            .unwrap()
+            .expect("remote FlareSolverr status");
+        assert!(remote.enabled);
+        assert_eq!(remote.url.as_deref(), Some("http://flaresolverr:8191"));
+
+        server.await.unwrap();
+        let _ = std::fs::remove_dir_all(root);
     }
 }

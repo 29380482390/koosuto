@@ -427,10 +427,19 @@ export interface FlareSolverrTestResult {
 }
 
 export interface FlareSolverrRuntimeStatus {
-  state: "disabled" | "stopped" | "starting" | "running" | "missing" | "error";
+  state:
+    | "disabled"
+    | "stopped"
+    | "starting"
+    | "running"
+    | "remote"
+    | "missing"
+    | "error";
   url: string;
   configuredUrl: string;
   managed: boolean;
+  remoteActive?: boolean;
+  remoteUrl?: string | null;
   bundledAvailable: boolean;
   binaryPath: string;
   version: string | null;
