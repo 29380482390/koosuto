@@ -1,6 +1,6 @@
 [package]
 name = "koosuto"
-version = "1.5.0"
+version = "1.5.1"
 description = "Portable AniList-first cross-platform manga reader"
 authors = ["Koosuto Contributors"]
 edition = "2021"

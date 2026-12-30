@@ -86,6 +86,48 @@ pub fn get_settings(state: State<'_, AppState>) -> Result<AppSettings, String> {
     state.db.get_settings().map_err(|e| e.to_string())
 }
 
+async fn sync_flaresolverr_runtime(
+    app: &AppHandle,
+    state: &AppState,
+    settings: &AppSettings,
+) -> FlareSolverrRuntimeStatus {
+    let remote_status = if settings.engine_mode == "remote" {
+        state
+            .suwayomi
+            .get_remote_flaresolverr_status()
+            .await
+            .ok()
+            .flatten()
+            .map(|r| (r.enabled, r.url))
+    } else {
+        None
+    };
+
+    let flare_status = state
+        .flare_manager
+        .sync_with_remote(settings, remote_status)
+        .await;
+    let effective_settings = flare_status.effective_settings(settings);
+    state
+        .flaresolverr
+        .update_config(FlareSolverrConfig::from_settings(&effective_settings))
+        .await;
+    let _ = app.emit("flaresolverr://status", &flare_status);
+
+    // Live-apply FlareSolverr ONLY to our local managed sidecar — NEVER to a remote server.
+    if settings.engine_mode == "sidecar" {
+        let engine_status = state.engine.status().await;
+        if engine_status.mode == "sidecar" && engine_status.state == "running" {
+            let _ = state
+                .suwayomi
+                .apply_flaresolverr_settings(&effective_settings)
+                .await;
+        }
+    }
+
+    flare_status
+}
+
 #[tauri::command]
 pub async fn update_settings(
     app: AppHandle,
@@ -108,23 +150,7 @@ pub async fn update_settings(
         .await
         .map_err(|e| e.to_string())?;
 
-    // Start or reuse FlareSolverr (bundled copy included) and pick up its effective URL.
-    let flare_status = state.flare_manager.ensure_started(&settings).await;
-    let effective_settings = flare_status.effective_settings(&settings);
-    state
-        .flaresolverr
-        .update_config(FlareSolverrConfig::from_settings(&effective_settings))
-        .await;
-    let _ = app.emit("flaresolverr://status", &flare_status);
-
-    // Live-apply Cloudflare bypass settings when the Suwayomi engine is already running.
-    let engine_status = state.engine.status().await;
-    if engine_status.state == "running" {
-        let _ = state
-            .suwayomi
-            .apply_flaresolverr_settings(&effective_settings)
-            .await;
-    }
+    let _ = sync_flaresolverr_runtime(&app, &state, &settings).await;
 
     let tokens = resolve_theme_from_settings(&settings).await;
     let _ = app.emit("theme://changed", tokens);
@@ -166,10 +192,11 @@ pub async fn bootstrap_engine(
         .await
         .map_err(|e| e.to_string())?;
 
-    // Bring up the freshly bootstrapped FlareSolverr right away.
+    // Bring up the freshly bootstrapped FlareSolverr only in local sidecar mode.
     if let Ok(settings) = state.db.get_settings() {
-        let flare_status = state.flare_manager.ensure_started(&settings).await;
-        let _ = app.emit("flaresolverr://status", &flare_status);
+        if settings.engine_mode == "sidecar" {
+            let _ = sync_flaresolverr_runtime(&app, &state, &settings).await;
+        }
     }
 
     Ok(status)
@@ -181,7 +208,17 @@ pub async fn start_engine(
     state: State<'_, AppState>,
 ) -> Result<EngineStatus, String> {
     let settings = state.db.get_settings().map_err(|e| e.to_string())?;
-    let flare_status = state.flare_manager.ensure_started(&settings).await;
+    if settings.engine_mode == "remote" {
+        let status = state
+            .engine
+            .start(&settings, &app)
+            .await
+            .map_err(|e| e.to_string())?;
+        let _ = sync_flaresolverr_runtime(&app, &state, &settings).await;
+        return Ok(status);
+    }
+
+    let flare_status = state.flare_manager.sync_with_remote(&settings, None).await;
     let _ = app.emit("flaresolverr://status", &flare_status);
     let effective_settings = flare_status.effective_settings(&settings);
     let status = state
@@ -190,10 +227,6 @@ pub async fn start_engine(
         .await
         .map_err(|e| e.to_string())?;
 
-    // Auto-apply saved extension repos to Suwayomi once healthy
-    if settings.engine_mode == "remote" {
-        return Ok(status);
-    }
     if !settings.extension_repos.is_empty() {
         let _ = state
             .suwayomi
@@ -210,9 +243,16 @@ pub async fn start_engine(
 
 #[tauri::command]
 pub async fn get_flaresolverr_status(
+    app: AppHandle,
     state: State<'_, AppState>,
 ) -> Result<FlareSolverrRuntimeStatus, String> {
     let settings = state.db.get_settings().map_err(|e| e.to_string())?;
+    if settings.engine_mode == "remote" {
+        let eng = state.engine.status().await;
+        if eng.state == "remote" && eng.server_version.is_some() {
+            return Ok(sync_flaresolverr_runtime(&app, &state, &settings).await);
+        }
+    }
     Ok(state.flare_manager.cached_status(&settings).await)
 }
 
@@ -223,6 +263,19 @@ pub async fn test_flaresolverr(
     url: Option<String>,
 ) -> Result<FlareSolverrTestResult, String> {
     let settings = state.db.get_settings().map_err(|e| e.to_string())?;
+    if settings.engine_mode == "remote" {
+        let status = sync_flaresolverr_runtime(&app, &state, &settings).await;
+        if status.remote_active {
+            return Ok(FlareSolverrTestResult {
+                ok: true,
+                version: None,
+                user_agent: None,
+                message: "FlareSolverr is active in your remote Suwayomi environment (packaged FlareSolverr is disabled).".to_string(),
+                managed: false,
+                effective_url: status.remote_url.unwrap_or_default(),
+            });
+        }
+    }
     let configured_url = normalize_base_url(&settings.flaresolverr_url);
     let override_norm = url.as_deref().map(normalize_base_url);
 
@@ -285,6 +338,7 @@ pub async fn suwayomi_login(
         .login(&state.db, &url, &username, &password, remember)
         .await
         .map_err(|e| e.to_string())?;
+    let _ = sync_flaresolverr_runtime(&app, &state, &settings).await;
     let _ = app.emit("engine://status", state.engine.status().await);
     Ok(settings)
 }
@@ -296,6 +350,9 @@ pub async fn suwayomi_logout(
 ) -> Result<EngineStatus, String> {
     let settings = state.db.get_settings().map_err(|e| e.to_string())?;
     state.engine.logout(&settings).await.map_err(|e| e.to_string())?;
+    state.flare_manager.clear_remote_status().await;
+    let flare_status = state.flare_manager.cached_status(&settings).await;
+    let _ = app.emit("flaresolverr://status", &flare_status);
     let status = state.engine.status().await;
     let _ = app.emit("engine://status", &status);
     Ok(status)
@@ -306,11 +363,17 @@ pub async fn check_engine_health(
     app: AppHandle,
     state: State<'_, AppState>,
 ) -> Result<EngineStatus, String> {
-    state
+    let status = state
         .engine
         .health_check(&app)
         .await
-        .map_err(|e| e.to_string())
+        .map_err(|e| e.to_string())?;
+    if let Ok(settings) = state.db.get_settings() {
+        if settings.engine_mode == "remote" {
+            let _ = sync_flaresolverr_runtime(&app, &state, &settings).await;
+        }
+    }
+    Ok(status)
 }
 
 /// 1-click chained setup: bootstrap JRE+Suwayomi if missing -> start sidecar -> add Keiyoushi index.pb if empty -> fetch extensions.

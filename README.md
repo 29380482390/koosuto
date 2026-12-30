@@ -3,7 +3,7 @@
   <h1>Koosuto</h1>
   <p><strong>A fast, 100% portable, AniList-first desktop manga reader for Linux &amp; Windows.</strong></p>
   <p>
-    <a href="https://github.com/29380482390/koosuto/releases"><img src="https://img.shields.io/badge/version-1.5.0-d4845a?style=flat-square" alt="Version 1.5.0" /></a>
+    <a href="https://github.com/29380482390/koosuto/releases"><img src="https://img.shields.io/badge/version-1.5.1-d4845a?style=flat-square" alt="Version 1.5.1" /></a>
     <img src="https://img.shields.io/badge/platform-Linux%20%7C%20Windows-1f1b18?style=flat-square" alt="Linux & Windows" />
     <img src="https://img.shields.io/badge/stack-Tauri%20v2%20%C2%B7%20Rust%20%C2%B7%20React-322c26?style=flat-square" alt="Tauri v2, Rust, React" />
     <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-6fa87a?style=flat-square" alt="MIT License" /></a>

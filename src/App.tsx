@@ -3400,223 +3400,264 @@ export function App() {
                                 Cloudflare Bypass (FlareSolverr)
                               </h2>
                               <p className="text-xs text-muted">
-                                Solves Cloudflare challenges for Suwayomi
-                                source requests and Koosuto page-image downloads.
+                                {settings.engineMode === "remote"
+                                  ? "Remote Suwayomi manages its own FlareSolverr separately from Koosuto's packaged copy."
+                                  : "Solves Cloudflare challenges for local Suwayomi source requests and Koosuto page-image downloads."}
                               </p>
                             </div>
                           </div>
-                          <label className="flex items-center gap-2 text-xs cursor-pointer">
-                            <input
-                              type="checkbox"
-                              checked={settings.flaresolverrEnabled}
-                              onChange={(e) =>
-                                patchSettings({
-                                  flaresolverrEnabled: e.target.checked,
-                                })
-                              }
-                            />
-                            <span className="font-medium">
-                              {settings.flaresolverrEnabled
-                                ? "Enabled"
-                                : "Disabled"}
+                          {settings.engineMode === "remote" &&
+                          flareStatus?.state === "remote" ? (
+                            <span className="inline-flex items-center gap-1.5 rounded-full border border-success/40 bg-success/12 px-2.5 py-1 text-[11px] font-semibold text-success">
+                              <Server className="h-3 w-3" />
+                              Active on Remote Server
                             </span>
-                          </label>
-                        </div>
-
-                        {flareStatus && (
-                          <div
-                            className={`rounded-md border px-3 py-2 text-xs flex flex-wrap items-center justify-between gap-2 ${
-                              flareStatus.state === "running"
-                                ? "border-success/40 bg-success/10 text-success"
-                                : flareStatus.state === "error" ||
-                                    flareStatus.state === "missing"
-                                  ? "border-danger/40 bg-danger/10 text-danger"
-                                  : "border-border bg-window text-muted"
-                            }`}
-                          >
-                            <span className="flex items-center gap-1.5 font-medium">
-                              {flareStatus.state === "running" ? (
-                                <CheckCircle2 className="h-3.5 w-3.5" />
-                              ) : flareStatus.state === "starting" ? (
-                                <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                              ) : (
-                                <ShieldCheck className="h-3.5 w-3.5" />
-                              )}
-                              {flareStatus.state === "running"
-                                ? flareStatus.managed
-                                  ? "Bundled FlareSolverr running"
-                                  : "Connected to running FlareSolverr"
-                                : flareStatus.state === "starting"
-                                  ? "Starting bundled FlareSolverr..."
-                                  : flareStatus.state === "disabled"
-                                    ? "Cloudflare bypass disabled"
-                                    : flareStatus.state === "missing"
-                                      ? "Bundled FlareSolverr not installed"
-                                      : flareStatus.state === "error"
-                                        ? "FlareSolverr unavailable"
-                                        : "FlareSolverr not started"}
-                            </span>
-                            {flareStatus.state === "running" && (
-                              <span className="font-mono text-[11px]">
-                                {flareStatus.url}
-                                {flareStatus.version
-                                  ? ` · v${flareStatus.version}`
-                                  : ""}
+                          ) : (
+                            <label className="flex items-center gap-2 text-xs cursor-pointer">
+                              <input
+                                type="checkbox"
+                                checked={settings.flaresolverrEnabled}
+                                onChange={(e) =>
+                                  patchSettings({
+                                    flaresolverrEnabled: e.target.checked,
+                                  })
+                                }
+                              />
+                              <span className="font-medium">
+                                {settings.flaresolverrEnabled
+                                  ? "Enabled (Local)"
+                                  : "Disabled (Local)"}
                               </span>
-                            )}
-                          </div>
-                        )}
-                        {flareStatus?.lastError &&
-                          (flareStatus.state === "error" ||
-                            flareStatus.state === "missing") && (
-                            <div className="text-xs text-danger bg-danger/10 border border-danger/30 rounded-md p-2.5 break-words">
-                              {flareStatus.lastError}
-                            </div>
+                            </label>
                           )}
-
-                        <div className="grid grid-cols-1 sm:grid-cols-[1fr_150px] gap-2 text-xs">
-                          <label className="space-y-1">
-                            <span className="text-muted">
-                              FlareSolverr URL
-                            </span>
-                            <input
-                              type="url"
-                              value={flareUrlDraft}
-                              onChange={(e) =>
-                                setFlareUrlDraft(e.target.value)
-                              }
-                              placeholder="http://127.0.0.1:8191"
-                              className="w-full rounded-md border border-border bg-window px-3 py-1.5 text-sm text-fg focus:outline-none focus:border-accent"
-                            />
-                          </label>
-                          <label className="space-y-1">
-                            <span className="text-muted">
-                              Timeout (seconds)
-                            </span>
-                            <input
-                              type="number"
-                              min={5}
-                              max={300}
-                              value={flareTimeoutDraft}
-                              onChange={(e) =>
-                                setFlareTimeoutDraft(
-                                  Math.max(
-                                    5,
-                                    Math.min(
-                                      300,
-                                      Number(e.target.value) || 60
-                                    )
-                                  )
-                                )
-                              }
-                              className="w-full rounded-md border border-border bg-window px-3 py-1.5 text-sm text-fg focus:outline-none focus:border-accent"
-                            />
-                          </label>
                         </div>
 
-                        <div className="flex flex-wrap items-center gap-2">
-                          <button
-                            onClick={async () => {
-                              const url =
-                                flareUrlDraft.trim() ||
-                                "http://127.0.0.1:8191";
-                              const timeout = Math.max(
-                                5,
-                                Math.min(300, flareTimeoutDraft || 60)
-                              );
-                              await patchSettings({
-                                flaresolverrUrl: url,
-                                flaresolverrTimeoutSecs: timeout,
-                              });
-                              setFlareUrlDraft(url);
-                              setFlareTimeoutDraft(timeout);
-                              setFlareTesting(true);
-                              setFlareTestResult(null);
-                              try {
-                                const res = await api.testFlareSolverr(url);
-                                setFlareTestResult(res);
-                              } catch (err) {
-                                setFlareTestResult({
-                                  ok: false,
-                                  version: null,
-                                  userAgent: null,
-                                  message: String(err),
-                                  managed: false,
-                                  effectiveUrl: "",
-                                });
-                              } finally {
-                                setFlareTesting(false);
-                              }
-                            }}
-                            disabled={flareTesting}
-                            className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-md bg-accent text-accent-fg text-xs font-medium cursor-pointer disabled:opacity-50"
-                          >
-                            {flareTesting ? (
-                              <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                            ) : (
-                              <RefreshCw className="h-3.5 w-3.5" />
-                            )}
-                            Save &amp; Test Connection
-                          </button>
-                          <button
-                            onClick={() =>
-                              api
-                                .openExternalUrl(
-                                  "https://github.com/FlareSolverr/FlareSolverr"
-                                )
-                                .catch((e) => setErrorBanner(String(e)))
-                            }
-                            className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-md border border-border bg-window text-xs font-medium cursor-pointer hover:border-accent"
-                          >
-                            <ExternalLink className="h-3.5 w-3.5" />
-                            Setup Guide
-                          </button>
-                        </div>
-
-                        {flareTestResult && (
-                          <div
-                            className={`rounded-md border px-3 py-2 text-xs ${
-                              flareTestResult.ok
-                                ? "border-success/40 bg-success/10 text-success"
-                                : "border-danger/40 bg-danger/10 text-danger"
-                            }`}
-                          >
-                            <div className="font-medium flex items-center gap-1.5">
-                              {flareTestResult.ok ? (
-                                <CheckCircle2 className="h-3.5 w-3.5" />
-                              ) : (
-                                <AlertCircle className="h-3.5 w-3.5" />
+                        {settings.engineMode === "remote" &&
+                        flareStatus?.state === "remote" ? (
+                          <div className="rounded-md border border-success/40 bg-success/10 px-3.5 py-3 text-xs space-y-1.5">
+                            <div className="flex flex-wrap items-center justify-between gap-2 text-success font-medium">
+                              <span className="inline-flex items-center gap-1.5">
+                                <CheckCircle2 className="h-3.5 w-3.5 shrink-0" />
+                                FlareSolverr is active in your remote Suwayomi
+                                environment
+                              </span>
+                              {flareStatus.remoteUrl && (
+                                <span className="font-mono text-[11px]">
+                                  {flareStatus.remoteUrl}
+                                </span>
                               )}
-                              {flareTestResult.ok
-                                ? flareTestResult.managed
-                                  ? "Bundled FlareSolverr started & connected"
-                                  : "FlareSolverr connected"
-                                : "Connection failed"}
                             </div>
-                            <div className="mt-0.5 break-words">
-                              {flareTestResult.message}
-                              {flareTestResult.version
-                                ? ` · v${flareTestResult.version}`
-                                : ""}
-                              {flareTestResult.ok &&
-                              flareTestResult.effectiveUrl
-                                ? ` · ${flareTestResult.effectiveUrl}`
-                                : ""}
-                            </div>
+                            <p className="text-[11px] text-muted leading-relaxed">
+                              Koosuto&apos;s packaged FlareSolverr is
+                              automatically disabled while your remote server
+                              handles FlareSolverr. Local Koosuto settings are
+                              completely separate and never modify your remote
+                              server&apos;s FlareSolverr status or URL.
+                            </p>
                           </div>
-                        )}
+                        ) : (
+                          <>
+                            {settings.engineMode === "remote" && (
+                              <div className="rounded-md border border-border bg-window px-3 py-2 text-[11px] text-muted">
+                                Remote server mode: these controls only apply to
+                                Koosuto&apos;s local client and never modify
+                                FlareSolverr on your remote Suwayomi server.
+                              </div>
+                            )}
 
-                        <p className="text-[11px] text-muted leading-relaxed">
-                          Koosuto bundles FlareSolverr and starts it automatically
-                          on <code>127.0.0.1:8191</code> (falling back to a free
-                          local port if occupied). Leave the default URL to use
-                          the bundled copy, or point it at an existing Docker or
-                          remote server. If the bundled copy is missing, run
-                          Bootstrap above. Settings are applied live to Suwayomi
-                          and persisted to <code>server.conf</code>; direct
-                          page-image fetches automatically fall back to
-                          FlareSolverr when Cloudflare blocks them.
-                        </p>
+                            {flareStatus && (
+                              <div
+                                className={`rounded-md border px-3 py-2 text-xs flex flex-wrap items-center justify-between gap-2 ${
+                                  flareStatus.state === "running"
+                                    ? "border-success/40 bg-success/10 text-success"
+                                    : flareStatus.state === "error" ||
+                                        flareStatus.state === "missing"
+                                      ? "border-danger/40 bg-danger/10 text-danger"
+                                      : "border-border bg-window text-muted"
+                                }`}
+                              >
+                                <span className="flex items-center gap-1.5 font-medium">
+                                  {flareStatus.state === "running" ? (
+                                    <CheckCircle2 className="h-3.5 w-3.5" />
+                                  ) : flareStatus.state === "starting" ? (
+                                    <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                                  ) : (
+                                    <ShieldCheck className="h-3.5 w-3.5" />
+                                  )}
+                                  {flareStatus.state === "running"
+                                    ? flareStatus.managed
+                                      ? "Bundled FlareSolverr running"
+                                      : "Connected to running FlareSolverr"
+                                    : flareStatus.state === "starting"
+                                      ? "Starting bundled FlareSolverr..."
+                                      : flareStatus.state === "disabled"
+                                        ? "Local Cloudflare bypass disabled"
+                                        : flareStatus.state === "missing"
+                                          ? "Bundled FlareSolverr not installed"
+                                          : flareStatus.state === "error"
+                                            ? "FlareSolverr unavailable"
+                                            : "FlareSolverr not started"}
+                                </span>
+                                {flareStatus.state === "running" && (
+                                  <span className="font-mono text-[11px]">
+                                    {flareStatus.url}
+                                    {flareStatus.version
+                                      ? ` · v${flareStatus.version}`
+                                      : ""}
+                                  </span>
+                                )}
+                              </div>
+                            )}
+                            {flareStatus?.lastError &&
+                              (flareStatus.state === "error" ||
+                                flareStatus.state === "missing") && (
+                                <div className="text-xs text-danger bg-danger/10 border border-danger/30 rounded-md p-2.5 break-words">
+                                  {flareStatus.lastError}
+                                </div>
+                              )}
+
+                            <div className="grid grid-cols-1 sm:grid-cols-[1fr_150px] gap-2 text-xs">
+                              <label className="space-y-1">
+                                <span className="text-muted">
+                                  Local FlareSolverr URL
+                                </span>
+                                <input
+                                  type="url"
+                                  value={flareUrlDraft}
+                                  onChange={(e) =>
+                                    setFlareUrlDraft(e.target.value)
+                                  }
+                                  placeholder="http://127.0.0.1:8191"
+                                  className="w-full rounded-md border border-border bg-window px-3 py-1.5 text-sm text-fg focus:outline-none focus:border-accent"
+                                />
+                              </label>
+                              <label className="space-y-1">
+                                <span className="text-muted">
+                                  Timeout (seconds)
+                                </span>
+                                <input
+                                  type="number"
+                                  min={5}
+                                  max={300}
+                                  value={flareTimeoutDraft}
+                                  onChange={(e) =>
+                                    setFlareTimeoutDraft(
+                                      Math.max(
+                                        5,
+                                        Math.min(
+                                          300,
+                                          Number(e.target.value) || 60
+                                        )
+                                      )
+                                    )
+                                  }
+                                  className="w-full rounded-md border border-border bg-window px-3 py-1.5 text-sm text-fg focus:outline-none focus:border-accent"
+                                />
+                              </label>
+                            </div>
+
+                            <div className="flex flex-wrap items-center gap-2">
+                              <button
+                                onClick={async () => {
+                                  const url =
+                                    flareUrlDraft.trim() ||
+                                    "http://127.0.0.1:8191";
+                                  const timeout = Math.max(
+                                    5,
+                                    Math.min(300, flareTimeoutDraft || 60)
+                                  );
+                                  await patchSettings({
+                                    flaresolverrUrl: url,
+                                    flaresolverrTimeoutSecs: timeout,
+                                  });
+                                  setFlareUrlDraft(url);
+                                  setFlareTimeoutDraft(timeout);
+                                  setFlareTesting(true);
+                                  setFlareTestResult(null);
+                                  try {
+                                    const res = await api.testFlareSolverr(url);
+                                    setFlareTestResult(res);
+                                  } catch (err) {
+                                    setFlareTestResult({
+                                      ok: false,
+                                      version: null,
+                                      userAgent: null,
+                                      message: String(err),
+                                      managed: false,
+                                      effectiveUrl: "",
+                                    });
+                                  } finally {
+                                    setFlareTesting(false);
+                                  }
+                                }}
+                                disabled={flareTesting}
+                                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-md bg-accent text-accent-fg text-xs font-medium cursor-pointer disabled:opacity-50"
+                              >
+                                {flareTesting ? (
+                                  <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                                ) : (
+                                  <RefreshCw className="h-3.5 w-3.5" />
+                                )}
+                                Save &amp; Test Connection
+                              </button>
+                              <button
+                                onClick={() =>
+                                  api
+                                    .openExternalUrl(
+                                      "https://github.com/FlareSolverr/FlareSolverr"
+                                    )
+                                    .catch((e) => setErrorBanner(String(e)))
+                                }
+                                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-md border border-border bg-window text-xs font-medium cursor-pointer hover:border-accent"
+                              >
+                                <ExternalLink className="h-3.5 w-3.5" />
+                                Setup Guide
+                              </button>
+                            </div>
+
+                            {flareTestResult && (
+                              <div
+                                className={`rounded-md border px-3 py-2 text-xs ${
+                                  flareTestResult.ok
+                                    ? "border-success/40 bg-success/10 text-success"
+                                    : "border-danger/40 bg-danger/10 text-danger"
+                                }`}
+                              >
+                                <div className="font-medium flex items-center gap-1.5">
+                                  {flareTestResult.ok ? (
+                                    <CheckCircle2 className="h-3.5 w-3.5" />
+                                  ) : (
+                                    <AlertCircle className="h-3.5 w-3.5" />
+                                  )}
+                                  {flareTestResult.ok
+                                    ? flareTestResult.managed
+                                      ? "Bundled FlareSolverr started & connected"
+                                      : "FlareSolverr connected"
+                                    : "Connection failed"}
+                                </div>
+                                <div className="mt-0.5 break-words">
+                                  {flareTestResult.message}
+                                  {flareTestResult.version
+                                    ? ` · v${flareTestResult.version}`
+                                    : ""}
+                                  {flareTestResult.ok &&
+                                  flareTestResult.effectiveUrl
+                                    ? ` · ${flareTestResult.effectiveUrl}`
+                                    : ""}
+                                </div>
+                              </div>
+                            )}
+
+                            <p className="text-[11px] text-muted leading-relaxed">
+                              In Local Sidecar mode, Koosuto bundles
+                              FlareSolverr and starts it automatically on{" "}
+                              <code>127.0.0.1:8191</code> (falling back to a
+                              free local port if occupied) and applies it to the
+                              local sidecar&apos;s <code>server.conf</code>.
+                              Remote Suwayomi servers are never modified.
+                            </p>
+                          </>
+                        )}
                       </section>
 
                       {/* Portable Storage Card */}
