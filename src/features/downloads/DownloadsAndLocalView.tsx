@@ -269,8 +269,15 @@ export function DownloadsAndLocalView({
       </div>
 
       {message && (
-        <div className="rounded-md border border-border bg-surface px-3 py-2 text-xs">
-          {message}
+        <div className="flex items-center justify-between gap-3 rounded-lg border border-border bg-surface px-3.5 py-2 text-xs">
+          <span>{message}</span>
+          <button
+            onClick={() => setMessage(null)}
+            className="text-muted hover:text-fg cursor-pointer text-base leading-none shrink-0"
+            title="Dismiss"
+          >
+            ×
+          </button>
         </div>
       )}
 
@@ -278,7 +285,7 @@ export function DownloadsAndLocalView({
       {queueStatus && queueStatus.queue.length > 0 && (
         <section className="rounded-xl border border-accent/40 bg-surface p-4 space-y-3">
           <div className="flex items-center justify-between gap-2">
-            <div className="flex items-center gap-2">
+            <div className="flex flex-wrap items-center gap-2">
               <Download className="h-4 w-4 text-accent animate-pulse" />
               <div>
                 <h2 className="text-sm font-semibold">
@@ -336,7 +343,7 @@ export function DownloadsAndLocalView({
       {/* Offline Travel Pack (Download Next N Unread Across All Reading Manga) */}
       <section className="rounded-xl border border-border bg-surface p-4 space-y-3">
         <div className="flex flex-wrap items-center justify-between gap-3">
-          <div className="flex items-center gap-2">
+          <div className="flex flex-wrap items-center gap-2">
             <Luggage className="h-4 w-4 text-accent" />
             <div>
               <h2 className="text-sm font-semibold">Offline Travel Pack</h2>
@@ -389,7 +396,7 @@ export function DownloadsAndLocalView({
               across <strong>{travelPlan.seriesCount}</strong> series · Est.{" "}
               <strong>~{travelPlan.estimatedMb} MB</strong> disk space
             </div>
-            <div className="flex items-center gap-2">
+            <div className="flex flex-wrap items-center gap-2">
               <button
                 onClick={() => setTravelPlan(null)}
                 className="text-muted hover:text-fg underline cursor-pointer"
@@ -416,7 +423,7 @@ export function DownloadsAndLocalView({
       {/* Expiring Cache Overview */}
       <section className="rounded-lg border border-border bg-surface p-4 space-y-3">
         <div className="flex flex-wrap items-center justify-between gap-3">
-          <div className="flex items-center gap-2">
+          <div className="flex flex-wrap items-center gap-2">
             <HardDrive className="h-4 w-4 text-accent" />
             <div>
               <h2 className="text-sm font-semibold">Expiring Page Cache</h2>
@@ -428,7 +435,7 @@ export function DownloadsAndLocalView({
             </div>
           </div>
 
-          <div className="flex items-center gap-2">
+          <div className="flex flex-wrap items-center gap-2">
             <button
               onClick={async () => {
                 const r = await api.pruneCacheNow();
@@ -492,14 +499,29 @@ export function DownloadsAndLocalView({
 
       {/* Downloaded .cbz Archives */}
       <section className="rounded-lg border border-border bg-surface p-4 space-y-3">
-        <div className="flex items-center gap-2">
-          <Archive className="h-4 w-4 text-accent" />
-          <div>
-            <h2 className="text-sm font-semibold">Downloaded Chapters (.cbz)</h2>
-            <p className="text-xs text-muted font-mono">
-              {appInfo?.paths.downloadsDir ?? "./data/downloads"}
-            </p>
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div className="flex items-center gap-2 min-w-0">
+            <Archive className="h-4 w-4 text-accent shrink-0" />
+            <div className="min-w-0">
+              <h2 className="text-sm font-semibold">Downloaded Chapters (.cbz)</h2>
+              <p className="text-xs text-muted font-mono truncate">
+                {appInfo?.paths.downloadsDir ?? "./data/downloads"}
+              </p>
+            </div>
           </div>
+          {appInfo && (
+            <button
+              onClick={() =>
+                api
+                  .openPathInExplorer(appInfo.paths.downloadsDir)
+                  .catch((e) => setMessage(String(e)))
+              }
+              className="btn-surface inline-flex items-center gap-1.5 px-3 py-1.5 rounded-full bg-window text-xs font-medium text-muted hover:text-fg cursor-pointer shrink-0"
+              title="Open downloads folder in file explorer"
+            >
+              <FolderOpen className="h-3.5 w-3.5" /> Open Folder
+            </button>
+          )}
         </div>
 
         {downloads.length === 0 ? (
@@ -567,20 +589,35 @@ export function DownloadsAndLocalView({
 
       {/* Built-in Local CBZ / Folder Library */}
       <section className="rounded-lg border border-border bg-surface p-4 space-y-3">
-        <div className="flex items-center gap-2">
-          <FolderOpen className="h-4 w-4 text-accent" />
-          <div>
-            <h2 className="text-sm font-semibold">
-              Built-in Local CBZ &amp; Folder Reader
-            </h2>
-            <p className="text-xs text-muted">
-              Drop <code>.cbz</code> files or manga folders into{" "}
-              <code className="select-all">
-                {appInfo?.paths.localLibraryDir ?? "./data/local"}
-              </code>{" "}
-              to read directly without any extension.
-            </p>
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div className="flex items-center gap-2 min-w-0">
+            <FolderOpen className="h-4 w-4 text-accent shrink-0" />
+            <div className="min-w-0">
+              <h2 className="text-sm font-semibold">
+                Built-in Local CBZ &amp; Folder Reader
+              </h2>
+              <p className="text-xs text-muted">
+                Drop <code>.cbz</code> files or manga folders into{" "}
+                <code className="select-all">
+                  {appInfo?.paths.localLibraryDir ?? "./data/local"}
+                </code>{" "}
+                to read directly without any extension.
+              </p>
+            </div>
           </div>
+          {appInfo && (
+            <button
+              onClick={() =>
+                api
+                  .openPathInExplorer(appInfo.paths.localLibraryDir)
+                  .catch((e) => setMessage(String(e)))
+              }
+              className="btn-surface inline-flex items-center gap-1.5 px-3 py-1.5 rounded-full bg-window text-xs font-medium text-muted hover:text-fg cursor-pointer shrink-0"
+              title="Open local library folder in file explorer"
+            >
+              <FolderOpen className="h-3.5 w-3.5" /> Open Folder
+            </button>
+          )}
         </div>
 
         {localSeries.length === 0 ? (

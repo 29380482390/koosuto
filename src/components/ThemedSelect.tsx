@@ -46,6 +46,8 @@ export function ThemedSelect({
   const rootRef = useRef<HTMLDivElement | null>(null);
   const triggerRef = useRef<HTMLButtonElement | null>(null);
   const menuRef = useRef<HTMLDivElement | null>(null);
+  const highlightIdxRef = useRef(0);
+  highlightIdxRef.current = highlightIdx;
 
   const selected =
     options.find((o) => o.value === value) ??
@@ -99,16 +101,21 @@ export function ThemedSelect({
     updatePos();
     // Re-measure once mounted so actual width/height are exact
     const raf = requestAnimationFrame(updatePos);
-    const onResizeOrScroll = () => updatePos();
-    window.addEventListener("resize", onResizeOrScroll);
-    window.addEventListener("scroll", onResizeOrScroll, true);
+    const onResize = () => updatePos();
+    const onScroll = (e: Event) => {
+      if (menuRef.current && e.target === menuRef.current) return;
+      updatePos();
+    };
+    window.addEventListener("resize", onResize);
+    window.addEventListener("scroll", onScroll, true);
     return () => {
       cancelAnimationFrame(raf);
-      window.removeEventListener("resize", onResizeOrScroll);
-      window.removeEventListener("scroll", onResizeOrScroll, true);
+      window.removeEventListener("resize", onResize);
+      window.removeEventListener("scroll", onScroll, true);
     };
   }, [open, align, options.length]);
 
+  // Initialize highlight index only when opening (not on every hover/arrow press!)
   useEffect(() => {
     if (!open) return;
     const idx = Math.max(
@@ -116,6 +123,11 @@ export function ThemedSelect({
       options.findIndex((o) => o.value === value)
     );
     setHighlightIdx(idx);
+    highlightIdxRef.current = idx;
+  }, [open, value, options]);
+
+  useEffect(() => {
+    if (!open) return;
 
     const onDown = (e: MouseEvent) => {
       const t = e.target as Node;
@@ -133,13 +145,27 @@ export function ThemedSelect({
         setOpen(false);
       } else if (e.key === "ArrowDown") {
         e.preventDefault();
-        setHighlightIdx((i) => Math.min(options.length - 1, i + 1));
+        setHighlightIdx((i) => {
+          const next = Math.min(options.length - 1, i + 1);
+          highlightIdxRef.current = next;
+          menuRef.current
+            ?.querySelector<HTMLElement>(`[data-opt-idx="${next}"]`)
+            ?.scrollIntoView({ block: "nearest" });
+          return next;
+        });
       } else if (e.key === "ArrowUp") {
         e.preventDefault();
-        setHighlightIdx((i) => Math.max(0, i - 1));
+        setHighlightIdx((i) => {
+          const next = Math.max(0, i - 1);
+          highlightIdxRef.current = next;
+          menuRef.current
+            ?.querySelector<HTMLElement>(`[data-opt-idx="${next}"]`)
+            ?.scrollIntoView({ block: "nearest" });
+          return next;
+        });
       } else if (e.key === "Enter") {
         e.preventDefault();
-        const opt = options[highlightIdx];
+        const opt = options[highlightIdxRef.current];
         if (opt) {
           onChange(opt.value);
           setOpen(false);
@@ -152,7 +178,7 @@ export function ThemedSelect({
       window.removeEventListener("mousedown", onDown);
       window.removeEventListener("keydown", onKey);
     };
-  }, [open, options, value, highlightIdx, onChange]);
+  }, [open, options, onChange]);
 
   const sizePad =
     size === "sm"
@@ -198,6 +224,7 @@ export function ThemedSelect({
               return (
                 <button
                   key={opt.value}
+                  data-opt-idx={idx}
                   type="button"
                   onMouseEnter={() => setHighlightIdx(idx)}
                   onClick={() => {

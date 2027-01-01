@@ -176,6 +176,7 @@ export function BrowseView({ engine, onLibraryChanged }: BrowseViewProps) {
           <button
             onClick={() => setToast(null)}
             className="text-muted hover:text-fg cursor-pointer"
+            title="Dismiss"
           >
             ×
           </button>
@@ -200,14 +201,24 @@ export function BrowseView({ engine, onLibraryChanged }: BrowseViewProps) {
             </h1>
             <div className="flex flex-wrap items-center gap-2.5">
               <div className="relative">
-                <Search className="h-4 w-4 text-muted absolute left-3 top-1/2 -translate-y-1/2" />
+                <Search className="h-4 w-4 text-muted absolute left-3.5 top-1/2 -translate-y-1/2 pointer-events-none" />
                 <input
                   type="text"
                   value={sourceSearch}
                   onChange={(e) => setSourceSearch(e.target.value)}
                   placeholder="Filter sources..."
-                  className="w-52 rounded-lg border border-border/80 bg-surface pl-9 pr-3 py-2 text-[13px] text-fg focus:outline-none focus:border-accent/70"
+                  className="h-9 w-52 rounded-full border border-border/80 bg-surface pl-9.5 pr-8 text-[13px] text-fg focus:outline-none focus:border-accent/70 transition-colors"
                 />
+                {sourceSearch && (
+                  <button
+                    type="button"
+                    onClick={() => setSourceSearch("")}
+                    className="absolute right-2.5 top-1/2 -translate-y-1/2 p-0.5 rounded-full text-muted hover:text-fg cursor-pointer"
+                    title="Clear filter"
+                  >
+                    <X className="h-3.5 w-3.5" />
+                  </button>
+                )}
               </div>
               {languages.length > 1 && (
                 <ThemedSelect
@@ -225,7 +236,7 @@ export function BrowseView({ engine, onLibraryChanged }: BrowseViewProps) {
               )}
               <button
                 onClick={loadSources}
-                className="btn-surface p-2 rounded-lg bg-surface text-muted hover:text-fg cursor-pointer"
+                className="btn-surface h-9 w-9 inline-flex items-center justify-center rounded-full bg-surface text-muted hover:text-fg cursor-pointer"
                 title="Refresh sources"
               >
                 <RefreshCw
@@ -409,6 +420,17 @@ export function BrowseView({ engine, onLibraryChanged }: BrowseViewProps) {
                 </div>
               ))}
             </div>
+          ) : items.length === 0 ? (
+            <div className="rounded-xl border border-border/80 bg-surface p-10 text-center space-y-1.5 text-xs text-muted">
+              <div className="text-sm font-semibold text-fg">
+                No titles found
+              </div>
+              <p>
+                {browseMode === "search"
+                  ? `No results on ${selectedSource.name} for "${query.trim()}". Try a shorter or alternate title.`
+                  : `${selectedSource.name} returned no manga on this page.`}
+              </p>
+            </div>
           ) : (
             <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-4 xl:grid-cols-5 2xl:grid-cols-5 min-[1960px]:grid-cols-6 gap-4.5">
               {items.map((manga) => (
@@ -483,7 +505,8 @@ export function BrowseView({ engine, onLibraryChanged }: BrowseViewProps) {
               </div>
               <button
                 onClick={() => setAddingManga(null)}
-                className="p-1 text-muted hover:text-fg cursor-pointer"
+                className="p-1.5 rounded-full text-muted hover:text-fg hover:bg-surface cursor-pointer"
+                title="Close (Esc)"
               >
                 <X className="h-4 w-4" />
               </button>
@@ -519,16 +542,19 @@ export function BrowseView({ engine, onLibraryChanged }: BrowseViewProps) {
                   </button>
                 </form>
 
-                <select
+                <ThemedSelect
+                  size="sm"
+                  align="right"
                   value={initialStatus}
-                  onChange={(e) => setInitialStatus(e.target.value)}
-                  className="rounded-md border border-border bg-surface px-2.5 py-1.5 text-xs text-fg"
-                >
-                  <option value="CURRENT">Reading</option>
-                  <option value="PLANNING">Planning</option>
-                  <option value="PAUSED">Paused</option>
-                  <option value="COMPLETED">Completed</option>
-                </select>
+                  onChange={setInitialStatus}
+                  title="Initial library status"
+                  options={[
+                    { value: "CURRENT", label: "Reading" },
+                    { value: "PLANNING", label: "Planning" },
+                    { value: "PAUSED", label: "Paused" },
+                    { value: "COMPLETED", label: "Completed" },
+                  ]}
+                />
               </div>
 
               <button

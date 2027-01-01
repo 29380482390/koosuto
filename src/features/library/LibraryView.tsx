@@ -1,6 +1,12 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { canIncrement, hasReadChapter, nextUnreadIndex, progressPercent } from "./progress";
 import { BadgePicker } from "./BadgePicker";
+import {
+  computeLibraryRowWindow,
+  estimateLibraryRowStride,
+  getLibraryGridColumns,
+  getLibraryGridGapPx,
+} from "./virtualWindow";
 import {
   RefreshCw,
   Search,
@@ -219,8 +225,28 @@ export function LibraryView({
     y: number;
   } | null>(null);
   const searchInputRef = useRef<HTMLInputElement | null>(null);
+  const smartPickerRef = useRef<HTMLDivElement | null>(null);
   const libraryGridRef = useRef<HTMLDivElement | null>(null);
   const suspendedGridHeightRef = useRef<number>(0);
+
+  // Close Smart Collections popover on outside click or Escape
+  useEffect(() => {
+    if (!showSmartPicker) return;
+    const onPointerDown = (e: PointerEvent) => {
+      if (!smartPickerRef.current?.contains(e.target as Node)) {
+        setShowSmartPicker(false);
+      }
+    };
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") setShowSmartPicker(false);
+    };
+    document.addEventListener("pointerdown", onPointerDown);
+    document.addEventListener("keydown", onKey);
+    return () => {
+      document.removeEventListener("pointerdown", onPointerDown);
+      document.removeEventListener("keydown", onKey);
+    };
+  }, [showSmartPicker]);
 
   if (!suspended && libraryGridRef.current && libraryGridRef.current.offsetHeight > 0) {
     suspendedGridHeightRef.current = libraryGridRef.current.offsetHeight;
@@ -350,7 +376,7 @@ export function LibraryView({
     ev.preventDefault();
     ev.stopPropagation();
     const menuW = 248;
-    const menuH = 310;
+    const menuH = 400;
     const x = Math.max(12, Math.min(ev.clientX, window.innerWidth - menuW - 12));
     const y = Math.max(12, Math.min(ev.clientY, window.innerHeight - menuH - 12));
     setContextMenu({ entry, x, y });
@@ -423,6 +449,7 @@ export function LibraryView({
   const showUnread = settings?.showUnreadBadges ?? true;
   const showAdult = settings?.showAdultBadges ?? true;
   const showIncrement = settings?.showIncrementButton ?? false;
+  const animateThumbnails = settings?.animateLibraryThumbnails ?? true;
   const titleLang = settings?.titleLanguage ?? "english";
 
   const customLists = useMemo(() => {
@@ -778,8 +805,150 @@ export function LibraryView({
     [entries]
   );
 
-  // Smooth GPU FLIP animations when cards move, reorder (sort/pin/filter), change layout, or reflow on resize
-  useFlipLayout(libraryGridRef, [layout, flipOrderKey]);
+  // Row-virtualized viewport tracking: keeps only visible rows + overscan (~20-35 cards)
+  // mounted in the DOM and only triggers a React update when crossing a row boundary.
+  const [virtMetrics, setVirtMetrics] = useState(() => ({
+    rowBucket: 0,
+    gridOffsetTop: 0,
+    viewportHeight: typeof window !== "undefined" ? window.innerHeight : 0,
+    viewportWidth: typeof window !== "undefined" ? window.innerWidth : 1280,
+    containerWidth: typeof window !== "undefined" ? window.innerWidth : 1280,
+  }));
+  const [measuredStrideByLayout, setMeasuredStrideByLayout] = useState<
+    Partial<Record<string, number>>
+  >({});
+
+  const virtCols = getLibraryGridColumns(layout, virtMetrics.viewportWidth);
+  const strideKey = `${layout}:${virtCols}:${Math.round(virtMetrics.containerWidth / 24)}`;
+  const rowStride =
+    measuredStrideByLayout[strideKey] ??
+    estimateLibraryRowStride(layout, virtMetrics.containerWidth, virtCols);
+
+  const rowStrideRef = useRef(rowStride);
+  rowStrideRef.current = rowStride;
+
+  useEffect(() => {
+    if (suspended || typeof window === "undefined") return;
+    const gridEl = libraryGridRef.current;
+    if (!gridEl) return;
+    const scrollEl =
+      gridEl.closest<HTMLElement>(".app-scroll-area") ??
+      document.documentElement;
+
+    let rafId = 0;
+    const measureAndSync = () => {
+      rafId = 0;
+      const g = libraryGridRef.current;
+      if (!g) return;
+      const sRect =
+        scrollEl === document.documentElement
+          ? { top: 0 }
+          : scrollEl.getBoundingClientRect();
+      const gRect = g.getBoundingClientRect();
+      const scrollTop = scrollEl.scrollTop;
+      const gridOffsetTop = Math.max(0, Math.round(gRect.top - sRect.top + scrollTop));
+      const viewportHeight =
+        scrollEl === document.documentElement
+          ? window.innerHeight
+          : scrollEl.clientHeight || window.innerHeight;
+      const viewportWidth = window.innerWidth;
+      const containerWidth = g.clientWidth || viewportWidth;
+      const stride = Math.max(1, rowStrideRef.current);
+      const rowBucket = Math.floor(Math.max(0, scrollTop - gridOffsetTop) / stride);
+
+      setVirtMetrics((prev) => {
+        if (
+          prev.rowBucket === rowBucket &&
+          Math.abs(prev.gridOffsetTop - gridOffsetTop) <= 8 &&
+          Math.abs(prev.viewportHeight - viewportHeight) <= 8 &&
+          prev.viewportWidth === viewportWidth &&
+          Math.abs(prev.containerWidth - containerWidth) <= 8
+        ) {
+          return prev;
+        }
+        return {
+          rowBucket,
+          gridOffsetTop,
+          viewportHeight,
+          viewportWidth,
+          containerWidth,
+        };
+      });
+    };
+
+    const scheduleSync = () => {
+      if (rafId) return;
+      rafId = window.requestAnimationFrame(measureAndSync);
+    };
+
+    measureAndSync();
+    scrollEl.addEventListener("scroll", scheduleSync, { passive: true });
+    window.addEventListener("resize", scheduleSync, { passive: true });
+    const ro =
+      typeof ResizeObserver !== "undefined"
+        ? new ResizeObserver(scheduleSync)
+        : null;
+    ro?.observe(gridEl);
+
+    return () => {
+      if (rafId) window.cancelAnimationFrame(rafId);
+      scrollEl.removeEventListener("scroll", scheduleSync);
+      window.removeEventListener("resize", scheduleSync);
+      ro?.disconnect();
+    };
+  }, [suspended, layout, filtered.length]);
+
+  const rowWindow = useMemo(
+    () =>
+      computeLibraryRowWindow(
+        filtered.length,
+        virtCols,
+        rowStride,
+        virtMetrics.rowBucket * rowStride + virtMetrics.gridOffsetTop,
+        virtMetrics.gridOffsetTop,
+        virtMetrics.viewportHeight,
+        3
+      ),
+    [
+      filtered.length,
+      virtCols,
+      rowStride,
+      virtMetrics.rowBucket,
+      virtMetrics.gridOffsetTop,
+      virtMetrics.viewportHeight,
+    ]
+  );
+
+  const visibleEntries = useMemo(
+    () => filtered.slice(rowWindow.startIdx, rowWindow.endIdx),
+    [filtered, rowWindow.startIdx, rowWindow.endIdx]
+  );
+
+  // Measure actual rendered row stride from the first mounted row(s) so spacer height is exact
+  useLayoutEffect(() => {
+    if (suspended || visibleEntries.length === 0) return;
+    const gridEl = libraryGridRef.current;
+    if (!gridEl) return;
+    const cards = gridEl.querySelectorAll<HTMLElement>("[data-flip-id]");
+    if (cards.length === 0) return;
+    let measured = 0;
+    if (cards.length > virtCols) {
+      measured = cards[virtCols].offsetTop - cards[0].offsetTop;
+    } else {
+      measured = cards[0].offsetHeight + getLibraryGridGapPx(layout);
+    }
+    if (measured < 36) return;
+    setMeasuredStrideByLayout((prev) => {
+      const existing = prev[strideKey];
+      if (existing !== undefined && Math.abs(existing - measured) <= 2) {
+        return prev;
+      }
+      return { ...prev, [strideKey]: measured };
+    });
+  }, [suspended, layout, virtCols, strideKey, visibleEntries.length]);
+
+  // Smooth GPU FLIP animations when cards reorder (sort/pin/filter), change layout, or reflow on width resize
+  useFlipLayout(libraryGridRef, [layout, flipOrderKey], animateThumbnails);
 
   return (
     <div className="space-y-6">
@@ -822,7 +991,7 @@ export function LibraryView({
           )}
         </div>
 
-        <div className="pill-group">
+        <div className="pill-group flex-wrap">
           <button
             onClick={() => onCheckUpdates(false)}
             disabled={checkingUpdates}
@@ -908,6 +1077,7 @@ export function LibraryView({
           <button
             onClick={() => setToast(null)}
             className="text-muted hover:text-fg cursor-pointer text-base leading-none"
+            title="Dismiss"
           >
             ×
           </button>
@@ -956,7 +1126,9 @@ export function LibraryView({
                         } as React.CSSProperties)
                       : undefined
                   }
-                  className="surface-card card-lift group relative overflow-hidden rounded-2xl p-4 flex items-center gap-4 text-left cursor-pointer disabled:opacity-60"
+                  className={`surface-card ${
+                    animateThumbnails ? "card-lift" : ""
+                  } library-card-perf group relative overflow-hidden rounded-2xl p-4 flex items-center gap-4 text-left cursor-pointer disabled:opacity-60`}
                 >
                   {pal && (
                     <div
@@ -966,31 +1138,31 @@ export function LibraryView({
                       }}
                     />
                   )}
-                  {/* Smooth Blurred Backdrop (Last-Read Manga Panel -> Cover Fallback) */}
-                  {(item.lastPageUrl || item.coverUrl) && (
-                    <img
-                      src={item.lastPageUrl || item.coverUrl || ""}
-                      alt=""
-                      onError={(ev) => {
-                        if (
-                          item.coverUrl &&
-                          ev.currentTarget.src !== item.coverUrl
-                        ) {
-                          ev.currentTarget.src = item.coverUrl;
-                        } else {
+                  {/* Lightweight cover backdrop (uses small cover thumbnail, never a full-res manga page!) */}
+                  {animateThumbnails && item.coverUrl && (
+                    <div
+                      className="absolute inset-0 overflow-hidden pointer-events-none"
+                      style={{ contain: "strict" }}
+                    >
+                      <img
+                        src={item.coverUrl}
+                        alt=""
+                        decoding="async"
+                        onError={(ev) => {
                           ev.currentTarget.style.display = "none";
-                        }
-                      }}
-                      className="absolute inset-0 h-full w-full object-cover object-center scale-115 blur-xl opacity-45 group-hover:opacity-55 transition-opacity duration-300 pointer-events-none"
-                    />
+                        }}
+                        className="h-full w-full object-cover object-center scale-110 blur-md opacity-38 pointer-events-none"
+                      />
+                    </div>
                   )}
-                  <div className="absolute inset-0 bg-gradient-to-r from-surface/88 via-surface/68 to-surface/35 pointer-events-none" />
+                  <div className="absolute inset-0 bg-gradient-to-r from-surface/90 via-surface/72 to-surface/40 pointer-events-none" />
 
-                  <div className="relative z-10 h-22 w-15 rounded-xl overflow-hidden shrink-0 shadow-lg ring-1 ring-white/12">
+                  <div className="relative z-10 h-22 w-15 rounded-xl overflow-hidden shrink-0 shadow-md ring-1 ring-white/12">
                     <CoverImage
                       src={item.coverUrl}
                       alt={title}
                       eager
+                      animated={animateThumbnails}
                       className="h-full w-full"
                     />
                   </div>
@@ -1015,7 +1187,7 @@ export function LibraryView({
                     {item.totalPages > 0 && <div className="flex items-center gap-2.5">
                       <div className="h-1.5 flex-1 rounded-full bg-window/85 overflow-hidden">
                         <div
-                          className="h-full bg-accent rounded-full transition-all"
+                          className="h-full bg-accent rounded-full"
                           style={{ width: `${pct}%` }}
                         />
                       </div>
@@ -1025,7 +1197,7 @@ export function LibraryView({
                     </div>}
                   </div>
 
-                  <div className="relative z-10 px-4 py-2.5 rounded-full bg-accent text-accent-fg text-xs font-semibold inline-flex items-center gap-1.5 shadow-md group-hover:brightness-108 transition-all shrink-0">
+                  <div className="relative z-10 px-2.5 sm:px-4 py-2.5 rounded-full bg-accent text-accent-fg text-xs font-semibold inline-flex items-center gap-1.5 shadow-sm shrink-0">
                     {isBusy ? (
                       <Loader2 className="h-4 w-4 animate-spin" />
                     ) : (
@@ -1252,7 +1424,7 @@ export function LibraryView({
           </button>
 
           <div className="flex items-center gap-2 min-w-0">
-            <div className="relative w-48 sm:w-64 min-w-0">
+            <div className="relative w-44 sm:w-64 min-w-0">
               <Search className="h-4 w-4 text-muted absolute left-3.5 top-1/2 -translate-y-1/2 pointer-events-none" />
               <input
                 ref={searchInputRef}
@@ -1260,8 +1432,21 @@ export function LibraryView({
                 value={search}
                 onChange={(e) => setSearch(e.target.value)}
                 placeholder="Filter library (/)..."
-                className="h-9 w-full rounded-full border border-border/80 bg-surface pl-9.5 pr-4 text-[13px] text-fg focus:outline-none focus:border-accent/70 transition-colors"
+                className="h-9 w-full rounded-full border border-border/80 bg-surface pl-9.5 pr-8 text-[13px] text-fg focus:outline-none focus:border-accent/70 transition-colors"
               />
+              {search && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setSearch("");
+                    searchInputRef.current?.focus();
+                  }}
+                  className="absolute right-2.5 top-1/2 -translate-y-1/2 p-0.5 rounded-full text-muted hover:text-fg cursor-pointer"
+                  title="Clear filter"
+                >
+                  <X className="h-3.5 w-3.5" />
+                </button>
+              )}
             </div>
             <BadgePicker settings={settings} onChange={onUpdateSettings} />
           </div>
@@ -1271,7 +1456,7 @@ export function LibraryView({
       {/* Smart Dynamic Collections + Quick-Filter Bar */}
       <div className="flex flex-wrap items-center justify-between gap-2.5 -mt-2 text-xs">
         <div className="flex flex-wrap items-center gap-2">
-          <div className="relative flex flex-wrap items-center gap-1.5">
+          <div ref={smartPickerRef} className="relative flex flex-wrap items-center gap-1.5">
             <span className="text-[11px] text-muted inline-flex items-center gap-1">
               <Layers className="h-3 w-3 text-accent" />
               Smart
@@ -1322,6 +1507,7 @@ export function LibraryView({
                   <button
                     onClick={() => setShowSmartPicker(false)}
                     className="text-muted hover:text-fg cursor-pointer"
+                    title="Close"
                   >
                     <X className="h-3.5 w-3.5" />
                   </button>
@@ -1439,10 +1625,17 @@ export function LibraryView({
           ) : null}
         </div>
       ) : (
-        <div ref={libraryGridRef}>
+        <div
+          ref={libraryGridRef}
+          style={{
+            paddingTop: rowWindow.topSpacerPx > 0 ? `${rowWindow.topSpacerPx}px` : undefined,
+            paddingBottom: rowWindow.bottomSpacerPx > 0 ? `${rowWindow.bottomSpacerPx}px` : undefined,
+          }}
+        >
           {layout === "list" ? (
         <div className="rounded-xl border border-border bg-surface divide-y divide-border overflow-hidden">
-          {filtered.map((entry, idx) => {
+          {visibleEntries.map((entry, localIdx) => {
+            const idx = rowWindow.startIdx + localIdx;
             const displayTitle = pickEntryTitle(entry, titleLang);
             const hasNew = showUnread && (entry.unreadCount ?? 0) > 0;
             const totalCap = entry.latestAvailable ?? entry.totalChapters;
@@ -1496,7 +1689,7 @@ export function LibraryView({
                             ev.stopPropagation();
                             onSelectEntry(entry, "matcher");
                           }}
-                          className="inline-flex items-center gap-0.5 px-1.5 py-0.2 rounded bg-warning/20 text-warning text-[10px] font-semibold shrink-0 cursor-pointer"
+                          className="inline-flex items-center gap-0.5 px-1.5 py-0.5 leading-none rounded bg-warning/20 text-warning text-[10px] font-semibold shrink-0 cursor-pointer"
                           title="Bound source has failed multiple times — click to find replacement"
                         >
                           <AlertTriangle className="h-2.5 w-2.5" /> Source down
@@ -1508,7 +1701,7 @@ export function LibraryView({
                             ev.stopPropagation();
                             openUnread(entry);
                           }}
-                          className="px-1.5 py-0.2 rounded bg-accent text-accent-fg text-[10px] font-bold shrink-0 cursor-pointer"
+                          className="px-1.5 py-0.5 leading-none rounded bg-accent text-accent-fg text-[10px] font-bold shrink-0 cursor-pointer"
                         >
                           +{entry.unreadCount} UNREAD
                         </button>
@@ -1549,7 +1742,8 @@ export function LibraryView({
       ) : layout === "poster" ? (
         /* Layout: Cover Wall (Borderless Full-Bleed Poster Art) */
         <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-4 xl:grid-cols-5 2xl:grid-cols-6 min-[1960px]:grid-cols-7 gap-4">
-          {filtered.map((entry, idx) => {
+          {visibleEntries.map((entry, localIdx) => {
+            const idx = rowWindow.startIdx + localIdx;
             const displayTitle = pickEntryTitle(entry, titleLang);
             const hasNew = showUnread && (entry.unreadCount ?? 0) > 0;
             const isSelected = selectedIds.has(entry.id);
@@ -1562,7 +1756,9 @@ export function LibraryView({
                 data-flip-id={entry.id}
                 onClick={(ev) => handleEntryClick(ev, entry, idx)}
                 onContextMenu={(ev) => openContextMenu(ev, entry)}
-                className={`library-card-perf card-lift group relative aspect-[2/3] rounded-xl overflow-hidden cursor-pointer ${
+                className={`library-card-perf ${
+                  animateThumbnails ? "card-lift" : ""
+                } group relative aspect-[2/3] rounded-xl overflow-hidden cursor-pointer ${
                   isSelected
                     ? "ring-2 ring-accent surface-card-new"
                     : hasNew
@@ -1582,8 +1778,8 @@ export function LibraryView({
                 <CoverImage
                   src={entry.coverUrl}
                   alt={displayTitle}
+                  animated={animateThumbnails}
                   className="h-full w-full"
-                  imgClassName="group-hover:brightness-108"
                 />
 
                 {/* Top Left Badges */}
@@ -1621,8 +1817,8 @@ export function LibraryView({
                   )}
                 </div>
 
-                {/* Hover +1 Quick Action (top-right, unobtrusive) */}
-                {showIncrement && canIncrement(entry) && <button
+                {/* Hover +1 Quick Action (top-right, hidden while batch select checkbox occupies top-right) */}
+                {showIncrement && !batchMode && !isSelected && canIncrement(entry) && <button
                   onClick={(ev) => {
                     ev.stopPropagation();
                     handleIncrementProgress(entry);
@@ -1671,7 +1867,8 @@ export function LibraryView({
       ) : layout === "detailed" ? (
         /* Layout: Wide Editorial Cards (Rich Desktop Metadata View) */
         <div className="grid grid-cols-1 lg:grid-cols-2 2xl:grid-cols-3 gap-4">
-          {filtered.map((entry, idx) => {
+          {visibleEntries.map((entry, localIdx) => {
+            const idx = rowWindow.startIdx + localIdx;
             const displayTitle = pickEntryTitle(entry, titleLang);
             const subtitle =
               entry.titleRomaji !== displayTitle
@@ -1694,7 +1891,9 @@ export function LibraryView({
                 data-flip-id={entry.id}
                 onClick={(ev) => handleEntryClick(ev, entry, idx)}
                 onContextMenu={(ev) => openContextMenu(ev, entry)}
-                className={`library-card-perf card-lift group relative rounded-xl p-3.5 flex gap-4 cursor-pointer ${
+                className={`library-card-perf ${
+                  animateThumbnails ? "card-lift" : ""
+                } group relative rounded-xl p-3.5 flex gap-4 cursor-pointer ${
                   isSelected
                     ? "ring-2 ring-accent surface-card-new"
                     : hasNew
@@ -1719,6 +1918,7 @@ export function LibraryView({
                   <CoverImage
                     src={entry.coverUrl}
                     alt={displayTitle}
+                    animated={animateThumbnails}
                     className="h-full w-full"
                   />
                   {entry.pinned && (
@@ -1782,12 +1982,12 @@ export function LibraryView({
                       </span>
                       {(settings?.showCountryBadges ?? true) &&
                         entry.countryOfOrigin && (
-                          <span className="px-1.5 py-0.2 rounded bg-window text-muted font-medium">
+                          <span className="px-1.5 py-0.5 leading-none rounded bg-window text-muted font-medium">
                             {entry.countryOfOrigin}
                           </span>
                         )}
                       {entry.privateMode && (
-                        <span className="inline-flex items-center gap-0.5 px-1.5 py-0.2 rounded bg-danger/15 text-danger font-medium">
+                        <span className="inline-flex items-center gap-0.5 px-1.5 py-0.5 leading-none rounded bg-danger/15 text-danger font-medium">
                           <Lock className="h-2.5 w-2.5" /> Private
                         </span>
                       )}
@@ -1797,14 +1997,14 @@ export function LibraryView({
                             ev.stopPropagation();
                             onSelectEntry(entry, "matcher");
                           }}
-                          className="inline-flex items-center gap-0.5 px-1.5 py-0.2 rounded bg-warning/20 text-warning font-semibold cursor-pointer"
+                          className="inline-flex items-center gap-0.5 px-1.5 py-0.5 leading-none rounded bg-warning/20 text-warning font-semibold cursor-pointer"
                           title="Bound source has failed multiple times — find healthy replacement"
                         >
                           <AlertTriangle className="h-2.5 w-2.5" /> Source down
                         </button>
                       )}
                       {showAdult && entry.isAdult && (
-                        <span className="px-1.5 py-0.2 rounded bg-danger/20 text-danger font-semibold">
+                        <span className="px-1.5 py-0.5 leading-none rounded bg-danger/20 text-danger font-semibold">
                           18+
                         </span>
                       )}
@@ -1829,7 +2029,7 @@ export function LibraryView({
                         (totalCap || entry.progress > 0) && (
                           <div className="h-1.5 w-full rounded-full bg-window overflow-hidden">
                             <div
-                              className="h-full bg-accent rounded-full transition-all"
+                              className="h-full bg-accent rounded-full"
                               style={{
                                 width: `${totalCap ? progressPct : 18}%`,
                               }}
@@ -1884,7 +2084,8 @@ export function LibraryView({
         </div>
       ) : (
         <div className={gridClass}>
-          {filtered.map((entry, idx) => {
+          {visibleEntries.map((entry, localIdx) => {
+            const idx = rowWindow.startIdx + localIdx;
             const displayTitle = pickEntryTitle(entry, titleLang);
             const upd = updatesByEntry[entry.id];
             const hasNew = showUnread && (entry.unreadCount ?? 0) > 0;
@@ -1903,7 +2104,9 @@ export function LibraryView({
                 data-flip-id={entry.id}
                 onClick={(ev) => handleEntryClick(ev, entry, idx)}
                 onContextMenu={(ev) => openContextMenu(ev, entry)}
-                className={`library-card-perf card-lift group rounded-xl overflow-hidden flex flex-col cursor-pointer ${
+                className={`library-card-perf ${
+                  animateThumbnails ? "card-lift" : ""
+                } group rounded-xl overflow-hidden flex flex-col cursor-pointer ${
                   isSelected
                     ? "ring-2 ring-accent surface-card-new"
                     : hasNew
@@ -1927,8 +2130,8 @@ export function LibraryView({
                   <CoverImage
                     src={entry.coverUrl}
                     alt={displayTitle}
+                    animated={animateThumbnails}
                     className="h-full w-full"
-                    imgClassName="group-hover:brightness-105"
                   />
 
                   {/* Top Left Badges */}
@@ -2001,7 +2204,7 @@ export function LibraryView({
                 {(settings?.showProgressBars ?? true) && totalCap && (
                   <div className="h-1 w-full bg-window">
                     <div
-                      className="h-full bg-accent transition-all"
+                      className="h-full bg-accent"
                       style={{ width: `${progressPct}%` }}
                     />
                   </div>
@@ -2096,7 +2299,7 @@ export function LibraryView({
             <div
               style={{ left: contextMenu.x, top: contextMenu.y }}
               onClick={(ev) => ev.stopPropagation()}
-              className="animate-fade-soft fixed z-50 w-62 rounded-xl border border-border bg-surface/98 text-fg shadow-2xl backdrop-blur-md p-1.5 text-xs space-y-1"
+              className="animate-fade-soft fixed z-50 w-62 max-h-[calc(100vh-24px)] overflow-y-auto rounded-xl border border-border bg-surface/98 text-fg shadow-2xl backdrop-blur-md p-1.5 text-xs space-y-1"
             >
               <div className="px-2.5 py-1.5 border-b border-border/70">
                 <div className="font-semibold truncate">{title}</div>
@@ -2248,7 +2451,7 @@ export function LibraryView({
         })()}
       {/* Floating Multi-Select Batch Action Pill Bar (Ctrl+Click / Shift+Click) */}
       {(batchMode || selectedIds.size > 0) && (
-        <div className="animate-fade-soft fixed bottom-5 left-1/2 -translate-x-1/2 z-40 max-w-[96vw] rounded-2xl border border-accent/45 bg-surface/96 backdrop-blur-xl px-4 py-2.5 shadow-2xl flex flex-wrap items-center justify-center gap-2.5 text-xs">
+        <div className="animate-fade-soft fixed bottom-18 md:bottom-5 left-1/2 -translate-x-1/2 z-40 max-w-[96vw] rounded-2xl border border-accent/45 bg-surface/96 backdrop-blur-xl px-4 py-2.5 shadow-2xl flex flex-wrap items-center justify-center gap-2.5 text-xs">
           <div className="flex items-center gap-2 pr-1">
             <span className="font-bold text-accent tabular-nums">
               {selectedIds.size} selected

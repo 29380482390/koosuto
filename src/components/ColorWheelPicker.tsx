@@ -229,6 +229,9 @@ export function ColorWheelPicker({
         onPointerUp={() => {
           draggingRef.current = false;
         }}
+        onPointerCancel={() => {
+          draggingRef.current = false;
+        }}
       />
 
       <div className="flex-1 w-full space-y-3 text-xs">
@@ -288,7 +291,7 @@ export function ColorWheelPicker({
                   setHsl(hexToHsl(swatch));
                   onChange(swatch);
                 }}
-                className={`h-6 w-6 rounded-full border transition-transform hover:scale-110 cursor-pointer ${
+                className={`keep-circle h-6 w-6 rounded-full border transition-transform hover:scale-110 cursor-pointer ${
                   hexDraft.toLowerCase() === swatch
                     ? "border-fg ring-2 ring-accent/50"
                     : "border-border"

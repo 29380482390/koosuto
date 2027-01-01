@@ -44,6 +44,7 @@ import {
   CalendarClock,
   ExternalLink,
   Wand2,
+  SlidersHorizontal,
 } from "lucide-react";
 import {
   api,
@@ -116,9 +117,9 @@ export function MangaDetailModal({
   onLibraryChanged,
   onOpenReader,
 }: MangaDetailModalProps) {
-  const [mode, setMode] = useState<"matcher" | "chapters" | "related" | "cover">(
-    initialMode ?? (entry.binding ? "chapters" : "matcher")
-  );
+  const [mode, setMode] = useState<
+    "matcher" | "chapters" | "related" | "cover" | "info"
+  >(initialMode ?? (entry.binding ? "chapters" : "matcher"));
   const [showRetrackModal, setShowRetrackModal] = useState(false);
   const [unbindingTrack, setUnbindingTrack] = useState(false);
   // Shared-Element Cover Morph (Grid Card -> Modal Poster)
@@ -203,16 +204,25 @@ export function MangaDetailModal({
   const [error, setError] = useState<string | null>(null);
 
   const focusChapterRef = useRef<HTMLDivElement | null>(null);
+  const noticeTimerRef = useRef<number | null>(null);
   const displayTitle = pickEntryTitle(entry, titleLanguage);
 
-  // Close on Escape
+  // Close on Escape (yield to nested Retrack modal when open)
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
-      if (e.key === "Escape") onClose();
+      if (e.key === "Escape" && !showRetrackModal) onClose();
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [onClose]);
+  }, [onClose, showRetrackModal]);
+
+  useEffect(() => {
+    return () => {
+      if (noticeTimerRef.current !== null) {
+        window.clearTimeout(noticeTimerRef.current);
+      }
+    };
+  }, []);
 
   const isUrlQuery = /^https?:\/\//i.test(customQuery.trim());
 
@@ -604,7 +614,13 @@ export function MangaDetailModal({
 
   const showTempNotice = (msg: string) => {
     setNotice(msg);
-    window.setTimeout(() => setNotice(null), 2600);
+    if (noticeTimerRef.current !== null) {
+      window.clearTimeout(noticeTimerRef.current);
+    }
+    noticeTimerRef.current = window.setTimeout(() => {
+      noticeTimerRef.current = null;
+      setNotice(null);
+    }, 2600);
   };
 
   const handleBind = async (cand: SourceMatchCandidate) => {
@@ -971,7 +987,7 @@ export function MangaDetailModal({
 
                 <button
                   onClick={onClose}
-                  className="p-2 rounded-lg bg-surface/80 hover:bg-surface border border-border text-muted hover:text-fg cursor-pointer shrink-0"
+                  className="btn-surface h-9 w-9 inline-flex items-center justify-center rounded-full bg-surface/80 hover:bg-surface text-muted hover:text-fg cursor-pointer shrink-0"
                   title="Close (Esc)"
                 >
                   <X className="h-4 w-4" />
@@ -1068,6 +1084,27 @@ export function MangaDetailModal({
                         Related
                       </button>
                     )}
+
+                  <button
+                    onClick={() =>
+                      setMode((m) =>
+                        m === "info"
+                          ? entry.binding
+                            ? "chapters"
+                            : "matcher"
+                          : "info"
+                      )
+                    }
+                    className={`pill-btn lg:hidden inline-flex items-center gap-1.5 h-9 px-3 text-xs font-medium cursor-pointer ${
+                      mode === "info"
+                        ? "bg-accent text-accent-fg !border-accent"
+                        : "bg-surface/90 text-muted hover:text-fg"
+                    }`}
+                    title="Tracker progress, status, score, reader mode & lists"
+                  >
+                    <SlidersHorizontal className="h-3.5 w-3.5" />
+                    Info
+                  </button>
 
                   <button
                     onClick={handleTogglePin}
@@ -1253,7 +1290,11 @@ export function MangaDetailModal({
         {/* Main 2-Column Workspace */}
         <div className="flex-1 min-h-0 grid grid-cols-1 lg:grid-cols-[1fr_285px] overflow-hidden">
           {/* Left / Main Scrollable Area: Chapters OR Cross-Extension Matcher OR Related */}
-          <div className="overflow-y-auto p-4 md:p-5 space-y-4">
+          <div
+            className={`overflow-y-auto p-4 md:p-5 space-y-4 ${
+              mode === "info" ? "hidden lg:block" : ""
+            }`}
+          >
             {/* Editorial AniList Synopsis (Collapsible) */}
             {mediaDetails?.description && (
               <div className="rounded-xl border border-border/75 bg-surface/65 px-4 py-3 text-xs space-y-1.5">
@@ -1679,7 +1720,7 @@ export function MangaDetailModal({
                               <span className="font-semibold text-fg truncate">
                                 {cand.sourceName}
                               </span>
-                              <span className="uppercase px-1.5 py-0.2 rounded bg-window border border-border">
+                              <span className="uppercase px-1.5 py-0.5 leading-none rounded bg-window border border-border">
                                 {cand.sourceLang}
                               </span>
                               <span className="ml-auto tabular-nums">
@@ -2051,6 +2092,11 @@ export function MangaDetailModal({
                                   )
                                 }
                                 className="p-0.5 text-accent cursor-pointer shrink-0"
+                                title={
+                                  isChecked
+                                    ? "Deselect chapter"
+                                    : "Select chapter (Shift+Click for range)"
+                                }
                               >
                                 {isChecked ? (
                                   <CheckSquare className="h-4 w-4" />
@@ -2088,12 +2134,12 @@ export function MangaDetailModal({
                                   {ch.rawName}
                                 </span>
                                 {hist && !isRead && hist.pageIndex > 0 && (
-                                  <span className="px-1.5 py-0.2 rounded bg-accent/15 text-accent text-[10px] font-medium shrink-0">
+                                  <span className="px-1.5 py-0.5 leading-none rounded bg-accent/15 text-accent text-[10px] font-medium shrink-0">
                                     Page {hist.pageIndex + 1}{hist.totalPages > 0 ? `/${hist.totalPages}` : ""}
                                   </span>
                                 )}
                                 {ch.isOutlier && (
-                                  <span className="text-[10px] px-1.5 py-0.2 rounded bg-warning/20 text-warning shrink-0">
+                                  <span className="text-[10px] px-1.5 py-0.5 leading-none rounded bg-warning/20 text-warning shrink-0">
                                     Outlier
                                   </span>
                                 )}
@@ -2118,7 +2164,7 @@ export function MangaDetailModal({
                                       ev.stopPropagation();
                                       setExpandedAltId(showAlts ? null : ch.id);
                                     }}
-                                    className="inline-flex items-center gap-0.5 px-1.5 py-0.2 rounded bg-window border border-border hover:border-accent text-fg cursor-pointer"
+                                    className="inline-flex items-center gap-0.5 px-1.5 py-0.5 leading-none rounded bg-window border border-border hover:border-accent text-fg cursor-pointer"
                                   >
                                     <Layers className="h-2.5 w-2.5" />+
                                     {ch.alternatives.length} group(s)
@@ -2236,8 +2282,12 @@ export function MangaDetailModal({
             )}
           </div>
 
-          {/* Right Info & AniList Tracker Rail */}
-          <aside className="hidden lg:flex flex-col border-l border-border bg-header/40 overflow-y-auto p-4 space-y-4 text-xs">
+          {/* Right Info & AniList Tracker Rail (also accessible via Info tab on < lg screens) */}
+          <aside
+            className={`${
+              mode === "info" ? "flex" : "hidden lg:flex"
+            } flex-col lg:border-l border-border bg-header/40 overflow-y-auto p-4 space-y-4 text-xs`}
+          >
             {/* AniList Progress & Metadata Card */}
             <div className="rounded-xl border border-border bg-surface p-3.5 space-y-3">
               <div className="flex items-center justify-between">
@@ -2275,6 +2325,7 @@ export function MangaDetailModal({
                       onClick={() => handleSetProgress(entry.progress - 1)}
                       disabled={entry.progress <= 0}
                       className="p-1 rounded border border-border bg-window hover:border-accent cursor-pointer disabled:opacity-40"
+                      title="Decrease chapters read"
                     >
                       <Minus className="h-3 w-3" />
                     </button>
@@ -2286,6 +2337,7 @@ export function MangaDetailModal({
                       onClick={() => handleSetProgress(entry.progress + 1)}
                       disabled={latestKnownTotal != null && entry.progress + 1 > latestKnownTotal}
                       className="p-1 rounded border border-border bg-window hover:border-accent cursor-pointer disabled:opacity-40"
+                      title="Increase chapters read"
                     >
                       <Plus className="h-3 w-3" />
                     </button>
@@ -2506,6 +2558,7 @@ export function MangaDetailModal({
                     type="submit"
                     disabled={savingCustomLists || !newCustomListDraft.trim()}
                     className="px-2.5 py-1 rounded-full bg-accent text-accent-fg text-[11px] font-semibold cursor-pointer disabled:opacity-45"
+                    title="Add custom list"
                   >
                     +
                   </button>

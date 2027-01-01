@@ -89,6 +89,7 @@ pub struct AppSettings {
     pub show_unread_badges: bool,
     pub show_increment_button: bool,
     pub show_progress_bars: bool,
+    pub animate_library_thumbnails: bool,
     // Reader Defaults & Presets
     pub reader_default_mode: String, // "long-strip" | "single-ltr" | "spread-ltr" | "single-rtl" | "spread-rtl"
     pub reader_default_zoom: String, // "fit-height" | "fit-width" | "original"
@@ -168,6 +169,7 @@ impl Default for AppSettings {
             show_unread_badges: true,
             show_increment_button: false,
             show_progress_bars: true,
+            animate_library_thumbnails: true,
             reader_default_mode: "long-strip".to_string(),
             reader_default_zoom: "fit-height".to_string(),
             reader_strip_width_pct: 72,
@@ -444,12 +446,21 @@ mod tests {
         })?;
         let mut settings = db.get_settings()?;
         assert!(!settings.show_country_badges && !settings.show_increment_button);
-        assert!(settings.show_adult_badges && settings.show_unread_badges);
+        assert!(
+            settings.show_adult_badges
+                && settings.show_unread_badges
+                && settings.animate_library_thumbnails
+        );
         settings.show_adult_badges = false;
         settings.show_increment_button = true;
+        settings.animate_library_thumbnails = false;
         db.save_settings(&settings)?;
         let saved = db.get_settings()?;
-        assert!(!saved.show_country_badges && !saved.show_adult_badges);
+        assert!(
+            !saved.show_country_badges
+                && !saved.show_adult_badges
+                && !saved.animate_library_thumbnails
+        );
         assert!(saved.show_increment_button && saved.show_unread_badges);
         Ok(())
     }

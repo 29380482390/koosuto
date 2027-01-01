@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { memo, useEffect, useRef, useState } from "react";
 
 interface CoverImageProps {
   src: string | null | undefined;
@@ -7,19 +7,40 @@ interface CoverImageProps {
   className?: string;
   imgClassName?: string;
   eager?: boolean;
+  /** When false, disables shimmer/fade-in transitions for ultra-lightweight rendering. */
+  animated?: boolean;
 }
 
-/** Smooth fade-in cover image with subtle themed shimmer placeholder until decoded. */
-export function CoverImage({
+/**
+ * Bounded LRU set of cover URLs already decoded in this session.
+ * When virtualized library rows scroll back into view, previously decoded covers
+ * mount at opacity: 1 immediately with zero shimmer or fade-in flicker.
+ */
+const DECODED_COVERS = new Set<string>();
+const MAX_DECODED_COVERS = 600;
+
+function markCoverDecoded(url: string) {
+  if (DECODED_COVERS.has(url)) return;
+  if (DECODED_COVERS.size >= MAX_DECODED_COVERS) {
+    const oldest = DECODED_COVERS.values().next().value;
+    if (oldest) DECODED_COVERS.delete(oldest);
+  }
+  DECODED_COVERS.add(url);
+}
+
+/** Lightweight cover image with zero-flicker decoded cache and optional fade/shimmer animations. */
+export const CoverImage = memo(function CoverImage({
   src,
   alt,
   fallbackText,
   className = "h-full w-full",
   imgClassName = "",
   eager = false,
+  animated = true,
 }: CoverImageProps) {
   const imgRef = useRef<HTMLImageElement | null>(null);
-  const [loaded, setLoaded] = useState(false);
+  const alreadyDecoded = Boolean(src && DECODED_COVERS.has(src));
+  const [loaded, setLoaded] = useState(alreadyDecoded);
   const [failed, setFailed] = useState(false);
 
   useEffect(() => {
@@ -28,7 +49,13 @@ export function CoverImage({
       setLoaded(false);
       return;
     }
-    if (imgRef.current && imgRef.current.complete && imgRef.current.naturalWidth > 0) {
+    if (
+      DECODED_COVERS.has(src) ||
+      (imgRef.current &&
+        imgRef.current.complete &&
+        imgRef.current.naturalWidth > 0)
+    ) {
+      markCoverDecoded(src);
       setLoaded(true);
     } else {
       setLoaded(false);
@@ -48,21 +75,28 @@ export function CoverImage({
   return (
     <div className={`${className} relative overflow-hidden bg-window`}>
       {!loaded && (
-        <div className="skeleton-shimmer absolute inset-0 pointer-events-none" />
+        <div
+          className={`${
+            animated ? "skeleton-shimmer" : "bg-surface/70"
+          } absolute inset-0 pointer-events-none`}
+        />
       )}
       <img
         ref={imgRef}
         src={src}
         alt={alt}
-        loading={eager ? "eager" : "lazy"}
+        loading={eager || alreadyDecoded ? "eager" : "lazy"}
         decoding="async"
         draggable={false}
-        onLoad={() => setLoaded(true)}
+        onLoad={() => {
+          markCoverDecoded(src);
+          setLoaded(true);
+        }}
         onError={() => setFailed(true)}
-        className={`cover-fade h-full w-full object-cover ${
-          loaded ? "opacity-100" : "opacity-0"
-        } ${imgClassName}`}
+        className={`h-full w-full object-cover ${
+          animated && !alreadyDecoded ? "cover-fade" : ""
+        } ${loaded || !animated ? "opacity-100" : "opacity-0"} ${imgClassName}`}
       />
     </div>
   );
-}
+});

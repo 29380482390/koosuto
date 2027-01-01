@@ -55,35 +55,40 @@ export function WindowControls() {
   };
 
   return (
-    <div className="pill-group pill-compact shrink-0 ml-1" data-tauri-drag-region="false">
-      <button
-        type="button"
-        onClick={handleMinimize}
-        className="pill-btn h-[30px] w-[30px] px-0 inline-flex items-center justify-center bg-window/75 text-muted hover:text-fg cursor-pointer"
-        title="Minimize"
-      >
-        <Minus className="h-3.5 w-3.5" />
-      </button>
-      <button
-        type="button"
-        onClick={handleToggleMaximize}
-        className="pill-btn h-[30px] w-[30px] px-0 inline-flex items-center justify-center bg-window/75 text-muted hover:text-fg cursor-pointer"
-        title={maximized ? "Restore" : "Maximize"}
-      >
-        {maximized ? (
-          <Copy className="h-3 w-3" />
-        ) : (
-          <Square className="h-3 w-3" />
-        )}
-      </button>
-      <button
-        type="button"
-        onClick={handleClose}
-        className="pill-btn h-[30px] w-[30px] px-0 inline-flex items-center justify-center bg-window/75 text-muted hover:bg-danger hover:text-white hover:!border-danger cursor-pointer"
-        title="Close"
-      >
-        <X className="h-3.5 w-3.5" />
-      </button>
+    <div
+      className="flex items-center shrink-0 pl-1.5 ml-0.5 border-l border-border/65"
+      data-tauri-drag-region="false"
+    >
+      <div className="pill-group pill-compact">
+        <button
+          type="button"
+          onClick={handleMinimize}
+          className="pill-btn h-8 w-8 sm:h-9 sm:w-9 px-0 bg-window/75 text-muted hover:text-fg cursor-pointer"
+          title="Minimize"
+        >
+          <Minus className="h-3.5 w-3.5" />
+        </button>
+        <button
+          type="button"
+          onClick={handleToggleMaximize}
+          className="pill-btn h-8 w-8 sm:h-9 sm:w-9 px-0 bg-window/75 text-muted hover:text-fg cursor-pointer"
+          title={maximized ? "Restore" : "Maximize"}
+        >
+          {maximized ? (
+            <Copy className="h-3 w-3" />
+          ) : (
+            <Square className="h-3 w-3" />
+          )}
+        </button>
+        <button
+          type="button"
+          onClick={handleClose}
+          className="pill-btn h-8 w-8 sm:h-9 sm:w-9 px-0 bg-window/75 text-muted hover:bg-danger hover:text-white hover:!border-danger cursor-pointer"
+          title="Close"
+        >
+          <X className="h-3.5 w-3.5" />
+        </button>
+      </div>
     </div>
   );
 }

@@ -7,7 +7,45 @@ interface RelRect {
   height: number;
 }
 
+const flipCleanupMap = new WeakMap<HTMLElement, () => void>();
+
+function clearFlipInline(el: HTMLElement) {
+  const prevCleanup = flipCleanupMap.get(el);
+  if (prevCleanup) {
+    prevCleanup();
+  }
+}
+
+function attachFlipCleanup(el: HTMLElement, durationMs: number) {
+  clearFlipInline(el);
+  let done = false;
+  const finish = () => {
+    if (done) return;
+    done = true;
+    window.clearTimeout(timer);
+    el.removeEventListener("transitionend", onEnd);
+    el.style.transition = "";
+    el.style.transformOrigin = "";
+    el.style.transform = "";
+    el.style.opacity = "";
+    if (flipCleanupMap.get(el) === finish) {
+      flipCleanupMap.delete(el);
+    }
+  };
+  const onEnd = (e: TransitionEvent) => {
+    if (e.target !== el || e.propertyName !== "transform") return;
+    finish();
+  };
+  const timer = window.setTimeout(finish, durationMs + 90);
+  el.addEventListener("transitionend", onEnd);
+  flipCleanupMap.set(el, finish);
+}
+
 function measureRelativeRects(container: HTMLElement, nodes: HTMLElement[]) {
+  // Clear any in-flight FLIP transforms so destinations are always measured cleanly
+  for (const el of nodes) {
+    clearFlipInline(el);
+  }
   const containerRect = container.getBoundingClientRect();
   const rects = new Map<string, RelRect>();
   for (const el of nodes) {
@@ -32,13 +70,18 @@ function measureRelativeRects(container: HTMLElement, nodes: HTMLElement[]) {
  */
 export function useFlipLayout(
   containerRef: React.RefObject<HTMLElement | null>,
-  deps: readonly unknown[]
+  deps: readonly unknown[],
+  enabled = true
 ) {
   const prevRectsRef = useRef<Map<string, RelRect>>(new Map());
   const prevLayoutModeRef = useRef<unknown>(deps[0]);
   const prevWidthRef = useRef<number>(0);
 
   useLayoutEffect(() => {
+    if (!enabled) {
+      prevRectsRef.current = new Map();
+      return;
+    }
     const container = containerRef.current;
     if (!container) return;
 
@@ -111,13 +154,7 @@ export function useFlipLayout(
             "transform 300ms cubic-bezier(0.22, 1, 0.36, 1), opacity 220ms ease-out";
           el.style.transform = "";
           el.style.opacity = "";
-
-          const cleanup = () => {
-            el.style.transition = "";
-            el.style.transformOrigin = "";
-            el.removeEventListener("transitionend", cleanup);
-          };
-          el.addEventListener("transitionend", cleanup);
+          attachFlipCleanup(el, 300);
         }
       }
     }
@@ -126,10 +163,11 @@ export function useFlipLayout(
     prevLayoutModeRef.current = deps[0];
     prevWidthRef.current = container.clientWidth;
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, deps);
+  }, [...deps, enabled]);
 
   // Only animate column reflows when container WIDTH actually changes (never on height/scroll updates)
   useLayoutEffect(() => {
+    if (!enabled) return;
     const container = containerRef.current;
     if (!container || typeof ResizeObserver === "undefined") return;
     prevWidthRef.current = container.clientWidth;
@@ -142,6 +180,11 @@ export function useFlipLayout(
           prevWidthRef.current > 0 && Math.abs(nextWidth - prevWidthRef.current) > 2;
         prevWidthRef.current = nextWidth;
 
+        // Skip layout reads completely when only container height changed (e.g. scrolling/image loads)
+        if (!widthChanged) {
+          return;
+        }
+
         const nodes = Array.from(
           container.querySelectorAll<HTMLElement>("[data-flip-id]")
         );
@@ -149,11 +192,6 @@ export function useFlipLayout(
           container,
           nodes
         );
-
-        if (!widthChanged) {
-          prevRectsRef.current = nextRects;
-          return;
-        }
 
         const reducedMotion = window.matchMedia(
           "(prefers-reduced-motion: reduce)"
@@ -184,11 +222,7 @@ export function useFlipLayout(
               el.style.transition =
                 "transform 260ms cubic-bezier(0.22, 1, 0.36, 1)";
               el.style.transform = "";
-              const cleanup = () => {
-                el.style.transition = "";
-                el.removeEventListener("transitionend", cleanup);
-              };
-              el.addEventListener("transitionend", cleanup);
+              attachFlipCleanup(el, 260);
             }
           }
         }
@@ -200,5 +234,5 @@ export function useFlipLayout(
       if (raf) cancelAnimationFrame(raf);
       ro.disconnect();
     };
-  }, [containerRef]);
+  }, [containerRef, enabled]);
 }

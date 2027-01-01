@@ -331,6 +331,7 @@ export interface AppSettings {
   showUnreadBadges: boolean;
   showIncrementButton: boolean;
   showProgressBars: boolean;
+  animateLibraryThumbnails?: boolean;
   // Reader Defaults & Presets
   readerDefaultMode:
     | "long-strip"

@@ -272,7 +272,7 @@ export function ActivityStatsDrawer({
     >
       <div
         onClick={(e) => e.stopPropagation()}
-        className="animate-modal-surface w-full max-w-xl h-full bg-window border-l border-border/80 shadow-2xl flex flex-col overflow-hidden"
+        className="animate-drawer-in w-full max-w-xl h-full bg-window border-l border-border/80 shadow-2xl flex flex-col overflow-hidden"
       >
         {/* Drawer Header */}
         <div className="px-5 py-4 border-b border-border/80 bg-header flex items-center justify-between gap-3 shrink-0">
@@ -292,8 +292,8 @@ export function ActivityStatsDrawer({
         </div>
 
         {/* Drawer Tab Switcher */}
-        <div className="px-5 pt-3.5 pb-3 border-b border-border/80 flex items-center justify-between gap-2 shrink-0">
-          <div className="pill-group">
+        <div className="px-5 pt-3.5 pb-3 border-b border-border/80 flex flex-wrap items-center justify-between gap-2 shrink-0">
+          <div className="pill-group flex-wrap">
             {(
               [
                 ["stats", "AniList Stats", BarChart3],

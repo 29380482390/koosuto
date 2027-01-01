@@ -7,6 +7,7 @@ const choices = [
   ["showIncrementButton", "+1 · Mark next chapter read"],
   ["showAdultBadges", "18+ label"],
   ["showCountryBadges", "Country of origin"],
+  ["animateLibraryThumbnails", "Animated thumbnails"],
 ] as const;
 
 interface Props {

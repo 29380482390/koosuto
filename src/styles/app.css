@@ -128,47 +128,42 @@ svg.lucide * {
  * Avoids background-clip: padding-box (which creates dark inner corner seams on WebKitGTK)
  * and uses soft translucent borders + subtle 1px optical halo on hover instead of harsh high-contrast 1px strokes.
  */
-.surface-card {
-  background-color: var(--os-surface-bg);
-  border: 1px solid color-mix(in srgb, var(--os-border) 82%, transparent);
-  box-shadow: inset 0 1px 0 color-mix(in srgb, var(--os-window-fg) 4%, transparent);
-}
+@layer components {
+  .surface-card {
+    background-color: var(--os-surface-bg);
+    border: 1px solid color-mix(in srgb, var(--os-border) 82%, transparent);
+  }
 
-.surface-card:hover {
-  border-color: color-mix(in srgb, var(--os-accent-bg) 48%, var(--os-border));
-  background-color: color-mix(in srgb, var(--os-surface-bg) 95%, var(--os-accent-bg) 5%);
-  box-shadow:
-    0 0 0 1px color-mix(in srgb, var(--os-accent-bg) 16%, transparent),
-    0 8px 22px -6px rgba(0, 0, 0, 0.42);
-}
+  .surface-card:hover {
+    border-color: color-mix(in srgb, var(--os-accent-bg) 52%, var(--os-border));
+    background-color: color-mix(in srgb, var(--os-surface-bg) 95%, var(--os-accent-bg) 5%);
+    box-shadow: 0 0 0 1px color-mix(in srgb, var(--os-accent-bg) 18%, transparent);
+  }
 
-.surface-card-new {
-  background-color: var(--os-surface-bg);
-  border: 1px solid color-mix(in srgb, var(--os-accent-bg) 58%, var(--os-border));
-  box-shadow:
-    0 0 0 1px color-mix(in srgb, var(--os-accent-bg) 20%, transparent),
-    0 6px 20px -6px color-mix(in srgb, var(--os-accent-bg) 20%, rgba(0, 0, 0, 0.48));
-}
+  .surface-card-new {
+    background-color: var(--os-surface-bg);
+    border: 1px solid color-mix(in srgb, var(--os-accent-bg) 62%, var(--os-border));
+    box-shadow: 0 0 0 1px color-mix(in srgb, var(--os-accent-bg) 22%, transparent);
+  }
 
-.surface-card-new:hover {
-  border-color: color-mix(in srgb, var(--os-accent-bg) 72%, var(--os-border));
-  box-shadow:
-    0 0 0 1px color-mix(in srgb, var(--os-accent-bg) 28%, transparent),
-    0 10px 26px -6px color-mix(in srgb, var(--os-accent-bg) 24%, rgba(0, 0, 0, 0.5));
-}
+  .surface-card-new:hover {
+    border-color: color-mix(in srgb, var(--os-accent-bg) 78%, var(--os-border));
+    box-shadow: 0 0 0 1px color-mix(in srgb, var(--os-accent-bg) 34%, transparent);
+  }
 
-.btn-surface {
-  border: 1px solid color-mix(in srgb, var(--os-border) 85%, transparent);
-  transition:
-    background-color 150ms ease,
-    border-color 150ms ease,
-    color 150ms ease,
-    box-shadow 150ms ease;
-}
+  .btn-surface {
+    border: 1px solid color-mix(in srgb, var(--os-border) 85%, transparent);
+    transition:
+      background-color 150ms ease,
+      border-color 150ms ease,
+      color 150ms ease,
+      box-shadow 150ms ease;
+  }
 
-.btn-surface:hover {
-  border-color: color-mix(in srgb, var(--os-accent-bg) 46%, var(--os-border));
-  box-shadow: 0 0 0 1px color-mix(in srgb, var(--os-accent-bg) 14%, transparent);
+  .btn-surface:hover {
+    border-color: color-mix(in srgb, var(--os-accent-bg) 46%, var(--os-border));
+    box-shadow: 0 0 0 1px color-mix(in srgb, var(--os-accent-bg) 14%, transparent);
+  }
 }
 
 /* Remove jarring native browser/WebKitGTK focus boxes on click or Tab */
@@ -246,22 +241,20 @@ input[type="checkbox"]:checked::after {
   transform: scale(1);
 }
 
-/* Make standalone pill buttons & inputs respect the Settings -> Roundness override (keeps avatars/dots circular) */
-button.rounded-full,
+/* Make standalone pill buttons & inputs respect the Settings -> Roundness override (keeps avatars/dots/swatches circular) */
+button.rounded-full:not(.keep-circle),
 input.rounded-full {
   border-radius: var(--ui-radius-pill-outer);
-  transition: border-radius 180ms var(--ease-out-smooth), background-color 150ms ease, border-color 150ms ease, color 150ms ease;
 }
 
-/* Smooth roundness morphing on cards & panels */
-.surface-card,
-.surface-card-new {
-  transition:
-    transform 200ms var(--ease-out-smooth),
-    border-color 160ms ease,
-    box-shadow 180ms ease,
-    background-color 160ms ease,
-    border-radius 180ms var(--ease-out-smooth);
+/* Lightweight border & background transitions on cards (zero blurred shadow repaint cost!) */
+@layer components {
+  .surface-card,
+  .surface-card-new {
+    transition:
+      border-color 140ms ease,
+      background-color 140ms ease;
+  }
 }
 
 /* Container-queried header search bar: Ctrl+K badge & placeholder never collide at ANY width */
@@ -291,65 +284,72 @@ input.rounded-full {
 }
 
 /* Connected Pill Button Groups (uniform heights, centered icons, outer/inner radii driven by Settings -> Roundness) */
-.pill-group {
-  display: inline-flex;
-  align-items: center;
-  gap: 5px;
-}
+@layer components {
+  .pill-group {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+  }
 
-.pill-group > .pill-btn {
-  min-height: 36px;
-  align-items: center;
-  justify-content: center;
-  border-radius: var(--ui-radius-pill-inner);
-  border: 1px solid color-mix(in srgb, var(--os-border) 82%, transparent);
-  transition:
-    background-color 150ms ease,
-    border-color 150ms ease,
-    color 150ms ease,
-    box-shadow 150ms ease,
-    border-radius 180ms var(--ease-out-smooth);
-}
+  .pill-group > .pill-btn {
+    display: inline-flex;
+    min-height: 2.25rem;
+    align-items: center;
+    justify-content: center;
+    border-radius: var(--ui-radius-pill-inner);
+    border: 1px solid color-mix(in srgb, var(--os-border) 82%, transparent);
+    transition:
+      background-color 150ms ease,
+      border-color 150ms ease,
+      color 150ms ease,
+      box-shadow 150ms ease,
+      border-radius 180ms var(--ease-out-smooth);
+  }
 
-.pill-group > .pill-btn:first-child {
-  border-top-left-radius: var(--ui-radius-pill-outer);
-  border-bottom-left-radius: var(--ui-radius-pill-outer);
-}
+  .pill-group > .pill-btn:first-child {
+    border-top-left-radius: var(--ui-radius-pill-outer);
+    border-bottom-left-radius: var(--ui-radius-pill-outer);
+  }
 
-.pill-group > .pill-btn:last-child {
-  border-top-right-radius: var(--ui-radius-pill-outer);
-  border-bottom-right-radius: var(--ui-radius-pill-outer);
-}
+  .pill-group > .pill-btn:last-child {
+    border-top-right-radius: var(--ui-radius-pill-outer);
+    border-bottom-right-radius: var(--ui-radius-pill-outer);
+  }
 
-.pill-group > .pill-btn:only-child {
-  border-radius: var(--ui-radius-pill-outer);
-}
+  .pill-group > .pill-btn:only-child {
+    border-radius: var(--ui-radius-pill-outer);
+  }
 
-.pill-group > .pill-btn:hover {
-  border-color: color-mix(in srgb, var(--os-accent-bg) 48%, var(--os-border));
-  box-shadow: 0 0 0 1px color-mix(in srgb, var(--os-accent-bg) 14%, transparent);
-  position: relative;
-  z-index: 1;
-}
+  .pill-group > .pill-btn:hover {
+    border-color: color-mix(in srgb, var(--os-accent-bg) 48%, var(--os-border));
+    box-shadow: 0 0 0 1px color-mix(in srgb, var(--os-accent-bg) 14%, transparent);
+    position: relative;
+    z-index: 1;
+  }
 
-/* Compact variant for small icon-only or inline card pill bars */
-.pill-group.pill-compact {
-  gap: 4px;
-}
+  /* Compact variant for small icon-only or inline card pill bars */
+  .pill-group.pill-compact {
+    gap: 4px;
+  }
 
-.pill-group.pill-compact > .pill-btn {
-  min-height: 30px;
-  border-radius: var(--ui-radius-pill-inner);
-}
+  .pill-group.pill-compact > .pill-btn {
+    min-height: 1.875rem;
+    border-radius: var(--ui-radius-pill-inner);
+  }
 
-.pill-group.pill-compact > .pill-btn:first-child {
-  border-top-left-radius: var(--ui-radius-pill-outer);
-  border-bottom-left-radius: var(--ui-radius-pill-outer);
-}
+  .pill-group.pill-compact > .pill-btn:first-child {
+    border-top-left-radius: var(--ui-radius-pill-outer);
+    border-bottom-left-radius: var(--ui-radius-pill-outer);
+  }
 
-.pill-group.pill-compact > .pill-btn:last-child {
-  border-top-right-radius: var(--ui-radius-pill-outer);
-  border-bottom-right-radius: var(--ui-radius-pill-outer);
+  .pill-group.pill-compact > .pill-btn:last-child {
+    border-top-right-radius: var(--ui-radius-pill-outer);
+    border-bottom-right-radius: var(--ui-radius-pill-outer);
+  }
+
+  .pill-group.pill-compact > .pill-btn:only-child {
+    border-radius: var(--ui-radius-pill-outer);
+  }
 }
 
 /* Smooth theme & accent morphing */
@@ -401,6 +401,17 @@ input.rounded-full {
   }
 }
 
+@keyframes drawerSlideIn {
+  from {
+    opacity: 0;
+    transform: translateX(18px);
+  }
+  to {
+    opacity: 1;
+    transform: translateX(0);
+  }
+}
+
 .animate-view-enter {
   animation: viewEnter 180ms var(--ease-out-smooth) backwards;
 }
@@ -417,13 +428,16 @@ input.rounded-full {
   animation: modalSurfaceIn 190ms var(--ease-out-smooth) both;
 }
 
-/* Tactile card hover elevation (integer Y shift only — keeps borders crisp!) */
+.animate-drawer-in {
+  animation: drawerSlideIn 210ms var(--ease-out-smooth) both;
+}
+
+/* Tactile card hover elevation (GPU-composited integer Y shift only — zero shadow blur!) */
 .card-lift {
   transition:
-    transform 180ms var(--ease-out-smooth),
-    border-color 160ms ease,
-    box-shadow 180ms ease,
-    background-color 160ms ease;
+    transform 160ms var(--ease-out-smooth),
+    border-color 140ms ease,
+    background-color 140ms ease;
 }
 .card-lift:hover {
   transform: translateY(-2px);
@@ -472,12 +486,12 @@ input.rounded-full {
   background: transparent;
 }
 
-/* Style containment without content-visibility height-faking (which causes scroll jitter on WebKitGTK) */
+/* Isolate card layout, style, and paint without content-visibility height-faking (zero WebKitGTK scroll jitter) */
 .library-card-perf {
-  contain: style;
+  contain: layout style paint;
 }
 
-/* Smooth Skeleton Shimmer & Cover Image Fade-In (GPU-composited opacity only) */
+/* Smooth Skeleton Shimmer & Cover Image Fade-In (GPU-composited opacity only — zero filter layers!) */
 @keyframes skeletonPulse {
   0%,
   100% {
@@ -498,7 +512,7 @@ input.rounded-full {
 }
 
 .cover-fade {
-  transition: opacity 200ms var(--ease-out-smooth), filter 160ms ease;
+  transition: opacity 160ms var(--ease-out-smooth);
 }
 
 @media (prefers-reduced-motion: reduce) {
@@ -506,6 +520,7 @@ input.rounded-full {
   .animate-fade-soft,
   .animate-modal-backdrop,
   .animate-modal-surface,
+  .animate-drawer-in,
   .skeleton-shimmer {
     animation: none;
   }

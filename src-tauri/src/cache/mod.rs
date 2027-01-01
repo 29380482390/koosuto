@@ -9,9 +9,12 @@ use reqwest::header::{HeaderMap, ACCEPT, ACCEPT_LANGUAGE, COOKIE, USER_AGENT};
 use rusqlite::{params, OptionalExtension};
 use serde::Serialize;
 use std::collections::hash_map::DefaultHasher;
+use std::collections::HashMap;
 use std::fs;
 use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 use url::Url;
 
 #[derive(Debug, Clone, Serialize)]
@@ -51,6 +54,8 @@ pub struct CacheManager {
     http: reqwest::Client,
     flaresolverr: FlareSolverrClient,
     engine: Option<EngineManager>,
+    /// Throttles SQLite `last_accessed_at` writes on hot cache hits (avoids write-lock contention when 30+ thumbnails load in parallel)
+    access_touch_throttle: Arc<Mutex<HashMap<String, Instant>>>,
 }
 
 impl CacheManager {
@@ -72,7 +77,26 @@ impl CacheManager {
                 .expect("Failed to create cache HTTP client"),
             flaresolverr,
             engine,
+            access_touch_throttle: Arc::new(Mutex::new(HashMap::new())),
         }
+    }
+
+    fn should_touch_access(&self, key: &str) -> bool {
+        let now = Instant::now();
+        let mut guard = match self.access_touch_throttle.lock() {
+            Ok(g) => g,
+            Err(_) => return true,
+        };
+        if let Some(prev) = guard.get(key) {
+            if now.duration_since(*prev) < Duration::from_secs(1800) {
+                return false;
+            }
+        }
+        if guard.len() > 2048 {
+            guard.retain(|_, ts| now.duration_since(*ts) < Duration::from_secs(1800));
+        }
+        guard.insert(key.to_string(), now);
+        true
     }
 
     /// Fetch a remote page URL through the portable `./data/cache/` disk cache.
@@ -103,13 +127,15 @@ impl CacheManager {
 
         if full_path.is_file() {
             if let Ok(bytes) = fs::read(&full_path) {
-                let _ = self.db.with_conn(|conn| {
-                    conn.execute(
-                        "UPDATE cache_entries SET last_accessed_at = ?1 WHERE cache_key = ?2",
-                        params![now, key],
-                    )?;
-                    Ok(())
-                });
+                if self.should_touch_access(&key) {
+                    let _ = self.db.with_conn(|conn| {
+                        conn.execute(
+                            "UPDATE cache_entries SET last_accessed_at = ?1 WHERE cache_key = ?2",
+                            params![now, key],
+                        )?;
+                        Ok(())
+                    });
+                }
                 let mime = sniff_image_mime(&bytes);
                 return Ok((bytes, mime));
             }

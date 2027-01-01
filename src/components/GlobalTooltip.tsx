@@ -20,7 +20,10 @@ export function GlobalTooltip() {
   const [placed, setPlaced] = useState<PlacedTooltip | null>(null);
   const tipRef = useRef<HTMLDivElement | null>(null);
   const timerRef = useRef<number | null>(null);
-  const currentTargetRef = useRef<HTMLElement | null>(null);
+  const currentTargetRef = useRef<Element | null>(null);
+  const suppressedTitleRef = useRef<{ node: Element; value: string } | null>(
+    null
+  );
 
   useEffect(() => {
     const clearTimer = () => {
@@ -30,25 +33,45 @@ export function GlobalTooltip() {
       }
     };
 
+    const restoreSuppressedTitle = () => {
+      const saved = suppressedTitleRef.current;
+      suppressedTitleRef.current = null;
+      if (saved && saved.node.isConnected && !saved.node.hasAttribute("title")) {
+        saved.node.setAttribute("title", saved.value);
+      }
+    };
+
     const hide = () => {
       clearTimer();
+      restoreSuppressedTitle();
       currentTargetRef.current = null;
       setTargetTip(null);
       setPlaced(null);
     };
 
-    const findTipTarget = (el: EventTarget | null): HTMLElement | null => {
-      let node = el instanceof HTMLElement ? el : null;
+    const findTipTarget = (
+      el: EventTarget | null
+    ): { node: Element; text: string; fromTitle: boolean } | null => {
+      // Traverse Element (not just HTMLElement) so hovering SVG icons inside buttons works!
+      let node: Element | null = el instanceof Element ? el : null;
       while (node) {
+        if (
+          suppressedTitleRef.current &&
+          suppressedTitleRef.current.node === node
+        ) {
+          return {
+            node,
+            text: suppressedTitleRef.current.value,
+            fromTitle: true,
+          };
+        }
         const nativeTitle = node.getAttribute("title");
         if (nativeTitle && nativeTitle.trim().length > 0) {
-          node.setAttribute("data-tip", nativeTitle.trim());
-          node.removeAttribute("title");
-          return node;
+          return { node, text: nativeTitle.trim(), fromTitle: true };
         }
         const dataTip = node.getAttribute("data-tip");
         if (dataTip && dataTip.trim().length > 0) {
-          return node;
+          return { node, text: dataTip.trim(), fromTitle: false };
         }
         node = node.parentElement;
       }
@@ -57,25 +80,33 @@ export function GlobalTooltip() {
 
     const onPointerOver = (e: PointerEvent) => {
       if (e.pointerType === "touch") return;
-      const target = findTipTarget(e.target);
-      if (!target) {
+      const found = findTipTarget(e.target);
+      if (!found) {
         if (currentTargetRef.current) hide();
         return;
       }
-      if (target === currentTargetRef.current) return;
+      if (found.node === currentTargetRef.current) return;
 
       clearTimer();
-      currentTargetRef.current = target;
-      const text = target.getAttribute("data-tip") ?? "";
-      if (!text) return;
+      restoreSuppressedTitle();
+      currentTargetRef.current = found.node;
+
+      if (found.fromTitle) {
+        suppressedTitleRef.current = { node: found.node, value: found.text };
+        found.node.removeAttribute("title");
+      }
+
+      const targetNode = found.node;
+      const text = found.text;
 
       timerRef.current = window.setTimeout(() => {
-        if (currentTargetRef.current !== target || !target.isConnected) return;
+        if (currentTargetRef.current !== targetNode || !targetNode.isConnected)
+          return;
         setTargetTip({
           text,
-          anchorRect: target.getBoundingClientRect(),
+          anchorRect: targetNode.getBoundingClientRect(),
         });
-      }, 340);
+      }, 320);
     };
 
     const onPointerOut = (e: PointerEvent) => {
@@ -96,6 +127,7 @@ export function GlobalTooltip() {
 
     return () => {
       clearTimer();
+      restoreSuppressedTitle();
       window.removeEventListener("pointerover", onPointerOver, true);
       window.removeEventListener("pointerout", onPointerOut, true);
       window.removeEventListener("pointerdown", hide, true);
@@ -119,8 +151,11 @@ export function GlobalTooltip() {
     const placeAbove =
       anchorRect.bottom + box.height + 14 > window.innerHeight &&
       anchorRect.top > box.height + 14;
+    const rawTop = placeAbove
+      ? anchorRect.top - box.height - 8
+      : anchorRect.bottom + 8;
     const clampedTop = Math.round(
-      placeAbove ? anchorRect.top - box.height - 8 : anchorRect.bottom + 8
+      Math.max(8, Math.min(window.innerHeight - box.height - 8, rawTop))
     );
 
     setPlaced({ text, left: clampedLeft, top: clampedTop });
@@ -136,7 +171,7 @@ export function GlobalTooltip() {
         top: placed ? placed.top : -9999,
         opacity: placed ? 1 : 0,
       }}
-      className="fixed z-[120] max-w-[300px] px-3 py-1.5 rounded-lg border border-border bg-surface text-fg text-xs font-medium leading-snug shadow-lg pointer-events-none transition-opacity duration-120"
+      className="animate-fade-soft fixed z-[120] max-w-[min(300px,calc(100vw-20px))] px-3 py-1.5 rounded-lg border border-border bg-surface text-fg text-xs font-medium leading-snug shadow-lg pointer-events-none"
     >
       {targetTip.text}
     </div>

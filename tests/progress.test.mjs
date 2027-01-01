@@ -180,3 +180,56 @@ test("long-strip page lookup keeps ownership on a tall first strip until the nex
   assert.equal(findLongStripPageAtY(slots, 16001), 1);
   assert.equal(findLongStripPageAtY(slots, 25000), 2);
 });
+
+test("library row virtualization bounds mounted cards and aligns to row boundaries", async () => {
+  const { computeLibraryRowWindow, getLibraryGridColumns } = await vite.ssrLoadModule(
+    "/src/features/library/virtualWindow.ts"
+  );
+  assert.equal(getLibraryGridColumns("comfortable", 1440), 5);
+  assert.equal(getLibraryGridColumns("poster", 1440), 5);
+  assert.equal(getLibraryGridColumns("list", 1440), 1);
+
+  // 153 items in 5 columns = 31 rows; at top of page (800px tall, 320px stride, 3 overscan) -> rows 0..5 (30 cards)
+  const topWin = computeLibraryRowWindow(153, 5, 320, 0, 200, 800, 3);
+  assert.equal(topWin.startRow, 0);
+  assert.equal(topWin.endRow, 4);
+  assert.equal(topWin.startIdx, 0);
+  assert.equal(topWin.endIdx, 25);
+  assert.equal(topWin.topSpacerPx, 0);
+  assert.ok(topWin.bottomSpacerPx > 0);
+
+  // Scrolled halfway down (scrollTop = 4200px): mounts only a bounded middle slice aligned to col 0
+  const midWin = computeLibraryRowWindow(153, 5, 320, 4200, 200, 800, 3);
+  assert.equal(midWin.startIdx % 5, 0);
+  assert.ok(midWin.endIdx - midWin.startIdx <= 50);
+  assert.ok(midWin.topSpacerPx > 0 && midWin.bottomSpacerPx > 0);
+
+  // SSR (viewportHeight = 0) renders all items with zero spacers
+  const ssrWin = computeLibraryRowWindow(153, 5, 320, 0, 0, 0, 3);
+  assert.equal(ssrWin.startIdx, 0);
+  assert.equal(ssrWin.endIdx, 153);
+  assert.equal(ssrWin.topSpacerPx, 0);
+  assert.equal(ssrWin.bottomSpacerPx, 0);
+});
+
+test("animateLibraryThumbnails toggle disables thumbnail card-lift and shimmer animations", async () => {
+  const { LibraryView } = await vite.ssrLoadModule("/src/features/library/LibraryView.tsx");
+  const entry = {
+    id: 1, titleRomaji: "Fixture", customLists: [], synonyms: [], status: "CURRENT",
+    coverUrl: "https://example.com/cover.jpg",
+    binding: { providerType: "local", sourceName: "Folder" },
+    progress: 2, latestAvailable: 10, unreadCount: 1,
+  };
+  const animatedHtml = renderToStaticMarkup(createElement(LibraryView, {
+    entries: [entry], continueItems: [], updatesByEntry: {},
+    settings: { libraryLayout: "comfortable", animateLibraryThumbnails: true },
+  }));
+  const staticHtml = renderToStaticMarkup(createElement(LibraryView, {
+    entries: [entry], continueItems: [], updatesByEntry: {},
+    settings: { libraryLayout: "comfortable", animateLibraryThumbnails: false },
+  }));
+  assert.match(animatedHtml, /card-lift/);
+  assert.match(animatedHtml, /skeleton-shimmer/);
+  assert.doesNotMatch(staticHtml, /card-lift/);
+  assert.doesNotMatch(staticHtml, /skeleton-shimmer/);
+});

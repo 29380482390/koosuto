@@ -225,6 +225,7 @@ export function AutoMatchModal({
                     )
                   }
                   className="p-1 text-accent cursor-pointer disabled:opacity-30 shrink-0"
+                  title={row.checked && activeCand ? "Deselect" : "Select to bind"}
                 >
                   {row.checked && activeCand ? (
                     <CheckSquare className="h-4 w-4" />
@@ -312,7 +313,7 @@ export function AutoMatchModal({
         </div>
 
         {/* Footer */}
-        <div className="px-5 py-3.5 border-t border-border/80 bg-header/60 flex items-center justify-between gap-3 shrink-0">
+        <div className="px-5 py-3.5 border-t border-border/80 bg-header/60 flex flex-wrap items-center justify-between gap-3 shrink-0">
           <div className="text-xs text-muted">
             {running ? (
               <span className="inline-flex items-center gap-1.5">
