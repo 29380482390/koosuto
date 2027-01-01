@@ -180,6 +180,60 @@ impl CacheManager {
         Ok((bytes, mime))
     }
 
+    /// Return a lightweight downscaled thumbnail (<= `max_width` px wide) cached in `./data/cache/thumbs/`.
+    /// Prevents oversized 1500x2500+ Suwayomi/remote covers from allocating 15-35 MB of GPU VRAM each.
+    pub async fn get_or_create_thumbnail(
+        &self,
+        url: &str,
+        max_width: u32,
+        library_entry_id: Option<i64>,
+    ) -> Result<(Vec<u8>, &'static str)> {
+        let clamped_w = max_width.clamp(120, 640);
+        let parsed = Url::parse(url).context("Invalid thumbnail URL")?;
+        let connection = match &self.engine {
+            Some(engine) => Some(engine.connection().await),
+            None => None,
+        };
+        let protected = connection
+            .as_ref()
+            .and_then(|c| c.media_scope(&parsed).map(|scope| (c, scope)));
+        let key = match protected {
+            Some((connection, _)) if connection.requires_login() => {
+                bail!("Sign in to Suwayomi to access this image.");
+            }
+            Some((_, scope)) => hash_key(&format!("{scope}\0{url}")),
+            None => hash_key(url),
+        };
+
+        let thumb_path = self
+            .cache_dir
+            .join("thumbs")
+            .join(&key[..2])
+            .join(format!("{key}_{clamped_w}.jpg"));
+
+        if thumb_path.is_file() {
+            if let Ok(bytes) = fs::read(&thumb_path) {
+                if !bytes.is_empty() {
+                    return Ok((bytes, "image/jpeg"));
+                }
+            }
+        }
+
+        let (orig_bytes, orig_mime) = self.get_or_fetch_page(url, library_entry_id, None).await?;
+        let target_path = thumb_path.clone();
+        let downscaled = tokio::task::spawn_blocking(move || {
+            downscale_thumbnail_bytes(&orig_bytes, orig_mime, clamped_w, &target_path)
+        })
+        .await
+        .unwrap_or_else(|_| (Vec::new(), orig_mime));
+
+        if !downscaled.0.is_empty() {
+            return Ok(downscaled);
+        }
+
+        self.get_or_fetch_page(url, library_entry_id, None).await
+    }
+
     /// Fetch a remote page image, transparently solving Cloudflare challenges with FlareSolverr
     /// when enabled. Direct requests are always attempted first so non-protected hosts stay fast.
     async fn fetch_remote_page(&self, url: &str, parsed: &Url) -> Result<Vec<u8>> {
@@ -569,6 +623,57 @@ fn hash_key(input: &str) -> String {
     format!("{:016x}{:016x}", h1.finish(), h2.finish())
 }
 
+fn downscale_thumbnail_bytes(
+    orig_bytes: &[u8],
+    orig_mime: &'static str,
+    max_width: u32,
+    out_path: &Path,
+) -> (Vec<u8>, &'static str) {
+    use image::codecs::jpeg::JpegEncoder;
+    use image::imageops::FilterType;
+    use image::ImageReader;
+    use std::io::Cursor;
+
+    let Ok(reader) = ImageReader::new(Cursor::new(orig_bytes)).with_guessed_format() else {
+        return (orig_bytes.to_vec(), orig_mime);
+    };
+    let max_height = max_width.saturating_mul(2);
+    if let Ok((w, h)) = reader.into_dimensions() {
+        if w <= max_width && h <= max_height {
+            return (orig_bytes.to_vec(), orig_mime);
+        }
+    }
+
+    let Ok(reader) = ImageReader::new(Cursor::new(orig_bytes)).with_guessed_format() else {
+        return (orig_bytes.to_vec(), orig_mime);
+    };
+    let Ok(img) = reader.decode() else {
+        return (orig_bytes.to_vec(), orig_mime);
+    };
+    let resized = img.resize(max_width, max_height, FilterType::Triangle);
+    let rgb = resized.to_rgb8();
+
+    let mut out = Vec::with_capacity(24 * 1024);
+    let mut enc = JpegEncoder::new_with_quality(&mut out, 82);
+    if enc
+        .encode(
+            rgb.as_raw(),
+            rgb.width(),
+            rgb.height(),
+            image::ExtendedColorType::Rgb8,
+        )
+        .is_err()
+    {
+        return (orig_bytes.to_vec(), orig_mime);
+    }
+
+    if let Some(parent) = out_path.parent() {
+        let _ = fs::create_dir_all(parent);
+    }
+    let _ = fs::write(out_path, &out);
+    (out, "image/jpeg")
+}
+
 pub fn sniff_image_mime(bytes: &[u8]) -> &'static str {
     if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
         "image/png"
@@ -814,6 +919,53 @@ mod tests {
         assert_eq!(flare_hits.load(Ordering::SeqCst), 1);
         assert_eq!(image_hits.load(Ordering::SeqCst), 2);
         assert_eq!(cf_hits.load(Ordering::SeqCst), 1);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn downscales_oversized_thumbnails_and_caches_result() {
+        use image::{ImageBuffer, ImageFormat, Rgb};
+        use std::io::Cursor;
+
+        let dir = std::env::temp_dir().join(format!(
+            "koosuto_thumb_test_{}",
+            std::process::id()
+        ));
+        let _ = fs::create_dir_all(&dir);
+        let out_path = dir.join("thumb_360.jpg");
+        let _ = fs::remove_file(&out_path);
+
+        // Create a 1200x1800 PNG (simulating an oversized Suwayomi cover)
+        let img = ImageBuffer::from_pixel(1200, 1800, Rgb([180u8, 120u8, 90u8]));
+        let mut png_bytes = Vec::new();
+        img.write_to(&mut Cursor::new(&mut png_bytes), ImageFormat::Png)
+            .expect("encode png");
+
+        let (thumb_bytes, mime) =
+            downscale_thumbnail_bytes(&png_bytes, "image/png", 360, &out_path);
+        assert_eq!(mime, "image/jpeg");
+        assert!(out_path.is_file());
+
+        let dims = image::ImageReader::new(Cursor::new(&thumb_bytes))
+            .with_guessed_format()
+            .expect("guess format")
+            .into_dimensions()
+            .expect("read dimensions");
+        assert_eq!(dims, (360, 540));
+
+        // Already-small covers are returned untouched without re-encoding
+        let small = ImageBuffer::from_pixel(230, 326, Rgb([40u8, 50u8, 60u8]));
+        let mut small_png = Vec::new();
+        small
+            .write_to(&mut Cursor::new(&mut small_png), ImageFormat::Png)
+            .expect("encode small png");
+        let out_small = dir.join("small.jpg");
+        let (same_bytes, same_mime) =
+            downscale_thumbnail_bytes(&small_png, "image/png", 360, &out_small);
+        assert_eq!(same_mime, "image/png");
+        assert_eq!(same_bytes, small_png);
+        assert!(!out_small.exists());
 
         let _ = fs::remove_dir_all(&dir);
     }

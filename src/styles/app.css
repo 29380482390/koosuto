@@ -360,15 +360,13 @@ input.rounded-full {
     color 150ms var(--ease-out-smooth);
 }
 
-/* GPU-composited integer-pixel motion (zero fractional scale() shimmer on 1px borders) */
+/* Pure opacity enter fade — avoids transform compositing layer promotion on full-viewport scroll containers */
 @keyframes viewEnter {
   from {
     opacity: 0;
-    transform: translateY(4px);
   }
   to {
     opacity: 1;
-    transform: translateY(0);
   }
 }
 
@@ -443,6 +441,15 @@ input.rounded-full {
   transform: translateY(-2px);
 }
 
+/* Prevent cards flying under a stationary cursor during fast scroll from promoting GPU hover layers */
+.is-scrolling .card-lift:hover {
+  transform: none;
+}
+.is-scrolling .surface-card:hover,
+.is-scrolling .surface-card-new:hover {
+  box-shadow: none;
+}
+
 /* Safe-area inset helpers for future Android / mobile cutouts */
 .pb-safe {
   padding-bottom: env(safe-area-inset-bottom, 0px);
@@ -486,9 +493,9 @@ input.rounded-full {
   background: transparent;
 }
 
-/* Isolate card layout, style, and paint without content-visibility height-faking (zero WebKitGTK scroll jitter) */
+/* Keep style containment without forcing per-card GPU paint layers (contain: paint causes VRAM churn on fast scroll) */
 .library-card-perf {
-  contain: layout style paint;
+  contain: style;
 }
 
 /* Smooth Skeleton Shimmer & Cover Image Fade-In (GPU-composited opacity only — zero filter layers!) */

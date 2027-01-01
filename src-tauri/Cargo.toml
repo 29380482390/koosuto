@@ -1,6 +1,6 @@
 [package]
 name = "koosuto"
-version = "1.6.1"
+version = "1.6.2"
 description = "Portable AniList-first cross-platform manga reader"
 authors = ["Koosuto Contributors"]
 edition = "2021"
@@ -32,6 +32,7 @@ async-trait = "0.1"
 regex = "1"
 url = "2"
 sha2 = "0.10"
+image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp"] }
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"

@@ -9,6 +9,8 @@ interface CoverImageProps {
   eager?: boolean;
   /** When false, disables shimmer/fade-in transitions for ultra-lightweight rendering. */
   animated?: boolean;
+  /** When true (during rapid fling scrolling), defers loading undecoded covers until scroll slows down. */
+  deferLoad?: boolean;
 }
 
 /**
@@ -28,7 +30,7 @@ function markCoverDecoded(url: string) {
   DECODED_COVERS.add(url);
 }
 
-/** Lightweight cover image with zero-flicker decoded cache and optional fade/shimmer animations. */
+/** Lightweight cover image with zero-flicker decoded cache, fast-scroll decode gating, and VRAM cleanup on unmount. */
 export const CoverImage = memo(function CoverImage({
   src,
   alt,
@@ -37,6 +39,7 @@ export const CoverImage = memo(function CoverImage({
   imgClassName = "",
   eager = false,
   animated = true,
+  deferLoad = false,
 }: CoverImageProps) {
   const imgRef = useRef<HTMLImageElement | null>(null);
   const alreadyDecoded = Boolean(src && DECODED_COVERS.has(src));
@@ -62,6 +65,16 @@ export const CoverImage = memo(function CoverImage({
     }
   }, [src]);
 
+  // Release element image backing immediately on virtualized unmount
+  useEffect(() => {
+    return () => {
+      const el = imgRef.current;
+      if (el) {
+        el.removeAttribute("src");
+      }
+    };
+  }, []);
+
   if (!src || failed) {
     return (
       <div
@@ -72,31 +85,33 @@ export const CoverImage = memo(function CoverImage({
     );
   }
 
+  const shouldDefer = deferLoad && !alreadyDecoded && !loaded;
+
   return (
     <div className={`${className} relative overflow-hidden bg-window`}>
+      {!shouldDefer && (
+        <img
+          ref={imgRef}
+          src={src}
+          alt={alt}
+          loading={eager || alreadyDecoded ? "eager" : "lazy"}
+          decoding="async"
+          draggable={false}
+          onLoad={() => {
+            markCoverDecoded(src);
+            setLoaded(true);
+          }}
+          onError={() => setFailed(true)}
+          className={`h-full w-full object-cover ${imgClassName}`}
+        />
+      )}
       {!loaded && (
         <div
           className={`${
-            animated ? "skeleton-shimmer" : "bg-surface/70"
-          } absolute inset-0 pointer-events-none`}
+            animated && !shouldDefer ? "skeleton-shimmer" : "bg-surface/70"
+          } absolute inset-0 z-[1] pointer-events-none`}
         />
       )}
-      <img
-        ref={imgRef}
-        src={src}
-        alt={alt}
-        loading={eager || alreadyDecoded ? "eager" : "lazy"}
-        decoding="async"
-        draggable={false}
-        onLoad={() => {
-          markCoverDecoded(src);
-          setLoaded(true);
-        }}
-        onError={() => setFailed(true)}
-        className={`h-full w-full object-cover ${
-          animated && !alreadyDecoded ? "cover-fade" : ""
-        } ${loaded || !animated ? "opacity-100" : "opacity-0"} ${imgClassName}`}
-      />
     </div>
   );
 });

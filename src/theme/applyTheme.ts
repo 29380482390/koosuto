@@ -64,6 +64,13 @@ export function applyThemeTokens(tokens: ThemeTokens): void {
   root.style.setProperty("--os-warning-bg", tokens.warningBg);
   root.style.colorScheme = tokens.scheme;
   root.dataset.themeScheme = tokens.scheme;
+
+  // Keep root backing store opaque whenever opacity is 100% so the GPU compositor can skip alpha blending
+  const opaqueBg = opacity < 0.995 ? "transparent" : tokens.windowBg;
+  root.style.backgroundColor = opaqueBg;
+  if (document.body) {
+    document.body.style.backgroundColor = opaqueBg;
+  }
 }
 
 export function applyUiPreferences(settings: AppSettings): void {

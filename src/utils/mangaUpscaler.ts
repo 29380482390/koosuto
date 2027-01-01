@@ -464,10 +464,24 @@ class MangaWebGLUpscaler {
   }
 
   releaseBuffers(): void {
-    if (this.canvas) {
-      this.canvas.width = 1;
-      this.canvas.height = 1;
+    if (this.gl) {
+      const ext = this.gl.getExtension("WEBGL_lose_context");
+      if (this.prog1) this.gl.deleteProgram(this.prog1);
+      if (this.prog2) this.gl.deleteProgram(this.prog2);
+      if (this.prog3) this.gl.deleteProgram(this.prog3);
+      if (this.vao) this.gl.deleteVertexArray(this.vao);
+      ext?.loseContext();
     }
+    if (this.canvas) {
+      this.canvas.width = 0;
+      this.canvas.height = 0;
+    }
+    this.gl = null;
+    this.canvas = null;
+    this.prog1 = null;
+    this.prog2 = null;
+    this.prog3 = null;
+    this.vao = null;
   }
 }
 
