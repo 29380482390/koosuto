@@ -4,6 +4,7 @@ import { BadgePicker } from "./BadgePicker";
 import {
   computeLibraryRowWindow,
   estimateLibraryRowStride,
+  getLibraryCoverUrl,
   getLibraryGridColumns,
   getLibraryGridGapPx,
 } from "./virtualWindow";
@@ -806,7 +807,8 @@ export function LibraryView({
   );
 
   // Row-virtualized viewport tracking: keeps only visible rows + overscan (~20-35 cards)
-  // mounted in the DOM and only triggers a React update when crossing a row boundary.
+  // mounted in the DOM, avoids getBoundingClientRect() on scroll, and gates undecoded
+  // cover fetches while flinging rapidly so GPU/VRAM never spikes.
   const [virtMetrics, setVirtMetrics] = useState(() => ({
     rowBucket: 0,
     gridOffsetTop: 0,
@@ -814,6 +816,7 @@ export function LibraryView({
     viewportWidth: typeof window !== "undefined" ? window.innerWidth : 1280,
     containerWidth: typeof window !== "undefined" ? window.innerWidth : 1280,
   }));
+  const [fastScrolling, setFastScrolling] = useState(false);
   const [measuredStrideByLayout, setMeasuredStrideByLayout] = useState<
     Partial<Record<string, number>>
   >({});
@@ -835,9 +838,63 @@ export function LibraryView({
       gridEl.closest<HTMLElement>(".app-scroll-area") ??
       document.documentElement;
 
+    // Cache layout box metrics outside the scroll hot path so scrolling NEVER calls getBoundingClientRect()
+    const box = {
+      gridOffsetTop: 0,
+      viewportHeight: window.innerHeight,
+      viewportWidth: window.innerWidth,
+      containerWidth: gridEl.clientWidth || window.innerWidth,
+    };
+
     let rafId = 0;
-    const measureAndSync = () => {
+    let settleTimer: number | null = null;
+    let lastScrollTop = scrollEl.scrollTop;
+    let lastScrollTs = performance.now();
+
+    const syncRowBucketFromScroll = () => {
       rafId = 0;
+      const scrollTop = scrollEl.scrollTop;
+      const now = performance.now();
+      const dt = Math.max(8, now - lastScrollTs);
+      const velocityPxPerSec = (Math.abs(scrollTop - lastScrollTop) / dt) * 1000;
+      lastScrollTop = scrollTop;
+      lastScrollTs = now;
+
+      if (velocityPxPerSec > 1600) {
+        setFastScrolling((prev) => (prev ? prev : true));
+        if (settleTimer !== null) window.clearTimeout(settleTimer);
+        settleTimer = window.setTimeout(() => {
+          settleTimer = null;
+          setFastScrolling(false);
+        }, 110);
+      }
+
+      const stride = Math.max(1, rowStrideRef.current);
+      const rowBucket = Math.floor(
+        Math.max(0, scrollTop - box.gridOffsetTop) / stride
+      );
+
+      setVirtMetrics((prev) => {
+        if (
+          prev.rowBucket === rowBucket &&
+          prev.gridOffsetTop === box.gridOffsetTop &&
+          prev.viewportHeight === box.viewportHeight &&
+          prev.viewportWidth === box.viewportWidth &&
+          prev.containerWidth === box.containerWidth
+        ) {
+          return prev;
+        }
+        return {
+          rowBucket,
+          gridOffsetTop: box.gridOffsetTop,
+          viewportHeight: box.viewportHeight,
+          viewportWidth: box.viewportWidth,
+          containerWidth: box.containerWidth,
+        };
+      });
+    };
+
+    const measureLayoutBox = () => {
       const g = libraryGridRef.current;
       if (!g) return;
       const sRect =
@@ -845,58 +902,44 @@ export function LibraryView({
           ? { top: 0 }
           : scrollEl.getBoundingClientRect();
       const gRect = g.getBoundingClientRect();
-      const scrollTop = scrollEl.scrollTop;
-      const gridOffsetTop = Math.max(0, Math.round(gRect.top - sRect.top + scrollTop));
-      const viewportHeight =
+      box.gridOffsetTop = Math.max(
+        0,
+        Math.round(gRect.top - sRect.top + scrollEl.scrollTop)
+      );
+      box.viewportHeight =
         scrollEl === document.documentElement
           ? window.innerHeight
           : scrollEl.clientHeight || window.innerHeight;
-      const viewportWidth = window.innerWidth;
-      const containerWidth = g.clientWidth || viewportWidth;
-      const stride = Math.max(1, rowStrideRef.current);
-      const rowBucket = Math.floor(Math.max(0, scrollTop - gridOffsetTop) / stride);
-
-      setVirtMetrics((prev) => {
-        if (
-          prev.rowBucket === rowBucket &&
-          Math.abs(prev.gridOffsetTop - gridOffsetTop) <= 8 &&
-          Math.abs(prev.viewportHeight - viewportHeight) <= 8 &&
-          prev.viewportWidth === viewportWidth &&
-          Math.abs(prev.containerWidth - containerWidth) <= 8
-        ) {
-          return prev;
-        }
-        return {
-          rowBucket,
-          gridOffsetTop,
-          viewportHeight,
-          viewportWidth,
-          containerWidth,
-        };
-      });
+      box.viewportWidth = window.innerWidth;
+      box.containerWidth = g.clientWidth || box.viewportWidth;
+      syncRowBucketFromScroll();
     };
 
-    const scheduleSync = () => {
+    const scheduleScroll = () => {
       if (rafId) return;
-      rafId = window.requestAnimationFrame(measureAndSync);
+      rafId = window.requestAnimationFrame(syncRowBucketFromScroll);
     };
 
-    measureAndSync();
-    scrollEl.addEventListener("scroll", scheduleSync, { passive: true });
-    window.addEventListener("resize", scheduleSync, { passive: true });
+    measureLayoutBox();
+    scrollEl.addEventListener("scroll", scheduleScroll, { passive: true });
+    window.addEventListener("resize", measureLayoutBox, { passive: true });
+    // Observe the scroll viewport (NOT gridEl whose height changes on scroll!) to avoid ResizeObserver feedback loops
     const ro =
-      typeof ResizeObserver !== "undefined"
-        ? new ResizeObserver(scheduleSync)
+      typeof ResizeObserver !== "undefined" &&
+      scrollEl !== document.documentElement
+        ? new ResizeObserver(measureLayoutBox)
         : null;
-    ro?.observe(gridEl);
+    ro?.observe(scrollEl);
 
     return () => {
       if (rafId) window.cancelAnimationFrame(rafId);
-      scrollEl.removeEventListener("scroll", scheduleSync);
-      window.removeEventListener("resize", scheduleSync);
+      if (settleTimer !== null) window.clearTimeout(settleTimer);
+      setFastScrolling(false);
+      scrollEl.removeEventListener("scroll", scheduleScroll);
+      window.removeEventListener("resize", measureLayoutBox);
       ro?.disconnect();
     };
-  }, [suspended, layout, filtered.length]);
+  }, [suspended, layout, filtered.length, continueItems.length]);
 
   const rowWindow = useMemo(
     () =>
@@ -1138,28 +1181,20 @@ export function LibraryView({
                       }}
                     />
                   )}
-                  {/* Lightweight cover backdrop (uses small cover thumbnail, never a full-res manga page!) */}
-                  {animateThumbnails && item.coverUrl && (
+                  {/* Zero-blur subtle accent gradient backdrop (eliminates GPU offscreen blur render targets inside scroll container) */}
+                  {!pal && (
                     <div
-                      className="absolute inset-0 overflow-hidden pointer-events-none"
-                      style={{ contain: "strict" }}
-                    >
-                      <img
-                        src={item.coverUrl}
-                        alt=""
-                        decoding="async"
-                        onError={(ev) => {
-                          ev.currentTarget.style.display = "none";
-                        }}
-                        className="h-full w-full object-cover object-center scale-110 blur-md opacity-38 pointer-events-none"
-                      />
-                    </div>
+                      className="absolute inset-0 pointer-events-none"
+                      style={{
+                        background:
+                          "radial-gradient(62% 130% at 10% 50%, color-mix(in srgb, var(--os-accent-bg) 16%, transparent) 0%, transparent 72%)",
+                      }}
+                    />
                   )}
-                  <div className="absolute inset-0 bg-gradient-to-r from-surface/90 via-surface/72 to-surface/40 pointer-events-none" />
 
-                  <div className="relative z-10 h-22 w-15 rounded-xl overflow-hidden shrink-0 shadow-md ring-1 ring-white/12">
+                  <div className="relative z-10 h-22 w-15 rounded-xl overflow-hidden shrink-0 shadow-sm ring-1 ring-white/12">
                     <CoverImage
-                      src={item.coverUrl}
+                      src={getLibraryCoverUrl(item.coverUrl, "compact")}
                       alt={title}
                       eager
                       animated={animateThumbnails}
@@ -1627,6 +1662,7 @@ export function LibraryView({
       ) : (
         <div
           ref={libraryGridRef}
+          className={fastScrolling ? "is-scrolling" : undefined}
           style={{
             paddingTop: rowWindow.topSpacerPx > 0 ? `${rowWindow.topSpacerPx}px` : undefined,
             paddingBottom: rowWindow.bottomSpacerPx > 0 ? `${rowWindow.bottomSpacerPx}px` : undefined,
@@ -1671,9 +1707,10 @@ export function LibraryView({
                   )}
                   {entry.coverUrl ? (
                     <img
-                      src={entry.coverUrl}
+                      src={getLibraryCoverUrl(entry.coverUrl, "list") ?? entry.coverUrl}
                       alt=""
                       loading="lazy"
+                      decoding="async"
                       data-morph-cover
                       className="h-11 w-8 rounded object-cover border border-border shrink-0"
                     />
@@ -1776,9 +1813,10 @@ export function LibraryView({
                   </span>
                 )}
                 <CoverImage
-                  src={entry.coverUrl}
+                  src={getLibraryCoverUrl(entry.coverUrl, layout)}
                   alt={displayTitle}
                   animated={animateThumbnails}
+                  deferLoad={fastScrolling}
                   className="h-full w-full"
                 />
 
@@ -1832,7 +1870,7 @@ export function LibraryView({
                 {/* Seamless Bottom Vignette with Title, Source & Progress */}
                 <div className="absolute inset-x-0 bottom-0 bg-gradient-to-t from-black/92 via-black/65 to-transparent px-3 pt-12 pb-3 text-white space-y-1.5">
                   <div
-                    className="text-[13px] font-semibold leading-snug line-clamp-2 drop-shadow-sm"
+                    className="text-[13px] font-semibold leading-snug line-clamp-2"
                     title={displayTitle}
                   >
                     {displayTitle}

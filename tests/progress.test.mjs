@@ -233,3 +233,37 @@ test("animateLibraryThumbnails toggle disables thumbnail card-lift and shimmer a
   assert.doesNotMatch(staticHtml, /card-lift/);
   assert.doesNotMatch(staticHtml, /skeleton-shimmer/);
 });
+
+test("getLibraryCoverUrl downsizes AniList and remote Suwayomi covers for low VRAM", async () => {
+  const { getLibraryCoverUrl } = await vite.ssrLoadModule(
+    "/src/features/library/virtualWindow.ts"
+  );
+  assert.equal(
+    getLibraryCoverUrl(
+      "https://s4.anilist.co/file/anilistcdn/media/manga/cover/large/bx123.jpg",
+      "comfortable"
+    ),
+    "https://s4.anilist.co/file/anilistcdn/media/manga/cover/medium/bx123.jpg"
+  );
+  assert.equal(
+    getLibraryCoverUrl(
+      "https://s4.anilist.co/file/anilistcdn/media/manga/cover/large/bx123.jpg",
+      "large"
+    ),
+    "https://s4.anilist.co/file/anilistcdn/media/manga/cover/large/bx123.jpg"
+  );
+  assert.equal(
+    getLibraryCoverUrl(
+      "koosuto-media://localhost/remote?url=https%3A%2F%2Fserver%2Fapi%2Fv1%2Fmanga%2F1%2Fthumbnail",
+      "comfortable"
+    ),
+    "koosuto-media://localhost/remote?url=https%3A%2F%2Fserver%2Fapi%2Fv1%2Fmanga%2F1%2Fthumbnail&thumb=360"
+  );
+  assert.equal(
+    getLibraryCoverUrl(
+      "http://koosuto-media.localhost/remote?url=https%3A%2F%2Fserver%2Fapi%2Fv1%2Fmanga%2F1%2Fthumbnail",
+      "compact"
+    ),
+    "http://koosuto-media.localhost/remote?url=https%3A%2F%2Fserver%2Fapi%2Fv1%2Fmanga%2F1%2Fthumbnail&thumb=240"
+  );
+});

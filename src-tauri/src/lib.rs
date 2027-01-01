@@ -386,9 +386,15 @@ async fn handle_media_request(
         }
         "/remote" => {
             let target_url = params.get("url").cloned().unwrap_or_default();
-            cache
-                .get_or_fetch_page(&target_url, entry_id, chapter_id.as_deref())
-                .await
+            if let Some(max_w) = params.get("thumb").and_then(|s| s.parse::<u32>().ok()) {
+                cache
+                    .get_or_create_thumbnail(&target_url, max_w, entry_id)
+                    .await
+            } else {
+                cache
+                    .get_or_fetch_page(&target_url, entry_id, chapter_id.as_deref())
+                    .await
+            }
         }
         _ => return error_response(404, "Unknown media route"),
     };
@@ -426,10 +432,11 @@ async fn handle_media_request(
             };
 
             let is_remote_thumbnail = path == "/remote"
-                && params
-                    .get("url")
-                    .map(|u| u.contains("/thumbnail") || u.contains("/cover/"))
-                    .unwrap_or(false);
+                && (params.contains_key("thumb")
+                    || params
+                        .get("url")
+                        .map(|u| u.contains("/thumbnail") || u.contains("/cover/"))
+                        .unwrap_or(false));
 
             let mut builder = tauri::http::Response::builder()
                 .status(200)
@@ -438,6 +445,8 @@ async fn handle_media_request(
                     "Cache-Control",
                     if want_ai || (path == "/remote" && !is_remote_thumbnail) {
                         "no-store"
+                    } else if is_remote_thumbnail {
+                        "public, max-age=604800"
                     } else {
                         "public, max-age=86400"
                     },

@@ -3762,7 +3762,7 @@ export function App() {
                                   In-App Portable Updates
                                 </h2>
                                 <p className="text-xs text-muted">
-                                  Current: <code>v{appInfo?.version ?? "1.6.1"}</code>{" "}
+                                  Current: <code>v{appInfo?.version ?? "1.6.2"}</code>{" "}
                                   · Swaps the executable in place without
                                   touching <code>./data/</code>.
                                 </p>

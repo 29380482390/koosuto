@@ -42,6 +42,13 @@ export function GlobalTooltip() {
     };
 
     const hide = () => {
+      if (
+        timerRef.current === null &&
+        currentTargetRef.current === null &&
+        suppressedTitleRef.current === null
+      ) {
+        return;
+      }
       clearTimer();
       restoreSuppressedTitle();
       currentTargetRef.current = null;

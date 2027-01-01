@@ -4,6 +4,7 @@ interface ScrollState {
   target: number;
   current: number;
   lastApplied: number;
+  maxScroll: number;
   raf: number;
   lastTs: number;
 }
@@ -178,11 +179,14 @@ export function useSmoothScroll(enabled: boolean) {
         st = {
           target: el.scrollTop,
           current: el.scrollTop,
-          lastApplied: el.scrollTop,
+          lastApplied: Math.round(el.scrollTop),
+          maxScroll,
           raf: 0,
           lastTs: now,
         };
         states.set(el, st);
+      } else {
+        st.maxScroll = maxScroll;
       }
 
       st.target = Math.max(0, Math.min(maxScroll, st.target + deltaPx));
@@ -203,19 +207,26 @@ export function useSmoothScroll(enabled: boolean) {
           const dt = Math.min(0.05, Math.max(0.001, (ts - cur.lastTs) / 1000));
           cur.lastTs = ts;
 
-          const liveMax = Math.max(0, el.scrollHeight - el.clientHeight);
-          cur.target = Math.max(0, Math.min(liveMax, cur.target));
+          cur.target = Math.max(0, Math.min(cur.maxScroll, cur.target));
 
           // Exponential smoothing: identical feel across 60Hz, 120Hz, 144Hz, and 180Hz
           const alpha = 1 - Math.exp(-15 * dt);
           cur.current += (cur.target - cur.current) * alpha;
-          el.scrollTop = cur.current;
-          cur.lastApplied = el.scrollTop;
 
-          if (Math.abs(cur.target - cur.current) < 0.6) {
-            el.scrollTop = cur.target;
-            cur.current = cur.target;
-            cur.lastApplied = el.scrollTop;
+          // Snap to integer pixels so the GPU compositor doesn't re-rasterize subpixel text/tiles every frame
+          const nextTop = Math.round(cur.current);
+          if (nextTop !== cur.lastApplied) {
+            el.scrollTop = nextTop;
+            cur.lastApplied = nextTop;
+          }
+
+          if (Math.abs(cur.target - cur.current) < 1.0) {
+            const finalTop = Math.round(cur.target);
+            if (finalTop !== cur.lastApplied) {
+              el.scrollTop = finalTop;
+              cur.lastApplied = finalTop;
+            }
+            cur.current = finalTop;
             cur.raf = 0;
             states.delete(el);
             return;

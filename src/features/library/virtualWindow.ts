@@ -143,3 +143,43 @@ export function computeLibraryRowWindow(
     bottomSpacerPx: Math.round(Math.max(0, totalRows - 1 - endRow) * rowStride),
   };
 }
+
+/**
+ * Returns a VRAM-friendly cover URL sized for library grid/list thumbnails:
+ * - AniList CDN: uses `/cover/medium/` (230x326, ~0.3 MB RGBA) instead of `/large/` or `/extraLarge/` (1.2-4.8 MB RGBA)
+ *   for dense layouts, keeping `/large/` only for the `large` showcase layout.
+ * - Koosuto media proxy (`/remote`): requests Rust-side downscaled & disk-cached thumbnails (`&thumb=240|360|480`)
+ *   so 2000x3000px Suwayomi covers (~24 MB VRAM each) shrink to <0.8 MB VRAM each.
+ */
+export function getLibraryCoverUrl(
+  url: string | null | undefined,
+  layout: LibraryLayoutMode
+): string | null | undefined {
+  if (!url) return url;
+
+  if (
+    layout !== "large" &&
+    url.includes("anilistcdn/media/manga/cover/")
+  ) {
+    return url
+      .replace("/cover/extraLarge/", "/cover/medium/")
+      .replace("/cover/large/", "/cover/medium/");
+  }
+
+  if (
+    (url.startsWith("koosuto-media://") ||
+      url.startsWith("http://koosuto-media.localhost/")) &&
+    url.includes("/remote?") &&
+    !url.includes("thumb=")
+  ) {
+    const targetW =
+      layout === "list" || layout === "compact"
+        ? 240
+        : layout === "large"
+          ? 480
+          : 360;
+    return `${url}&thumb=${targetW}`;
+  }
+
+  return url;
+}
