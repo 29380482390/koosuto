@@ -153,6 +153,7 @@ pub async fn update_settings(
     let _ = sync_flaresolverr_runtime(&app, &state, &settings).await;
 
     let tokens = resolve_theme_from_settings(&settings).await;
+    crate::theme::sync_window_background(&app, &tokens);
     let _ = app.emit("theme://changed", tokens);
 
     if let Some(win) = app.get_webview_window("main") {

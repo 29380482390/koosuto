@@ -267,3 +267,40 @@ test("getLibraryCoverUrl downsizes AniList and remote Suwayomi covers for low VR
     "http://koosuto-media.localhost/remote?url=https%3A%2F%2Fserver%2Fapi%2Fv1%2Fmanga%2F1%2Fthumbnail&thumb=240"
   );
 });
+
+test("all library layouts use downscaled cover URLs and viewport-capped scroll rail", async () => {
+  const { LibraryView } = await vite.ssrLoadModule("/src/features/library/LibraryView.tsx");
+  const { computeLibraryRowWindow } = await vite.ssrLoadModule("/src/features/library/virtualWindow.ts");
+  const win = computeLibraryRowWindow(153, 5, 320, 0, 200, 800, 2);
+  assert.equal(win.totalRows, 31);
+  assert.equal(win.totalHeightPx, 31 * 320);
+
+  const entry = {
+    id: 42,
+    titleRomaji: "Remote Cover Test",
+    customLists: [],
+    synonyms: [],
+    status: "CURRENT",
+    coverUrl: "koosuto-media://localhost/remote?url=https%3A%2F%2Fserver%2Fapi%2Fv1%2Fmanga%2F42%2Fthumbnail",
+    binding: { providerType: "suwayomi", sourceId: "1", mangaId: "42", sourceName: "Mock" },
+    progress: 1,
+    latestAvailable: 10,
+    unreadCount: 1,
+  };
+
+  for (const libraryLayout of layouts) {
+    const html = renderToStaticMarkup(createElement(LibraryView, {
+      entries: [entry],
+      continueItems: [],
+      updatesByEntry: {},
+      settings: { libraryLayout, animateLibraryThumbnails: true },
+    }));
+    assert.match(html, /data-scroll-proxy/);
+    assert.match(html, /data-scroll-rail/);
+    assert.match(html, /thumb=(240|360|480)/, `expected downscaled thumb URL in ${libraryLayout} layout`);
+    assert.doesNotMatch(html, /loading="lazy"/, `virtualized ${libraryLayout} layout must not keep lazy offscreen placeholders`);
+    if (libraryLayout !== "list") {
+      assert.match(html, /grid-template-columns:repeat\(/, `expected explicit JS-synced grid columns in ${libraryLayout}`);
+    }
+  }
+});

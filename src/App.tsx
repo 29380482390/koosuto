@@ -1078,7 +1078,7 @@ export function App() {
               onClick={() =>
                 patchSettings({ incognitoMode: !settings?.incognitoMode })
               }
-              className={`pill-btn gap-1.5 h-8 w-8 sm:h-9 sm:w-9 min-[1540px]:w-auto px-0 min-[1540px]:px-3 text-xs font-medium cursor-pointer ${
+              className={`pill-btn gap-1.5 h-8 w-8 sm:h-9 sm:w-9 2xl:w-auto px-0 2xl:px-3 text-xs font-medium cursor-pointer ${
                 settings?.incognitoMode
                   ? "!border-accent/65 bg-accent/20 text-fg"
                   : "bg-window/75 text-muted hover:text-fg"
@@ -1086,7 +1086,7 @@ export function App() {
               title="Global Incognito (pauses history & AniList sync)"
             >
               <EyeOff className="h-4 w-4 shrink-0" />
-              <span className="hidden min-[1540px]:inline">Incognito</span>
+              <span className="hidden 2xl:inline">Incognito</span>
             </button>
 
             {account && (
@@ -1239,7 +1239,11 @@ export function App() {
 
         <div
           key={showWizard ? "wizard" : tab}
-          className="animate-view-enter app-scroll-area flex-1 overflow-y-auto px-5 py-6 md:px-8 md:py-7"
+          className={
+            !showWizard && tab === "library"
+              ? "animate-view-enter flex-1 min-h-0 overflow-hidden"
+              : "animate-view-enter app-scroll-area flex-1 overflow-y-auto px-5 py-6 md:px-8 md:py-7"
+          }
         >
           <Suspense
             fallback={
@@ -1276,38 +1280,36 @@ export function App() {
               }}
             />
           ) : tab === "library" ? (
-            <div className="max-w-[1920px] mx-auto">
-              <LibraryView
-                entries={library}
-                remoteConfigured={remoteConfigured}
-                serverLibrary={serverLibrary}
-                syncingServer={syncingServer}
-                onSyncServer={syncServer}
-                continueItems={continueItems}
-                account={account}
-                settings={settings}
-                suspended={Boolean(readerSession)}
-                extHealth={extHealth}
-                pendingSyncs={appInfo?.db.pendingSyncs ?? 0}
-                updatesByEntry={updatesByEntry}
-                checkingUpdates={checkingUpdates}
-                onCheckUpdates={handleCheckUpdates}
-                onUpdateSettings={patchSettings}
-                onRefresh={refreshLibraryAndInfo}
-                onOpenSetup={() => setShowWizard(true)}
-                onSearchExtensions={(q) => {
-                  setPaletteInitialQuery(q);
-                  setPaletteAutoExtSearch(true);
-                  setShowCommandPalette(true);
-                }}
-                onSelectEntry={(entry, initialMode, originRect) => {
-                  setSelectedEntryInitialMode(initialMode);
-                  setSelectedOriginRect(originRect ?? null);
-                  setSelectedEntryId(entry.id);
-                }}
-                onOpenReader={(session) => setReaderSession(session)}
-              />
-            </div>
+            <LibraryView
+              entries={library}
+              remoteConfigured={remoteConfigured}
+              serverLibrary={serverLibrary}
+              syncingServer={syncingServer}
+              onSyncServer={syncServer}
+              continueItems={continueItems}
+              account={account}
+              settings={settings}
+              suspended={Boolean(readerSession)}
+              extHealth={extHealth}
+              pendingSyncs={appInfo?.db.pendingSyncs ?? 0}
+              updatesByEntry={updatesByEntry}
+              checkingUpdates={checkingUpdates}
+              onCheckUpdates={handleCheckUpdates}
+              onUpdateSettings={patchSettings}
+              onRefresh={refreshLibraryAndInfo}
+              onOpenSetup={() => setShowWizard(true)}
+              onSearchExtensions={(q) => {
+                setPaletteInitialQuery(q);
+                setPaletteAutoExtSearch(true);
+                setShowCommandPalette(true);
+              }}
+              onSelectEntry={(entry, initialMode, originRect) => {
+                setSelectedEntryInitialMode(initialMode);
+                setSelectedOriginRect(originRect ?? null);
+                setSelectedEntryId(entry.id);
+              }}
+              onOpenReader={(session) => setReaderSession(session)}
+            />
           ) : tab === "browse" ? (
             <div className="max-w-[1920px] mx-auto">
               <BrowseView

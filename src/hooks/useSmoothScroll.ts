@@ -29,8 +29,10 @@ const SCROLL_KEYS = new Set([
  */
 export function useSmoothScroll(enabled: boolean) {
   useEffect(() => {
-    if (!enabled) return;
-    if (window.matchMedia("(prefers-reduced-motion: reduce)").matches) return;
+    const reducedMotion = window.matchMedia(
+      "(prefers-reduced-motion: reduce)"
+    ).matches;
+    const smoothActive = enabled && !reducedMotion;
 
     const states = new Map<HTMLElement, ScrollState>();
     let isTouching = false;
@@ -54,7 +56,9 @@ export function useSmoothScroll(enabled: boolean) {
       states.clear();
     };
 
-    const findScrollable = (start: EventTarget | null): HTMLElement | null => {
+    const findScrollable = (
+      start: EventTarget | null
+    ): { el: HTMLElement; isProxy: boolean } | null => {
       let node = start instanceof HTMLElement ? start : null;
       while (node && node !== document.documentElement) {
         if (node.hasAttribute("data-native-scroll")) return null;
@@ -64,7 +68,13 @@ export function useSmoothScroll(enabled: boolean) {
           (oy === "auto" || oy === "scroll") &&
           node.scrollHeight > node.clientHeight + 2
         ) {
-          return node;
+          return { el: node, isProxy: false };
+        }
+        if (node.hasAttribute("data-scroll-proxy")) {
+          const rail = node.querySelector<HTMLElement>("[data-scroll-rail]");
+          if (rail && rail.scrollHeight > rail.clientHeight + 2) {
+            return { el: rail, isProxy: true };
+          }
         }
         node = node.parentElement;
       }
@@ -130,6 +140,7 @@ export function useSmoothScroll(enabled: boolean) {
       // Distinguish discrete mouse wheels from touchpads / precision scroll devices:
       // Touchpads emit DOM_DELTA_PIXEL (0) events with small deltas, non-zero deltaX,
       // or rapid continuous bursts whose velocity changes frame-to-frame.
+      let isTrackpad = false;
       if (e.deltaMode === 0) {
         const dtWheel = now - lastWheelTs;
         const varyingRapidBurst =
@@ -142,16 +153,23 @@ export function useSmoothScroll(enabled: boolean) {
 
         if (looksLikeTrackpad || now - lastTrackpadTs < 700) {
           lastTrackpadTs = now;
+          isTrackpad = true;
           stopAll();
-          return;
         }
       } else {
         lastWheelTs = now;
         lastAbsDeltaY = absY;
       }
 
-      const el = findScrollable(e.target);
-      if (!el) return;
+      const found = findScrollable(e.target);
+      if (!found) return;
+      const { el, isProxy } = found;
+
+      // For normal native overflow containers, let OS handle scrolling whenever
+      // smooth scrolling is disabled or a trackpad/touchpad gesture is detected.
+      if (!isProxy && (!smoothActive || isTrackpad)) {
+        return;
+      }
 
       const deltaPx =
         e.deltaMode === 1
@@ -172,6 +190,13 @@ export function useSmoothScroll(enabled: boolean) {
       }
 
       e.preventDefault();
+
+      // Viewport-capped proxy rail with smooth scroll OFF or trackpad: forward wheel directly
+      if (isProxy && (!smoothActive || isTrackpad)) {
+        el.scrollTop = Math.max(0, Math.min(maxScroll, el.scrollTop + deltaPx));
+        el.dispatchEvent(new Event("koosuto-scroll"));
+        return;
+      }
 
       let st = states.get(el);
       if (!st || !st.raf || Math.abs(el.scrollTop - st.lastApplied) > 2) {
@@ -218,6 +243,7 @@ export function useSmoothScroll(enabled: boolean) {
           if (nextTop !== cur.lastApplied) {
             el.scrollTop = nextTop;
             cur.lastApplied = nextTop;
+            if (isProxy) el.dispatchEvent(new Event("koosuto-scroll"));
           }
 
           if (Math.abs(cur.target - cur.current) < 1.0) {
@@ -225,6 +251,7 @@ export function useSmoothScroll(enabled: boolean) {
             if (finalTop !== cur.lastApplied) {
               el.scrollTop = finalTop;
               cur.lastApplied = finalTop;
+              if (isProxy) el.dispatchEvent(new Event("koosuto-scroll"));
             }
             cur.current = finalTop;
             cur.raf = 0;

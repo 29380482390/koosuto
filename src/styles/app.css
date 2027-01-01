@@ -55,6 +55,8 @@
   --radius-lg: var(--ui-radius-lg);
   --radius-xl: var(--ui-radius-xl);
   --radius-2xl: var(--ui-radius-2xl);
+
+  --breakpoint-3xl: 122.5rem;
 }
 
 /*
@@ -102,7 +104,6 @@ body,
 }
 
 .app-scroll-area {
-  -webkit-overflow-scrolling: touch;
   overscroll-behavior-y: contain;
   touch-action: pan-x pan-y;
 }

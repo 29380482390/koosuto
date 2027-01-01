@@ -45,9 +45,11 @@ export const CoverImage = memo(function CoverImage({
   const alreadyDecoded = Boolean(src && DECODED_COVERS.has(src));
   const [loaded, setLoaded] = useState(alreadyDecoded);
   const [failed, setFailed] = useState(false);
+  const [shimmerTimedOut, setShimmerTimedOut] = useState(false);
 
   useEffect(() => {
     setFailed(false);
+    setShimmerTimedOut(false);
     if (!src) {
       setLoaded(false);
       return;
@@ -64,6 +66,16 @@ export const CoverImage = memo(function CoverImage({
       setLoaded(false);
     }
   }, [src]);
+
+  // Bound skeleton shimmer duration so a slow/stalled remote cover can never keep
+  // an infinite CSS animation repainting the WebKitGTK compositor at 144-240Hz while idle.
+  useEffect(() => {
+    if (loaded || failed || !animated || deferLoad || !src) return;
+    const timer = window.setTimeout(() => {
+      setShimmerTimedOut(true);
+    }, 3500);
+    return () => window.clearTimeout(timer);
+  }, [loaded, failed, animated, deferLoad, src]);
 
   // Release element image backing immediately on virtualized unmount
   useEffect(() => {
@@ -108,7 +120,9 @@ export const CoverImage = memo(function CoverImage({
       {!loaded && (
         <div
           className={`${
-            animated && !shouldDefer ? "skeleton-shimmer" : "bg-surface/70"
+            animated && !shouldDefer && !shimmerTimedOut
+              ? "skeleton-shimmer"
+              : "bg-surface/70"
           } absolute inset-0 z-[1] pointer-events-none`}
         />
       )}

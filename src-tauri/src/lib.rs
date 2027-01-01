@@ -116,7 +116,19 @@ pub fn run() {
             if let Ok(cfg) = state_ref.db.get_settings() {
                 if let Some(win) = app.get_webview_window("main") {
                     let _ = win.set_decorations(!cfg.custom_titlebar);
+                    #[cfg(target_os = "linux")]
+                    if cfg.window_opacity >= 0.995 {
+                        let (r, g, b) =
+                            theme::parse_hex_rgb(&cfg.custom_window_bg).unwrap_or((20, 18, 16));
+                        let _ = win.set_background_color(Some(tauri::window::Color(r, g, b, 255)));
+                    }
                 }
+                let bg_handle = handle.clone();
+                let bg_cfg = cfg.clone();
+                tauri::async_runtime::spawn(async move {
+                    let tokens = theme::resolve_theme_from_settings(&bg_cfg).await;
+                    theme::sync_window_background(&bg_handle, &tokens);
+                });
             }
             theme::spawn_theme_watcher(handle.clone(), state_ref.db.clone());
 

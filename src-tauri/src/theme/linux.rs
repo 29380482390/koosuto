@@ -470,6 +470,7 @@ pub fn spawn_portal_and_css_watcher(app_handle: tauri::AppHandle, db: crate::db:
                     if let Ok(cfg) = db_portal.get_settings() {
                         if cfg.theme_override == "system" || cfg.theme_override == "matugen" {
                             let tokens = resolve_theme_from_settings(&cfg).await;
+                            crate::theme::sync_window_background(&app_portal, &tokens);
                             let _ = app_portal.emit("theme://changed", tokens);
                         }
                     }
@@ -489,6 +490,7 @@ pub fn spawn_portal_and_css_watcher(app_handle: tauri::AppHandle, db: crate::db:
                 if let Ok(cfg) = db.get_settings() {
                     if cfg.theme_override == "system" || cfg.theme_override == "matugen" {
                         let tokens = resolve_theme_from_settings(&cfg).await;
+                        crate::theme::sync_window_background(&app_handle, &tokens);
                         let _ = app_handle.emit("theme://changed", tokens);
                     }
                 }

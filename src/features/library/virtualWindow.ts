@@ -9,10 +9,12 @@ export type LibraryLayoutMode =
 export interface LibraryRowWindow {
   startRow: number;
   endRow: number; // inclusive
+  totalRows: number;
   startIdx: number;
   endIdx: number; // exclusive
   topSpacerPx: number;
   bottomSpacerPx: number;
+  totalHeightPx: number;
 }
 
 /**
@@ -102,23 +104,28 @@ export function computeLibraryRowWindow(
     return {
       startRow: 0,
       endRow: -1,
+      totalRows: 0,
       startIdx: 0,
       endIdx: 0,
       topSpacerPx: 0,
       bottomSpacerPx: 0,
+      totalHeightPx: 0,
     };
   }
   const safeCols = Math.max(1, cols);
   const totalRows = Math.ceil(totalItems / safeCols);
+  const totalHeightPx = Math.round(totalRows * Math.max(0, rowStride));
 
   if (viewportHeight <= 0 || rowStride <= 0) {
     return {
       startRow: 0,
       endRow: totalRows - 1,
+      totalRows,
       startIdx: 0,
       endIdx: totalItems,
       topSpacerPx: 0,
       bottomSpacerPx: 0,
+      totalHeightPx,
     };
   }
 
@@ -137,10 +144,12 @@ export function computeLibraryRowWindow(
   return {
     startRow,
     endRow,
+    totalRows,
     startIdx: startRow * safeCols,
     endIdx: Math.min(totalItems, (endRow + 1) * safeCols),
     topSpacerPx: Math.round(startRow * rowStride),
     bottomSpacerPx: Math.round(Math.max(0, totalRows - 1 - endRow) * rowStride),
+    totalHeightPx,
   };
 }
 

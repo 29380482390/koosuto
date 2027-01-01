@@ -241,6 +241,31 @@ pub fn contrast_fg_for_hex(hex: &str) -> String {
     }
 }
 
+/// Sync the native WebView/window background color with the active theme's opacity.
+/// On Linux GTK3/WebKitGTK, keeping the WebView opaque whenever `window_opacity >= 0.995`
+/// avoids allocating extra full-window RGBA alpha surfaces (~57-140 MiB VRAM at 4K/HiDPI),
+/// while switching back to transparent `rgba(0,0,0,0)` live whenever opacity is lowered < 100%.
+pub fn sync_window_background(app: &tauri::AppHandle, tokens: &ThemeTokens) {
+    #[cfg(target_os = "linux")]
+    {
+        use tauri::Manager;
+        let Some(win) = app.get_webview_window("main") else {
+            return;
+        };
+        let color = if tokens.window_opacity < 0.995 {
+            tauri::window::Color(0, 0, 0, 0)
+        } else {
+            let (r, g, b) = parse_hex_rgb(&tokens.window_bg).unwrap_or((20, 18, 16));
+            tauri::window::Color(r, g, b, 255)
+        };
+        let _ = win.set_background_color(Some(color));
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (app, tokens);
+    }
+}
+
 /// Spawn a background watcher that emits `theme://changed` when OS appearance or GTK CSS changes.
 pub fn spawn_theme_watcher(app_handle: tauri::AppHandle, db: crate::db::Database) {
     #[cfg(target_os = "linux")]

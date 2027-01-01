@@ -406,7 +406,7 @@ export function BrowseView({ engine, onLibraryChanged }: BrowseViewProps) {
           </div>
 
           {loading ? (
-            <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-4 xl:grid-cols-5 2xl:grid-cols-5 min-[1960px]:grid-cols-6 gap-4.5">
+            <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-4 xl:grid-cols-5 2xl:grid-cols-5 3xl:grid-cols-6 gap-4.5">
               {Array.from({ length: 10 }).map((_, i) => (
                 <div
                   key={i}
@@ -432,7 +432,7 @@ export function BrowseView({ engine, onLibraryChanged }: BrowseViewProps) {
               </p>
             </div>
           ) : (
-            <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-4 xl:grid-cols-5 2xl:grid-cols-5 min-[1960px]:grid-cols-6 gap-4.5">
+            <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-4 xl:grid-cols-5 2xl:grid-cols-5 3xl:grid-cols-6 gap-4.5">
               {items.map((manga) => (
                 <div
                   key={manga.id}

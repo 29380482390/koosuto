@@ -1,13 +1,8 @@
-import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { canIncrement, hasReadChapter, nextUnreadIndex, progressPercent } from "./progress";
 import { BadgePicker } from "./BadgePicker";
-import {
-  computeLibraryRowWindow,
-  estimateLibraryRowStride,
-  getLibraryCoverUrl,
-  getLibraryGridColumns,
-  getLibraryGridGapPx,
-} from "./virtualWindow";
+import { getLibraryCoverUrl } from "./virtualWindow";
+import { LibraryVirtualGrid, type LibraryGridActions } from "./LibraryVirtualGrid";
 import {
   RefreshCw,
   Search,
@@ -26,16 +21,12 @@ import {
   ArrowUpDown,
   Image as ImageIcon,
   Columns2,
-  Star,
   ArrowLeftRight,
   Unlock,
   Pin,
   PinOff,
-  Globe,
   CheckSquare,
-  Square,
   Download,
-  AlertTriangle,
   SlidersHorizontal,
   Layers,
   X,
@@ -56,7 +47,6 @@ import { ThemedSelect } from "@/components/ThemedSelect";
 import { CoverImage } from "@/components/CoverImage";
 import { AutoMatchModal } from "@/features/matcher/AutoMatchModal";
 import { RetrackUntrackedModal } from "@/components/RetrackUntrackedModal";
-import { useFlipLayout } from "@/hooks/useFlipLayout";
 import { extractCoverPalette, type CoverPalette } from "@/utils/coverPalette";
 
 const STATUS_TABS = [
@@ -227,8 +217,10 @@ export function LibraryView({
   } | null>(null);
   const searchInputRef = useRef<HTMLInputElement | null>(null);
   const smartPickerRef = useRef<HTMLDivElement | null>(null);
-  const libraryGridRef = useRef<HTMLDivElement | null>(null);
-  const suspendedGridHeightRef = useRef<number>(0);
+  const viewportRef = useRef<HTMLDivElement | null>(null);
+  const railRef = useRef<HTMLDivElement | null>(null);
+  const railPhantomRef = useRef<HTMLDivElement | null>(null);
+  const topChromeRef = useRef<HTMLDivElement | null>(null);
 
   // Close Smart Collections popover on outside click or Escape
   useEffect(() => {
@@ -248,10 +240,6 @@ export function LibraryView({
       document.removeEventListener("keydown", onKey);
     };
   }, [showSmartPicker]);
-
-  if (!suspended && libraryGridRef.current && libraryGridRef.current.offsetHeight > 0) {
-    suspendedGridHeightRef.current = libraryGridRef.current.offsetHeight;
-  }
 
   useEffect(() => {
     api
@@ -778,18 +766,6 @@ export function LibraryView({
     await onRefresh();
   };
 
-  const gridClass =
-    layout === "compact"
-      ? "grid grid-cols-3 sm:grid-cols-4 md:grid-cols-5 lg:grid-cols-6 xl:grid-cols-7 min-[1960px]:grid-cols-8 gap-3.5"
-      : layout === "large"
-        ? "grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-3 min-[1850px]:grid-cols-4 gap-6"
-        : "grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-4 xl:grid-cols-5 2xl:grid-cols-5 min-[1960px]:grid-cols-6 gap-4.5";
-
-  const flipOrderKey = useMemo(
-    () => filtered.map((e) => e.id).join(","),
-    [filtered]
-  );
-
   const untrackedSuwayomiCount = useMemo(
     () =>
       entries.filter(
@@ -806,195 +782,33 @@ export function LibraryView({
     [entries]
   );
 
-  // Row-virtualized viewport tracking: keeps only visible rows + overscan (~20-35 cards)
-  // mounted in the DOM, avoids getBoundingClientRect() on scroll, and gates undecoded
-  // cover fetches while flinging rapidly so GPU/VRAM never spikes.
-  const [virtMetrics, setVirtMetrics] = useState(() => ({
-    rowBucket: 0,
-    gridOffsetTop: 0,
-    viewportHeight: typeof window !== "undefined" ? window.innerHeight : 0,
-    viewportWidth: typeof window !== "undefined" ? window.innerWidth : 1280,
-    containerWidth: typeof window !== "undefined" ? window.innerWidth : 1280,
-  }));
-  const [fastScrolling, setFastScrolling] = useState(false);
-  const [measuredStrideByLayout, setMeasuredStrideByLayout] = useState<
-    Partial<Record<string, number>>
-  >({});
-
-  const virtCols = getLibraryGridColumns(layout, virtMetrics.viewportWidth);
-  const strideKey = `${layout}:${virtCols}:${Math.round(virtMetrics.containerWidth / 24)}`;
-  const rowStride =
-    measuredStrideByLayout[strideKey] ??
-    estimateLibraryRowStride(layout, virtMetrics.containerWidth, virtCols);
-
-  const rowStrideRef = useRef(rowStride);
-  rowStrideRef.current = rowStride;
-
-  useEffect(() => {
-    if (suspended || typeof window === "undefined") return;
-    const gridEl = libraryGridRef.current;
-    if (!gridEl) return;
-    const scrollEl =
-      gridEl.closest<HTMLElement>(".app-scroll-area") ??
-      document.documentElement;
-
-    // Cache layout box metrics outside the scroll hot path so scrolling NEVER calls getBoundingClientRect()
-    const box = {
-      gridOffsetTop: 0,
-      viewportHeight: window.innerHeight,
-      viewportWidth: window.innerWidth,
-      containerWidth: gridEl.clientWidth || window.innerWidth,
-    };
-
-    let rafId = 0;
-    let settleTimer: number | null = null;
-    let lastScrollTop = scrollEl.scrollTop;
-    let lastScrollTs = performance.now();
-
-    const syncRowBucketFromScroll = () => {
-      rafId = 0;
-      const scrollTop = scrollEl.scrollTop;
-      const now = performance.now();
-      const dt = Math.max(8, now - lastScrollTs);
-      const velocityPxPerSec = (Math.abs(scrollTop - lastScrollTop) / dt) * 1000;
-      lastScrollTop = scrollTop;
-      lastScrollTs = now;
-
-      if (velocityPxPerSec > 1600) {
-        setFastScrolling((prev) => (prev ? prev : true));
-        if (settleTimer !== null) window.clearTimeout(settleTimer);
-        settleTimer = window.setTimeout(() => {
-          settleTimer = null;
-          setFastScrolling(false);
-        }, 110);
-      }
-
-      const stride = Math.max(1, rowStrideRef.current);
-      const rowBucket = Math.floor(
-        Math.max(0, scrollTop - box.gridOffsetTop) / stride
-      );
-
-      setVirtMetrics((prev) => {
-        if (
-          prev.rowBucket === rowBucket &&
-          prev.gridOffsetTop === box.gridOffsetTop &&
-          prev.viewportHeight === box.viewportHeight &&
-          prev.viewportWidth === box.viewportWidth &&
-          prev.containerWidth === box.containerWidth
-        ) {
-          return prev;
-        }
-        return {
-          rowBucket,
-          gridOffsetTop: box.gridOffsetTop,
-          viewportHeight: box.viewportHeight,
-          viewportWidth: box.viewportWidth,
-          containerWidth: box.containerWidth,
-        };
-      });
-    };
-
-    const measureLayoutBox = () => {
-      const g = libraryGridRef.current;
-      if (!g) return;
-      const sRect =
-        scrollEl === document.documentElement
-          ? { top: 0 }
-          : scrollEl.getBoundingClientRect();
-      const gRect = g.getBoundingClientRect();
-      box.gridOffsetTop = Math.max(
-        0,
-        Math.round(gRect.top - sRect.top + scrollEl.scrollTop)
-      );
-      box.viewportHeight =
-        scrollEl === document.documentElement
-          ? window.innerHeight
-          : scrollEl.clientHeight || window.innerHeight;
-      box.viewportWidth = window.innerWidth;
-      box.containerWidth = g.clientWidth || box.viewportWidth;
-      syncRowBucketFromScroll();
-    };
-
-    const scheduleScroll = () => {
-      if (rafId) return;
-      rafId = window.requestAnimationFrame(syncRowBucketFromScroll);
-    };
-
-    measureLayoutBox();
-    scrollEl.addEventListener("scroll", scheduleScroll, { passive: true });
-    window.addEventListener("resize", measureLayoutBox, { passive: true });
-    // Observe the scroll viewport (NOT gridEl whose height changes on scroll!) to avoid ResizeObserver feedback loops
-    const ro =
-      typeof ResizeObserver !== "undefined" &&
-      scrollEl !== document.documentElement
-        ? new ResizeObserver(measureLayoutBox)
-        : null;
-    ro?.observe(scrollEl);
-
-    return () => {
-      if (rafId) window.cancelAnimationFrame(rafId);
-      if (settleTimer !== null) window.clearTimeout(settleTimer);
-      setFastScrolling(false);
-      scrollEl.removeEventListener("scroll", scheduleScroll);
-      window.removeEventListener("resize", measureLayoutBox);
-      ro?.disconnect();
-    };
-  }, [suspended, layout, filtered.length, continueItems.length]);
-
-  const rowWindow = useMemo(
-    () =>
-      computeLibraryRowWindow(
-        filtered.length,
-        virtCols,
-        rowStride,
-        virtMetrics.rowBucket * rowStride + virtMetrics.gridOffsetTop,
-        virtMetrics.gridOffsetTop,
-        virtMetrics.viewportHeight,
-        3
-      ),
-    [
-      filtered.length,
-      virtCols,
-      rowStride,
-      virtMetrics.rowBucket,
-      virtMetrics.gridOffsetTop,
-      virtMetrics.viewportHeight,
-    ]
-  );
-
-  const visibleEntries = useMemo(
-    () => filtered.slice(rowWindow.startIdx, rowWindow.endIdx),
-    [filtered, rowWindow.startIdx, rowWindow.endIdx]
-  );
-
-  // Measure actual rendered row stride from the first mounted row(s) so spacer height is exact
-  useLayoutEffect(() => {
-    if (suspended || visibleEntries.length === 0) return;
-    const gridEl = libraryGridRef.current;
-    if (!gridEl) return;
-    const cards = gridEl.querySelectorAll<HTMLElement>("[data-flip-id]");
-    if (cards.length === 0) return;
-    let measured = 0;
-    if (cards.length > virtCols) {
-      measured = cards[virtCols].offsetTop - cards[0].offsetTop;
-    } else {
-      measured = cards[0].offsetHeight + getLibraryGridGapPx(layout);
-    }
-    if (measured < 36) return;
-    setMeasuredStrideByLayout((prev) => {
-      const existing = prev[strideKey];
-      if (existing !== undefined && Math.abs(existing - measured) <= 2) {
-        return prev;
-      }
-      return { ...prev, [strideKey]: measured };
-    });
-  }, [suspended, layout, virtCols, strideKey, visibleEntries.length]);
-
-  // Smooth GPU FLIP animations when cards reorder (sort/pin/filter), change layout, or reflow on width resize
-  useFlipLayout(libraryGridRef, [layout, flipOrderKey], animateThumbnails);
+  // Stable action ref passed into memoized LibraryVirtualGrid so row layers never re-render on scroll
+  const gridActionsRef = useRef<LibraryGridActions>({
+    onEntryClick: handleEntryClick,
+    onContextMenu: openContextMenu,
+    onOpenUnread: (entry) => openUnread(entry),
+    onIncrementProgress: handleIncrementProgress,
+    onSelectMatcher: (entry) => onSelectEntry(entry, "matcher"),
+    onSearchExtensions,
+  });
+  gridActionsRef.current = {
+    onEntryClick: handleEntryClick,
+    onContextMenu: openContextMenu,
+    onOpenUnread: (entry) => openUnread(entry),
+    onIncrementProgress: handleIncrementProgress,
+    onSelectMatcher: (entry) => onSelectEntry(entry, "matcher"),
+    onSearchExtensions,
+  };
 
   return (
-    <div className="space-y-6">
+    <div
+      ref={viewportRef}
+      data-scroll-proxy
+      className="flex h-full w-full overflow-hidden"
+    >
+      <div className="flex-1 min-w-0 h-full overflow-hidden pl-5 pr-2 md:pl-8 md:pr-5">
+        <div className="max-w-[1920px] mx-auto">
+          <div ref={topChromeRef} className="pt-6 md:pt-7 pb-6 space-y-6">
       {/* Header Bar */}
       <div className="flex flex-wrap items-center justify-between gap-4">
         <div className="flex items-center gap-3">
@@ -1630,703 +1444,48 @@ export function LibraryView({
           </button>
         )}
       </div>
-
-      {/* Manga Grid OR High-Speed List View (unmounts heavy cover bitmaps while fullscreen reader is active) */}
-      {suspended ? (
-        <div
-          ref={libraryGridRef}
-          style={{
-            minHeight:
-              suspendedGridHeightRef.current > 0
-                ? `${suspendedGridHeightRef.current}px`
-                : undefined,
-          }}
-        />
-      ) : filtered.length === 0 ? (
-        <div className="rounded-xl border border-border/80 bg-surface p-10 text-center space-y-3">
-          <div className="text-sm font-medium">
-            {syncingServer && !entries.length ? "Loading your Suwayomi library…" : search.trim()
-              ? `No titles matching "${search.trim()}" in this tab`
-              : "Nothing here yet"}
           </div>
-          {search.trim().length >= 2 && onSearchExtensions ? (
-            <button
-              onClick={() => onSearchExtensions(search.trim())}
-              className="inline-flex items-center gap-2 px-4 py-2 rounded-full bg-accent text-accent-fg text-xs font-semibold cursor-pointer"
-            >
-              <Globe className="h-3.5 w-3.5" />
-              Search Extensions for &ldquo;{search.trim()}&rdquo;
-            </button>
-          ) : null}
+
+      {/* Isolated Per-Row Recycled Virtual Grid (zero parent re-render or full-grid repaint on scroll) */}
+      <LibraryVirtualGrid
+        filtered={filtered}
+        layout={layout}
+        suspended={suspended}
+        settings={settings}
+        titleLang={titleLang}
+        showUnread={showUnread}
+        showAdult={showAdult}
+        showIncrement={showIncrement}
+        animateThumbnails={animateThumbnails}
+        batchMode={batchMode}
+        selectedIds={selectedIds}
+        updatesByEntry={updatesByEntry}
+        brokenSourceIds={brokenSourceIds}
+        syncingServer={syncingServer}
+        entriesLength={entries.length}
+        search={search}
+        continueCount={continueItems.length}
+        viewportRef={viewportRef}
+        railRef={railRef}
+        railPhantomRef={railPhantomRef}
+        topChromeRef={topChromeRef}
+        actionsRef={gridActionsRef}
+      />
         </div>
-      ) : (
+      </div>
+
+      {/* Non-overlapping Native 12px Scrollbar Rail (12px wide -> ~0 MB WebKit composited scroll layer) */}
+      <div
+        ref={railRef}
+        data-scroll-rail
+        className="app-scroll-area w-3 shrink-0 h-full overflow-y-auto"
+      >
         <div
-          ref={libraryGridRef}
-          className={fastScrolling ? "is-scrolling" : undefined}
-          style={{
-            paddingTop: rowWindow.topSpacerPx > 0 ? `${rowWindow.topSpacerPx}px` : undefined,
-            paddingBottom: rowWindow.bottomSpacerPx > 0 ? `${rowWindow.bottomSpacerPx}px` : undefined,
-          }}
-        >
-          {layout === "list" ? (
-        <div className="rounded-xl border border-border bg-surface divide-y divide-border overflow-hidden">
-          {visibleEntries.map((entry, localIdx) => {
-            const idx = rowWindow.startIdx + localIdx;
-            const displayTitle = pickEntryTitle(entry, titleLang);
-            const hasNew = showUnread && (entry.unreadCount ?? 0) > 0;
-            const totalCap = entry.latestAvailable ?? entry.totalChapters;
-            const isSelected = selectedIds.has(entry.id);
-            const isBroken =
-              Boolean(settings?.deadSourceAutoHealer) &&
-              Boolean(
-                entry.binding && brokenSourceIds.has(entry.binding.sourceId)
-              );
-            return (
-              <div
-                key={entry.id}
-                data-flip-id={entry.id}
-                onClick={(ev) => handleEntryClick(ev, entry, idx)}
-                onContextMenu={(ev) => openContextMenu(ev, entry)}
-                className={`px-3 py-2 flex items-center justify-between gap-3 hover:bg-window/60 cursor-pointer transition-colors ${
-                  isSelected
-                    ? "bg-accent/14 border-l-2 border-l-accent"
-                    : hasNew
-                      ? "border-l-2 border-l-accent bg-accent/5"
-                      : ""
-                }`}
-              >
-                <div className="flex items-center gap-3 min-w-0 flex-1">
-                  {(batchMode || selectedIds.size > 0) && (
-                    <span className="text-accent shrink-0">
-                      {isSelected ? (
-                        <CheckSquare className="h-4 w-4" />
-                      ) : (
-                        <Square className="h-4 w-4 text-muted" />
-                      )}
-                    </span>
-                  )}
-                  {entry.coverUrl ? (
-                    <img
-                      src={getLibraryCoverUrl(entry.coverUrl, "list") ?? entry.coverUrl}
-                      alt=""
-                      loading="lazy"
-                      decoding="async"
-                      data-morph-cover
-                      className="h-11 w-8 rounded object-cover border border-border shrink-0"
-                    />
-                  ) : (
-                    <div className="h-11 w-8 rounded bg-window border border-border shrink-0" />
-                  )}
-                  <div className="min-w-0">
-                    <div className="text-xs font-semibold truncate flex items-center gap-1.5">
-                      <span className="truncate">{displayTitle}</span>
-                      {isBroken && (
-                        <button
-                          onClick={(ev) => {
-                            ev.stopPropagation();
-                            onSelectEntry(entry, "matcher");
-                          }}
-                          className="inline-flex items-center gap-0.5 px-1.5 py-0.5 leading-none rounded bg-warning/20 text-warning text-[10px] font-semibold shrink-0 cursor-pointer"
-                          title="Bound source has failed multiple times — click to find replacement"
-                        >
-                          <AlertTriangle className="h-2.5 w-2.5" /> Source down
-                        </button>
-                      )}
-                      {hasNew && (
-                        <button
-                          onClick={(ev) => {
-                            ev.stopPropagation();
-                            openUnread(entry);
-                          }}
-                          className="px-1.5 py-0.5 leading-none rounded bg-accent text-accent-fg text-[10px] font-bold shrink-0 cursor-pointer"
-                        >
-                          +{entry.unreadCount} UNREAD
-                        </button>
-                      )}
-                    </div>
-                    <div className="text-[11px] text-muted truncate">
-                      {entry.binding
-                        ? entry.binding.sourceName
-                        : "Unbound — click to match"}
-                      {entry.countryOfOrigin &&
-                      (settings?.showCountryBadges ?? true)
-                        ? ` · ${entry.countryOfOrigin}`
-                        : ""}
-                      {entry.privateMode ? " · Private" : ""}
-                    </div>
-                  </div>
-                </div>
-                <div className="flex items-center gap-2 shrink-0 text-xs">
-                  <span className="tabular-nums font-medium">
-                    Ch. {entry.progress}
-                    {totalCap ? ` / ${totalCap}` : ""}
-                  </span>
-                  {showIncrement && canIncrement(entry) && <button
-                    title="Mark next chapter read"
-                    onClick={(ev) => {
-                      ev.stopPropagation();
-                      handleIncrementProgress(entry);
-                    }}
-                    className="px-2 py-1 rounded bg-accent text-accent-fg text-[10px] font-semibold cursor-pointer"
-                  >
-                    +1
-                  </button>}
-                </div>
-              </div>
-            );
-          })}
-        </div>
-      ) : layout === "poster" ? (
-        /* Layout: Cover Wall (Borderless Full-Bleed Poster Art) */
-        <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-4 xl:grid-cols-5 2xl:grid-cols-6 min-[1960px]:grid-cols-7 gap-4">
-          {visibleEntries.map((entry, localIdx) => {
-            const idx = rowWindow.startIdx + localIdx;
-            const displayTitle = pickEntryTitle(entry, titleLang);
-            const hasNew = showUnread && (entry.unreadCount ?? 0) > 0;
-            const isSelected = selectedIds.has(entry.id);
-            const totalCap = entry.latestAvailable ?? entry.totalChapters;
-            const progressPct = progressPercent(entry.progress, totalCap);
-
-            return (
-              <div
-                key={entry.id}
-                data-flip-id={entry.id}
-                onClick={(ev) => handleEntryClick(ev, entry, idx)}
-                onContextMenu={(ev) => openContextMenu(ev, entry)}
-                className={`library-card-perf ${
-                  animateThumbnails ? "card-lift" : ""
-                } group relative aspect-[2/3] rounded-xl overflow-hidden cursor-pointer ${
-                  isSelected
-                    ? "ring-2 ring-accent surface-card-new"
-                    : hasNew
-                      ? "surface-card-new"
-                      : "surface-card"
-                }`}
-              >
-                {(batchMode || isSelected) && (
-                  <span className="absolute top-2 right-2 z-20 p-1 rounded-md bg-black/75 text-accent shadow-md">
-                    {isSelected ? (
-                      <CheckSquare className="h-4 w-4" />
-                    ) : (
-                      <Square className="h-4 w-4 text-white/75" />
-                    )}
-                  </span>
-                )}
-                <CoverImage
-                  src={getLibraryCoverUrl(entry.coverUrl, layout)}
-                  alt={displayTitle}
-                  animated={animateThumbnails}
-                  deferLoad={fastScrolling}
-                  className="h-full w-full"
-                />
-
-                {/* Top Left Badges */}
-                <div className="absolute top-2 left-2 flex flex-wrap items-center gap-1.5 max-w-[85%]">
-                  {entry.pinned && (
-                    <span
-                      className="inline-flex items-center p-1 rounded-md bg-black/70 text-accent shadow-sm"
-                      title="Pinned favorite"
-                    >
-                      <Pin className="h-3 w-3 fill-current" />
-                    </span>
-                  )}
-                  {hasNew && (
-                    <button
-                      onClick={(ev) => {
-                        ev.stopPropagation();
-                        openUnread(entry);
-                      }}
-                      title={`Read next chapter (${entry.unreadCount} unread)`}
-                      className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-accent text-accent-fg text-[11px] font-bold shadow-md cursor-pointer hover:opacity-90"
-                    >
-                      <BookOpen className="h-3 w-3" />+{entry.unreadCount} UNREAD
-                    </button>
-                  )}
-                  {(settings?.showCountryBadges ?? true) &&
-                    entry.countryOfOrigin && (
-                      <span className="px-1.5 py-0.5 rounded bg-black/70 text-white text-[10px] font-semibold">
-                        {entry.countryOfOrigin}
-                      </span>
-                    )}
-                  {showAdult && entry.isAdult && (
-                    <span className="px-1.5 py-0.5 rounded bg-danger/90 text-white text-[10px] font-semibold">
-                      18+
-                    </span>
-                  )}
-                </div>
-
-                {/* Hover +1 Quick Action (top-right, hidden while batch select checkbox occupies top-right) */}
-                {showIncrement && !batchMode && !isSelected && canIncrement(entry) && <button
-                  onClick={(ev) => {
-                    ev.stopPropagation();
-                    handleIncrementProgress(entry);
-                  }}
-                  className="absolute top-2 right-2 px-2 py-0.5 rounded-md bg-accent text-accent-fg text-[11px] font-bold shadow-md opacity-0 group-hover:opacity-100 transition-opacity cursor-pointer"
-                  title="Mark next chapter read"
-                >
-                  +1
-                </button>}
-
-                {/* Seamless Bottom Vignette with Title, Source & Progress */}
-                <div className="absolute inset-x-0 bottom-0 bg-gradient-to-t from-black/92 via-black/65 to-transparent px-3 pt-12 pb-3 text-white space-y-1.5">
-                  <div
-                    className="text-[13px] font-semibold leading-snug line-clamp-2"
-                    title={displayTitle}
-                  >
-                    {displayTitle}
-                  </div>
-                  <div className="flex items-center justify-between gap-2 text-[11px] text-white/80">
-                    <span className="truncate flex items-center gap-1">
-                      {entry.privateMode && (
-                        <Lock className="h-2.5 w-2.5 text-danger shrink-0" />
-                      )}
-                      <span className="truncate">
-                        {entry.binding ? entry.binding.sourceName : "Unbound"}
-                      </span>
-                    </span>
-                    <span className="font-semibold tabular-nums shrink-0 text-white">
-                      Ch. {entry.progress}
-                      {totalCap ? `/${totalCap}` : ""}
-                    </span>
-                  </div>
-                  {(settings?.showProgressBars ?? true) && totalCap && (
-                    <div className="h-1 w-full rounded-full bg-white/20 overflow-hidden">
-                      <div
-                        className="h-full bg-accent rounded-full"
-                        style={{ width: `${progressPct}%` }}
-                      />
-                    </div>
-                  )}
-                </div>
-              </div>
-            );
-          })}
-        </div>
-      ) : layout === "detailed" ? (
-        /* Layout: Wide Editorial Cards (Rich Desktop Metadata View) */
-        <div className="grid grid-cols-1 lg:grid-cols-2 2xl:grid-cols-3 gap-4">
-          {visibleEntries.map((entry, localIdx) => {
-            const idx = rowWindow.startIdx + localIdx;
-            const displayTitle = pickEntryTitle(entry, titleLang);
-            const subtitle =
-              entry.titleRomaji !== displayTitle
-                ? entry.titleRomaji
-                : entry.titleNative;
-            const upd = updatesByEntry[entry.id];
-            const hasNew = showUnread && (entry.unreadCount ?? 0) > 0;
-            const isSelected = selectedIds.has(entry.id);
-            const isBroken =
-              Boolean(settings?.deadSourceAutoHealer) &&
-              Boolean(
-                entry.binding && brokenSourceIds.has(entry.binding.sourceId)
-              );
-            const totalCap = entry.latestAvailable ?? entry.totalChapters;
-            const progressPct = progressPercent(entry.progress, totalCap);
-
-            return (
-              <div
-                key={entry.id}
-                data-flip-id={entry.id}
-                onClick={(ev) => handleEntryClick(ev, entry, idx)}
-                onContextMenu={(ev) => openContextMenu(ev, entry)}
-                className={`library-card-perf ${
-                  animateThumbnails ? "card-lift" : ""
-                } group relative rounded-xl p-3.5 flex gap-4 cursor-pointer ${
-                  isSelected
-                    ? "ring-2 ring-accent surface-card-new"
-                    : hasNew
-                      ? "surface-card-new"
-                      : "surface-card"
-                }`}
-              >
-                {(batchMode || isSelected) && (
-                  <span className="absolute top-2.5 right-2.5 z-20 p-1 rounded-md bg-window/90 text-accent border border-border/80 shadow-sm">
-                    {isSelected ? (
-                      <CheckSquare className="h-4 w-4" />
-                    ) : (
-                      <Square className="h-4 w-4 text-muted" />
-                    )}
-                  </span>
-                )}
-                {/* Left Poster Thumbnail */}
-                <div
-                  data-morph-cover
-                  className="relative h-36 w-24 rounded-lg overflow-hidden bg-window shrink-0 shadow-sm"
-                >
-                  <CoverImage
-                    src={entry.coverUrl}
-                    alt={displayTitle}
-                    animated={animateThumbnails}
-                    className="h-full w-full"
-                  />
-                  {entry.pinned && (
-                    <span className="absolute bottom-1.5 right-1.5 p-1 rounded bg-black/75 text-accent">
-                      <Pin className="h-2.5 w-2.5 fill-current" />
-                    </span>
-                  )}
-                  {hasNew && (
-                    <button
-                      onClick={(ev) => {
-                        ev.stopPropagation();
-                        openUnread(entry);
-                      }}
-                      className="absolute top-1.5 left-1.5 px-1.5 py-0.5 rounded bg-accent text-accent-fg text-[10px] font-bold shadow cursor-pointer"
-                    >
-                      +{entry.unreadCount} UNREAD
-                    </button>
-                  )}
-                </div>
-
-                {/* Right Rich Metadata & Actions */}
-                <div className="min-w-0 flex-1 flex flex-col justify-between gap-2.5">
-                  <div className="space-y-1">
-                    <div className="flex items-start justify-between gap-2">
-                      <div
-                        className="text-sm font-semibold leading-snug line-clamp-2 group-hover:text-accent transition-colors"
-                        title={displayTitle}
-                      >
-                        {displayTitle}
-                      </div>
-                      {entry.score !== null && entry.score > 0 && (
-                        <span className="inline-flex items-center gap-0.5 text-xs font-semibold text-warning shrink-0 tabular-nums">
-                          <Star className="h-3.5 w-3.5" />
-                          {entry.score}
-                        </span>
-                      )}
-                    </div>
-
-                    {subtitle && (
-                      <div className="text-xs text-muted truncate">
-                        {subtitle}
-                      </div>
-                    )}
-
-                    <div className="flex flex-wrap items-center gap-1.5 pt-0.5 text-[11px]">
-                      <span
-                        className={`inline-flex items-center gap-1.5 truncate max-w-[180px] ${
-                          entry.binding ? "text-fg/80 font-medium" : "text-muted/70"
-                        }`}
-                      >
-                        {entry.binding ? (
-                          <span className="h-1.5 w-1.5 rounded-full bg-accent shrink-0" />
-                        ) : (
-                          <Link2 className="h-3 w-3 shrink-0 opacity-70" />
-                        )}
-                        <span className="truncate">
-                          {entry.binding
-                            ? entry.binding.sourceName
-                            : "Unbound"}
-                        </span>
-                      </span>
-                      {(settings?.showCountryBadges ?? true) &&
-                        entry.countryOfOrigin && (
-                          <span className="px-1.5 py-0.5 leading-none rounded bg-window text-muted font-medium">
-                            {entry.countryOfOrigin}
-                          </span>
-                        )}
-                      {entry.privateMode && (
-                        <span className="inline-flex items-center gap-0.5 px-1.5 py-0.5 leading-none rounded bg-danger/15 text-danger font-medium">
-                          <Lock className="h-2.5 w-2.5" /> Private
-                        </span>
-                      )}
-                      {isBroken && (
-                        <button
-                          onClick={(ev) => {
-                            ev.stopPropagation();
-                            onSelectEntry(entry, "matcher");
-                          }}
-                          className="inline-flex items-center gap-0.5 px-1.5 py-0.5 leading-none rounded bg-warning/20 text-warning font-semibold cursor-pointer"
-                          title="Bound source has failed multiple times — find healthy replacement"
-                        >
-                          <AlertTriangle className="h-2.5 w-2.5" /> Source down
-                        </button>
-                      )}
-                      {showAdult && entry.isAdult && (
-                        <span className="px-1.5 py-0.5 leading-none rounded bg-danger/20 text-danger font-semibold">
-                          18+
-                        </span>
-                      )}
-                    </div>
-                  </div>
-
-                  {/* Bottom Progress Bar + Quick Controls */}
-                  <div className="space-y-2">
-                    <div className="space-y-1.5">
-                      <div className="flex items-center justify-between text-xs">
-                        <span className="font-semibold tabular-nums">
-                          Ch. {entry.progress}
-                          {totalCap ? ` / ${totalCap}` : ""}
-                        </span>
-                        {totalCap ? (
-                          <span className="text-[11px] text-muted tabular-nums">
-                            {progressPct}%
-                          </span>
-                        ) : null}
-                      </div>
-                      {(settings?.showProgressBars ?? true) &&
-                        (totalCap || entry.progress > 0) && (
-                          <div className="h-1.5 w-full rounded-full bg-window overflow-hidden">
-                            <div
-                              className="h-full bg-accent rounded-full"
-                              style={{
-                                width: `${totalCap ? progressPct : 18}%`,
-                              }}
-                            />
-                          </div>
-                        )}
-                    </div>
-
-                    <div className="flex items-center justify-between gap-2">
-                      {upd?.betterSourceHint ? (
-                        <span className="inline-flex items-center gap-1 text-[11px] text-warning truncate">
-                          <Sparkles className="h-3 w-3 shrink-0" />
-                          <span className="truncate">
-                            {upd.betterSourceHint.sourceName}: Ch.{" "}
-                            {upd.betterSourceHint.latestChapter}
-                          </span>
-                        </span>
-                      ) : (
-                        <span className="text-[11px] text-muted/75">
-                          {entry.binding ? "Chapters" : "Click to match"}
-                        </span>
-                      )}
-                      <div className="pill-group pill-compact shrink-0">
-                        {showIncrement && canIncrement(entry) && <button
-                          onClick={(ev) => {
-                            ev.stopPropagation();
-                            handleIncrementProgress(entry);
-                          }}
-                          className="pill-btn px-2.5 py-1 bg-window text-xs font-semibold cursor-pointer"
-                          title="Mark next chapter read"
-                        >
-                          +1
-                        </button>}
-                        {(entry.unreadCount ?? 0) > 0 && (
-                          <button
-                            onClick={(ev) => {
-                              ev.stopPropagation();
-                              openUnread(entry);
-                            }}
-                            className="pill-btn inline-flex items-center gap-1 px-3 py-1 bg-accent text-accent-fg !border-accent text-xs font-semibold cursor-pointer"
-                          >
-                            <Play className="h-3 w-3 fill-current" /> Read
-                          </button>
-                        )}
-                      </div>
-                    </div>
-                  </div>
-                </div>
-              </div>
-            );
-          })}
-        </div>
-      ) : (
-        <div className={gridClass}>
-          {visibleEntries.map((entry, localIdx) => {
-            const idx = rowWindow.startIdx + localIdx;
-            const displayTitle = pickEntryTitle(entry, titleLang);
-            const upd = updatesByEntry[entry.id];
-            const hasNew = showUnread && (entry.unreadCount ?? 0) > 0;
-            const isSelected = selectedIds.has(entry.id);
-            const isBroken =
-              Boolean(settings?.deadSourceAutoHealer) &&
-              Boolean(
-                entry.binding && brokenSourceIds.has(entry.binding.sourceId)
-              );
-            const totalCap = entry.latestAvailable ?? entry.totalChapters;
-            const progressPct = progressPercent(entry.progress, totalCap);
-
-            return (
-              <div
-                key={entry.id}
-                data-flip-id={entry.id}
-                onClick={(ev) => handleEntryClick(ev, entry, idx)}
-                onContextMenu={(ev) => openContextMenu(ev, entry)}
-                className={`library-card-perf ${
-                  animateThumbnails ? "card-lift" : ""
-                } group rounded-xl overflow-hidden flex flex-col cursor-pointer ${
-                  isSelected
-                    ? "ring-2 ring-accent surface-card-new"
-                    : hasNew
-                      ? "surface-card-new"
-                      : "surface-card"
-                }`}
-              >
-                <div
-                  data-morph-cover
-                  className="relative aspect-[2/3] bg-window overflow-hidden"
-                >
-                  {(batchMode || isSelected) && (
-                    <span className="absolute top-2 right-2 z-20 p-1 rounded-md bg-black/75 text-accent shadow-md">
-                      {isSelected ? (
-                        <CheckSquare className="h-4 w-4" />
-                      ) : (
-                        <Square className="h-4 w-4 text-white/75" />
-                      )}
-                    </span>
-                  )}
-                  <CoverImage
-                    src={entry.coverUrl}
-                    alt={displayTitle}
-                    animated={animateThumbnails}
-                    className="h-full w-full"
-                  />
-
-                  {/* Top Left Badges */}
-                  <div className="absolute top-2 left-2 flex flex-wrap items-center gap-1.5 max-w-[85%]">
-                    {entry.pinned && (
-                      <span
-                        className="inline-flex items-center p-1 rounded-md bg-black/70 text-accent shadow-sm"
-                        title="Pinned favorite"
-                      >
-                        <Pin className="h-3 w-3 fill-current" />
-                      </span>
-                    )}
-                    {hasNew && (
-                      <button
-                        onClick={(ev) => {
-                          ev.stopPropagation();
-                          openUnread(entry);
-                        }}
-                        title={`Read next chapter (${entry.unreadCount} unread)`}
-                        className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-accent text-accent-fg text-[11px] font-bold shadow-md cursor-pointer hover:opacity-90"
-                      >
-                        <BookOpen className="h-3 w-3" />+{entry.unreadCount} UNREAD
-                      </button>
-                    )}
-                    {(settings?.showCountryBadges ?? true) &&
-                      entry.countryOfOrigin && (
-                        <span className="px-1.5 py-0.5 rounded bg-black/70 text-white text-[10px] font-semibold">
-                          {entry.countryOfOrigin}
-                        </span>
-                      )}
-                    {isBroken && (
-                      <button
-                        onClick={(ev) => {
-                          ev.stopPropagation();
-                          onSelectEntry(entry, "matcher");
-                        }}
-                        className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-warning/90 text-black text-[10px] font-bold shadow cursor-pointer"
-                        title="Bound source has failed multiple times — click to find replacement"
-                      >
-                        <AlertTriangle className="h-3 w-3" /> Down
-                      </button>
-                    )}
-                    {showAdult && entry.isAdult && (
-                      <span className="px-1.5 py-0.5 rounded bg-danger/90 text-white text-[10px] font-semibold">
-                        18+
-                      </span>
-                    )}
-                  </div>
-
-                  {/* Bottom Progress Overlay */}
-                  <div className="absolute inset-x-0 bottom-0 bg-gradient-to-t from-black/85 via-black/55 to-transparent px-3 pt-8 pb-2.5 flex items-end justify-between text-white">
-                    <span className="text-[13px] font-semibold tabular-nums">
-                      Ch. {entry.progress}
-                      {totalCap ? ` / ${totalCap}` : ""}
-                    </span>
-                    {showIncrement && canIncrement(entry) && <button
-                      onClick={(ev) => {
-                        ev.stopPropagation();
-                        handleIncrementProgress(entry);
-                      }}
-                      className="px-2 py-0.5 rounded-md bg-accent text-accent-fg text-[11px] font-semibold cursor-pointer hover:opacity-90"
-                      title="Mark next chapter read"
-                    >
-                      +1
-                    </button>}
-                  </div>
-                </div>
-
-                {/* Optional Slim Progress Bar */}
-                {(settings?.showProgressBars ?? true) && totalCap && (
-                  <div className="h-1 w-full bg-window">
-                    <div
-                      className="h-full bg-accent"
-                      style={{ width: `${progressPct}%` }}
-                    />
-                  </div>
-                )}
-
-                <div
-                  className={`flex-1 flex flex-col justify-between ${
-                    layout === "large" ? "p-4 gap-2.5" : "p-3 gap-2"
-                  }`}
-                >
-                  <div className="space-y-1">
-                    <div className="flex items-start justify-between gap-2">
-                      <div
-                        className={`font-semibold line-clamp-2 leading-snug ${
-                          layout === "compact"
-                            ? "text-xs"
-                            : layout === "large"
-                              ? "text-[15px] font-bold"
-                              : "text-[13px]"
-                        }`}
-                        title={displayTitle}
-                      >
-                        {displayTitle}
-                      </div>
-                      {layout === "large" &&
-                        entry.score !== null &&
-                        entry.score > 0 && (
-                          <span className="inline-flex items-center gap-0.5 text-xs font-semibold text-warning shrink-0 tabular-nums">
-                            <Star className="h-3.5 w-3.5" />
-                            {entry.score}
-                          </span>
-                        )}
-                    </div>
-                    {layout === "large" &&
-                      (entry.titleRomaji !== displayTitle ||
-                        entry.titleNative) && (
-                        <div className="text-xs text-muted truncate">
-                          {entry.titleRomaji !== displayTitle
-                            ? entry.titleRomaji
-                            : entry.titleNative}
-                        </div>
-                      )}
-                  </div>
-                  <div className="space-y-1">
-                    <div className="flex items-center justify-between gap-2 text-xs text-muted">
-                      <div className="flex items-center gap-1.5 min-w-0">
-                        {entry.privateMode ? (
-                          <Lock
-                            className="h-3.5 w-3.5 shrink-0 text-danger"
-                            aria-label="Private mode"
-                          />
-                        ) : (
-                          <Link2 className="h-3.5 w-3.5 shrink-0" />
-                        )}
-                        <span className="truncate">
-                          {entry.binding
-                            ? entry.binding.sourceName
-                            : "Click to match source"}
-                        </span>
-                      </div>
-                      {layout === "large" && totalCap ? (
-                        <span className="text-[11px] font-medium tabular-nums shrink-0">
-                          {progressPct}%
-                        </span>
-                      ) : null}
-                    </div>
-                    {upd?.betterSourceHint && (
-                      <div className="inline-flex items-center gap-1 text-[11px] px-2 py-0.5 rounded bg-warning/15 text-warning truncate max-w-full">
-                        <Sparkles className="h-3 w-3 shrink-0" />
-                        <span className="truncate">
-                          {upd.betterSourceHint.sourceName}: Ch.{" "}
-                          {upd.betterSourceHint.latestChapter}
-                        </span>
-                      </div>
-                    )}
-                  </div>
-                </div>
-              </div>
-            );
-          })}
-        </div>
-      )}
-        </div>
-      )}
+          ref={railPhantomRef}
+          aria-hidden="true"
+          style={{ width: 1, height: "1px" }}
+        />
+      </div>
 
       {/* Native-feeling Right-Click Context Menu */}
       {contextMenu &&
