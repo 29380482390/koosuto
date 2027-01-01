@@ -83,6 +83,7 @@ export function CommandPalette({
   const [extError, setExtError] = useState<string | null>(null);
 
   const inputRef = useRef<HTMLInputElement | null>(null);
+  const listRef = useRef<HTMLDivElement | null>(null);
   const titleLang = settings?.titleLanguage ?? "english";
 
   const runExtensionSearch = async (q: string) => {
@@ -282,10 +283,22 @@ export function CommandPalette({
         onClose();
       } else if (e.key === "ArrowDown") {
         e.preventDefault();
-        setActiveIdx((i) => Math.min(Math.max(0, filtered.length - 1), i + 1));
+        setActiveIdx((i) => {
+          const next = Math.min(Math.max(0, filtered.length - 1), i + 1);
+          listRef.current
+            ?.querySelector<HTMLElement>(`[data-cmd-idx="${next}"]`)
+            ?.scrollIntoView({ block: "nearest" });
+          return next;
+        });
       } else if (e.key === "ArrowUp") {
         e.preventDefault();
-        setActiveIdx((i) => Math.max(0, i - 1));
+        setActiveIdx((i) => {
+          const next = Math.max(0, i - 1);
+          listRef.current
+            ?.querySelector<HTMLElement>(`[data-cmd-idx="${next}"]`)
+            ?.scrollIntoView({ block: "nearest" });
+          return next;
+        });
       } else if (e.key === "Enter") {
         e.preventDefault();
         const item = filtered[activeIdx];
@@ -355,7 +368,7 @@ export function CommandPalette({
             <button
               onClick={() => runExtensionSearch(trimmedQ)}
               disabled={extSearching}
-              className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full bg-accent text-accent-fg text-xs font-semibold cursor-pointer disabled:opacity-50 shrink-0"
+              className="inline-flex items-center gap-1.5 px-2.5 sm:px-3 py-1 rounded-full bg-accent text-accent-fg text-xs font-semibold cursor-pointer disabled:opacity-50 shrink-0"
               title="Search all installed extensions for this title"
             >
               {extSearching ? (
@@ -363,7 +376,7 @@ export function CommandPalette({
               ) : (
                 <Globe className="h-3.5 w-3.5" />
               )}
-              Search Extensions
+              <span className="hidden sm:inline">Search Extensions</span>
             </button>
           )}
           <kbd className="px-1.5 py-0.5 rounded bg-window border border-border/80 text-[10px] font-mono text-muted">
@@ -371,7 +384,7 @@ export function CommandPalette({
           </kbd>
         </div>
 
-        <div className="max-h-[62vh] overflow-y-auto p-2 space-y-2">
+        <div ref={listRef} className="max-h-[62vh] overflow-y-auto p-2 space-y-2">
           {/* Library & Command Matches */}
           {filtered.length > 0 && (
             <div className="space-y-0.5">
@@ -381,6 +394,7 @@ export function CommandPalette({
                 return (
                   <button
                     key={item.id}
+                    data-cmd-idx={idx}
                     onMouseEnter={() => setActiveIdx(idx)}
                     onClick={() => {
                       onClose();

@@ -55,7 +55,7 @@ export function ThemeStudioPreview({
               "linear-gradient(150deg, color-mix(in srgb, var(--color-accent) 42%, var(--color-window)) 0%, var(--color-surface) 100%)",
           }}
         >
-          <span className="self-start px-1 py-0.2 rounded bg-black/55 text-white text-[9px] font-bold">
+          <span className="self-start px-1 py-0.5 leading-none rounded bg-black/55 text-white text-[9px] font-bold">
             JP
           </span>
           <span className="text-[9px] font-bold text-fg/90 leading-tight truncate">

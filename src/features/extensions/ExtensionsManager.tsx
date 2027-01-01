@@ -16,6 +16,7 @@ import {
   type EngineStatus,
   type ExtensionInfo,
 } from "@/api/commands";
+import { ThemedSelect } from "@/components/ThemedSelect";
 
 export const KEIYOUSHI_PB_REPO =
   "https://raw.githubusercontent.com/keiyoushi/extensions/repo/index.pb";
@@ -339,7 +340,7 @@ export function ExtensionsManager({
           )}
         </div>
 
-        <div className="flex gap-2">
+        <div className="flex flex-wrap gap-2">
           <input
             type="url"
             value={repoInput}
@@ -348,7 +349,7 @@ export function ExtensionsManager({
               if (e.key === "Enter") handleAddRepo(repoInput);
             }}
             placeholder="https://raw.githubusercontent.com/.../index.pb"
-            className="flex-1 rounded-md border border-border bg-window px-3 py-1.5 text-sm text-fg focus:outline-none focus:border-accent"
+            className="flex-1 min-w-[200px] rounded-md border border-border bg-window px-3 py-1.5 text-sm text-fg focus:outline-none focus:border-accent"
           />
           <button
             onClick={() => handleAddRepo(repoInput)}
@@ -432,18 +433,21 @@ export function ExtensionsManager({
           />
         </div>
 
-        <select
+        <ThemedSelect
+          size="sm"
+          align="right"
+          buttonClassName="!bg-window"
           value={langFilter}
-          onChange={(e) => setLangFilter(e.target.value)}
-          className="rounded-md border border-border bg-window px-2.5 py-1.5 text-xs text-fg focus:outline-none focus:border-accent"
-        >
-          <option value="all">All Languages</option>
-          {languages.map((lang) => (
-            <option key={lang} value={lang}>
-              {lang.toUpperCase()}
-            </option>
-          ))}
-        </select>
+          onChange={setLangFilter}
+          title="Filter extensions by language"
+          options={[
+            { value: "all", label: "All Languages" },
+            ...languages.map((lang) => ({
+              value: lang,
+              label: lang.toUpperCase(),
+            })),
+          ]}
+        />
       </div>
 
       {/* Extension List */}
@@ -527,6 +531,7 @@ export function ExtensionsManager({
                       }
                       disabled={busy || updatingAll}
                       className="inline-flex items-center gap-1 px-2.5 py-1 rounded border border-border bg-surface text-[11px] font-medium hover:border-danger hover:text-danger cursor-pointer"
+                      title="Click to uninstall extension"
                     >
                       {busy && !ext.hasUpdate ? (
                         <Loader2 className="h-3 w-3 animate-spin" />
@@ -555,6 +560,12 @@ export function ExtensionsManager({
               </div>
             );
           })
+        )}
+        {filtered.length > 200 && (
+          <div className="px-3 py-2 text-center text-[11px] text-muted bg-surface/60">
+            Showing first 200 of {filtered.length} extensions — use search or
+            language filter to narrow results.
+          </div>
         )}
       </div>
     </div>

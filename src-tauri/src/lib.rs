@@ -425,12 +425,18 @@ async fn handle_media_request(
                 (bytes, mime, None)
             };
 
+            let is_remote_thumbnail = path == "/remote"
+                && params
+                    .get("url")
+                    .map(|u| u.contains("/thumbnail") || u.contains("/cover/"))
+                    .unwrap_or(false);
+
             let mut builder = tauri::http::Response::builder()
                 .status(200)
                 .header("Content-Type", final_mime)
                 .header(
                     "Cache-Control",
-                    if path == "/remote" || want_ai {
+                    if want_ai || (path == "/remote" && !is_remote_thumbnail) {
                         "no-store"
                     } else {
                         "public, max-age=86400"

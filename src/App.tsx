@@ -479,6 +479,23 @@ export function App() {
       .catch(() => {});
   }, [tab, settingsSection]);
 
+  // Close notification popover on Escape
+  useEffect(() => {
+    if (!showNotifs) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") setShowNotifs(false);
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [showNotifs]);
+
+  // Keep color wheel target valid when switching away from Custom theme
+  useEffect(() => {
+    if (settings?.themeOverride !== "custom" && wheelTarget !== "accent") {
+      setWheelTarget("accent");
+    }
+  }, [settings?.themeOverride, wheelTarget]);
+
   // Global Ctrl+K Quick-Jump Spotlight shortcut
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
@@ -905,16 +922,16 @@ export function App() {
       {/* Responsive 3-Zone Top Navigation Bar (Zero overlap at any window width; native drag region when custom titlebar is ON) */}
       <header
         data-tauri-drag-region={settings?.customTitlebar ? "" : undefined}
-        className="theme-smooth h-16 shrink-0 border-b border-border/85 bg-header text-header-fg px-4 md:px-6 flex items-center justify-between gap-3 pt-safe overflow-hidden"
+        className="theme-smooth h-14 sm:h-16 shrink-0 border-b border-border/85 bg-header text-header-fg px-2.5 sm:px-4 md:px-6 flex items-center justify-between gap-1.5 sm:gap-2.5 md:gap-3 pt-safe overflow-hidden"
       >
         {/* Left: Brand + Linked Pill Primary Nav */}
-        <div className="flex items-center gap-3 shrink-0">
+        <div className="flex items-center gap-2 sm:gap-3 shrink-0">
           <button
             onClick={() => navigateTab("library")}
             className="flex items-center gap-2.5 cursor-pointer shrink-0 group"
-            title="Koosuto"
+            title="Koosuto — Go to Library"
           >
-            <KoosutoLogo className="h-8 w-8 transition-transform duration-200 group-hover:scale-105" />
+            <KoosutoLogo className="h-7 w-7 sm:h-8 sm:w-8 transition-transform duration-200 group-hover:scale-105" />
             <span className="font-bold text-[15px] tracking-tight hidden xl:inline">
               Koosuto
             </span>
@@ -924,12 +941,17 @@ export function App() {
             {primaryNav.map((item) => {
               const Icon = item.icon;
               const active = !showWizard && tab === item.id;
+              const iconOnlyWhenCompact = !active && item.badge === undefined;
               return (
                 <button
                   key={item.id}
                   onClick={() => navigateTab(item.id)}
                   title={item.label}
-                  className={`pill-btn inline-flex items-center gap-2 h-9 px-3 text-[13px] font-medium cursor-pointer ${
+                  className={`pill-btn items-center gap-2 h-9 text-[13px] font-medium cursor-pointer ${
+                    iconOnlyWhenCompact
+                      ? "w-9 min-[1160px]:w-auto px-0 min-[1160px]:px-3"
+                      : "px-3"
+                  } ${
                     active
                       ? "bg-accent text-accent-fg !border-accent"
                       : "bg-window/75 text-muted hover:text-fg"
@@ -938,14 +960,14 @@ export function App() {
                   <Icon className="h-4 w-4 shrink-0" />
                   <span
                     className={
-                      active ? "inline" : "hidden min-[1060px]:inline"
+                      active ? "inline" : "hidden min-[1160px]:inline"
                     }
                   >
                     {item.label}
                   </span>
                   {item.badge !== undefined && (
                     <span
-                      className={`ml-0.5 px-1.5 py-0.2 rounded-full text-[11px] font-bold ${
+                      className={`ml-0.5 px-1.5 py-0.5 leading-none rounded-full text-[11px] font-bold ${
                         active
                           ? "bg-window/25 text-accent-fg"
                           : "bg-warning/20 text-warning"
@@ -961,7 +983,7 @@ export function App() {
         </div>
 
         {/* Center: Container-Queried Search Pill (Ctrl+K & text adapt to exact available slot width — never overflows!) */}
-        <div className="header-search-slot hidden min-[1140px]:flex flex-1 min-w-[44px] max-w-sm mx-auto justify-center px-1">
+        <div className="header-search-slot hidden min-[1240px]:flex flex-1 min-w-[44px] max-w-sm mx-auto justify-center px-1">
           <button
             onClick={() => {
               setPaletteInitialQuery("");
@@ -983,134 +1005,136 @@ export function App() {
           </button>
         </div>
 
-        {/* Right: Single Connected Utility Pill Group */}
-        <div className="pill-group shrink-0">
-          {/* Compact Search Trigger when window is narrower than 1140px */}
-          <button
-            onClick={() => {
-              setPaletteInitialQuery("");
-              setPaletteAutoExtSearch(false);
-              setShowCommandPalette(true);
-            }}
-            className="pill-btn min-[1140px]:hidden inline-flex items-center justify-center h-9 w-9 px-0 bg-window/75 text-xs font-medium text-muted hover:text-fg cursor-pointer"
-            title="Search library, extensions, or commands (Ctrl+K)"
-          >
-            <Search className="h-4 w-4 text-accent" />
-          </button>
-
-          <button
-            onClick={() => setShowActivityDrawer(true)}
-            className="pill-btn inline-flex items-center gap-2 h-9 px-3 bg-window/75 text-xs font-medium text-muted hover:text-fg cursor-pointer"
-            title="Stats, reading history & page bookmarks"
-          >
-            <BarChart3 className="h-4 w-4 text-accent" />
-            <span className="hidden 2xl:inline">Stats</span>
-          </button>
-
-          <button
-            onClick={() => {
-              setShowNotifs((v) => !v);
-              setNotifications((prev) =>
-                prev.map((n) => ({ ...n, read: true }))
-              );
-            }}
-            className="pill-btn relative inline-flex items-center justify-center h-9 w-9 px-0 bg-window/75 text-muted hover:text-fg cursor-pointer"
-            title="Notifications (new chapters, extension & app updates)"
-          >
-            <Bell className="h-4 w-4" />
-            {notifications.some((n) => !n.read) && (
-              <span className="absolute top-1.5 right-1.5 h-2 w-2 rounded-full bg-accent ring-2 ring-header" />
-            )}
-          </button>
-
-          {updateInfo?.updateAvailable && (
+        {/* Right: Single Connected Utility Pill Group + Integrated Window Controls */}
+        <div className="flex items-center shrink-0">
+          <div className="pill-group !gap-[3px] sm:!gap-[5px] shrink-0">
+            {/* Compact Search Trigger when center search bar is hidden */}
             <button
               onClick={() => {
-                setSettingsSection("backups");
-                navigateTab("settings");
+                setPaletteInitialQuery("");
+                setPaletteAutoExtSearch(false);
+                setShowCommandPalette(true);
               }}
-              className="pill-btn inline-flex items-center gap-1.5 h-9 px-3 bg-accent text-accent-fg !border-accent text-xs font-semibold cursor-pointer"
-              title={`Koosuto v${updateInfo.latestVersion} available — click to update`}
+              className="pill-btn min-[1240px]:hidden h-8 w-8 sm:h-9 sm:w-9 px-0 bg-window/75 text-xs font-medium text-muted hover:text-fg cursor-pointer"
+              title="Search library, extensions, or commands (Ctrl+K)"
             >
-              <ArrowUpCircle className="h-4 w-4 shrink-0" />
-              <span className="hidden xl:inline">
-                v{updateInfo.latestVersion}
-              </span>
+              <Search className="h-4 w-4 text-accent" />
             </button>
-          )}
 
-          <button
-            onClick={() => {
-              setSettingsSection("engine");
-              navigateTab("settings");
-            }}
-            className="pill-btn hidden sm:inline-flex items-center gap-2 h-9 px-3 bg-window/75 text-xs font-medium text-muted hover:text-fg cursor-pointer"
-            title={`Suwayomi Engine: ${engine?.state ?? "unknown"} (${engine?.mode ?? "sidecar"})`}
-          >
-            <span className={`h-2 w-2 rounded-full shrink-0 ${engineDotColor}`} />
-            <span className="hidden min-[1400px]:inline">{engineLabel}</span>
-          </button>
+            <button
+              onClick={() => setShowActivityDrawer(true)}
+              className="pill-btn gap-2 h-8 w-8 sm:h-9 sm:w-9 2xl:w-auto px-0 2xl:px-3 bg-window/75 text-xs font-medium text-muted hover:text-fg cursor-pointer"
+              title="Stats, reading history & page bookmarks"
+            >
+              <BarChart3 className="h-4 w-4 text-accent shrink-0" />
+              <span className="hidden 2xl:inline">Stats</span>
+            </button>
 
-          <button
-            onClick={() =>
-              patchSettings({ incognitoMode: !settings?.incognitoMode })
-            }
-            className={`pill-btn inline-flex items-center gap-1.5 h-9 px-3 text-xs font-medium cursor-pointer ${
-              settings?.incognitoMode
-                ? "!border-accent/65 bg-accent/20 text-fg"
-                : "bg-window/75 text-muted hover:text-fg"
-            }`}
-            title="Global Incognito (pauses history & AniList sync)"
-          >
-            <EyeOff className="h-4 w-4 shrink-0" />
-            <span className="hidden min-[1440px]:inline">Incognito</span>
-          </button>
-
-          {account && (
             <button
               onClick={() => {
-                setSettingsSection("sync");
-                navigateTab("settings");
+                setShowNotifs((v) => !v);
+                setNotifications((prev) =>
+                  prev.map((n) => ({ ...n, read: true }))
+                );
               }}
-              className="pill-btn hidden sm:inline-flex items-center gap-2 h-9 px-2.5 bg-window/75 text-xs cursor-pointer"
-              title={
-                account.source === "suwayomi"
-                  ? account.viewerId > 0
-                    ? `AniList: ${account.username} (via Suwayomi)`
-                    : "AniList linked via Suwayomi"
-                  : `AniList: ${account.username}`
-              }
+              className="pill-btn relative h-8 w-8 sm:h-9 sm:w-9 px-0 bg-window/75 text-muted hover:text-fg cursor-pointer"
+              title="Notifications (new chapters, extension & app updates)"
             >
-              {account.avatarUrl ? (
-                <img
-                  src={account.avatarUrl}
-                  alt={account.username}
-                  className="h-5 w-5 rounded-full object-cover shrink-0"
-                />
-              ) : (
-                <span className="h-5 w-5 rounded-full bg-surface border border-border flex items-center justify-center shrink-0">
-                  <User className="h-3 w-3 text-accent" />
-                </span>
+              <Bell className="h-4 w-4" />
+              {notifications.some((n) => !n.read) && (
+                <span className="absolute top-1.5 right-1.5 h-2 w-2 rounded-full bg-accent ring-2 ring-header" />
               )}
-              <span className="hidden min-[1340px]:inline max-w-[110px] truncate text-xs font-medium">
-                {account.username}
-              </span>
             </button>
-          )}
 
-          <button
-            onClick={() => navigateTab("settings")}
-            className={`pill-btn h-9 w-9 px-0 inline-flex items-center justify-center cursor-pointer ${
-              !showWizard && tab === "settings"
-                ? "bg-accent text-accent-fg !border-accent"
-                : "bg-window/75 text-muted hover:text-fg"
-            }`}
-            title="Settings"
-          >
-            <Settings className="h-4 w-4 shrink-0" />
-          </button>
+            {updateInfo?.updateAvailable && (
+              <button
+                onClick={() => {
+                  setSettingsSection("backups");
+                  navigateTab("settings");
+                }}
+                className="pill-btn gap-1.5 h-8 w-8 sm:h-9 sm:w-9 xl:w-auto px-0 xl:px-3 bg-accent text-accent-fg !border-accent text-xs font-semibold cursor-pointer"
+                title={`Koosuto v${updateInfo.latestVersion} available — click to update`}
+              >
+                <ArrowUpCircle className="h-4 w-4 shrink-0" />
+                <span className="hidden xl:inline">
+                  v{updateInfo.latestVersion}
+                </span>
+              </button>
+            )}
+
+            <button
+              onClick={() => {
+                setSettingsSection("engine");
+                navigateTab("settings");
+              }}
+              className="pill-btn hidden sm:inline-flex gap-2 h-9 w-9 min-[1460px]:w-auto px-0 min-[1460px]:px-3 bg-window/75 text-xs font-medium text-muted hover:text-fg cursor-pointer"
+              title={`Suwayomi Engine: ${engine?.state ?? "unknown"} (${engine?.mode ?? "sidecar"})`}
+            >
+              <span className={`h-2.5 w-2.5 rounded-full shrink-0 ${engineDotColor}`} />
+              <span className="hidden min-[1460px]:inline">{engineLabel}</span>
+            </button>
+
+            <button
+              onClick={() =>
+                patchSettings({ incognitoMode: !settings?.incognitoMode })
+              }
+              className={`pill-btn gap-1.5 h-8 w-8 sm:h-9 sm:w-9 min-[1540px]:w-auto px-0 min-[1540px]:px-3 text-xs font-medium cursor-pointer ${
+                settings?.incognitoMode
+                  ? "!border-accent/65 bg-accent/20 text-fg"
+                  : "bg-window/75 text-muted hover:text-fg"
+              }`}
+              title="Global Incognito (pauses history & AniList sync)"
+            >
+              <EyeOff className="h-4 w-4 shrink-0" />
+              <span className="hidden min-[1540px]:inline">Incognito</span>
+            </button>
+
+            {account && (
+              <button
+                onClick={() => {
+                  setSettingsSection("sync");
+                  navigateTab("settings");
+                }}
+                className="pill-btn hidden sm:inline-flex gap-2 h-9 w-9 min-[1400px]:w-auto px-0 min-[1400px]:px-2.5 bg-window/75 text-xs cursor-pointer"
+                title={
+                  account.source === "suwayomi"
+                    ? account.viewerId > 0
+                      ? `AniList: ${account.username} (via Suwayomi)`
+                      : "AniList linked via Suwayomi"
+                    : `AniList: ${account.username}`
+                }
+              >
+                {account.avatarUrl ? (
+                  <img
+                    src={account.avatarUrl}
+                    alt={account.username}
+                    className="h-5 w-5 rounded-full object-cover shrink-0"
+                  />
+                ) : (
+                  <span className="h-5 w-5 rounded-full bg-surface border border-border flex items-center justify-center shrink-0">
+                    <User className="h-3 w-3 text-accent" />
+                  </span>
+                )}
+                <span className="hidden min-[1400px]:inline max-w-[110px] truncate text-xs font-medium">
+                  {account.username}
+                </span>
+              </button>
+            )}
+
+            <button
+              onClick={() => navigateTab("settings")}
+              className={`pill-btn h-8 w-8 sm:h-9 sm:w-9 px-0 cursor-pointer ${
+                !showWizard && tab === "settings"
+                  ? "bg-accent text-accent-fg !border-accent"
+                  : "bg-window/75 text-muted hover:text-fg"
+              }`}
+              title="Settings"
+            >
+              <Settings className="h-4 w-4 shrink-0" />
+            </button>
+          </div>
+          {settings?.customTitlebar && <WindowControls />}
         </div>
-        {settings?.customTitlebar && <WindowControls />}
       </header>
 
       {/* In-App Notification Center Popover */}
@@ -2181,7 +2205,7 @@ export function App() {
                             <span>
                               Auto-Trim Scanner Margins (Edge Detection)
                             </span>
-                            <span className="text-[10px] px-1.5 py-0.2 rounded bg-warning/20 text-warning font-semibold">
+                            <span className="text-[10px] px-1.5 py-0.5 leading-none rounded bg-warning/20 text-warning font-semibold">
                               Experimental
                             </span>
                           </label>
@@ -2300,6 +2324,7 @@ export function App() {
                                 Real-CUGAN AI Denoise
                               </span>
                               <ThemedSelect
+                                size="sm"
                                 value={
                                   settings.upscalerAiDenoise ?? "conservative"
                                 }
@@ -3737,7 +3762,7 @@ export function App() {
                                   In-App Portable Updates
                                 </h2>
                                 <p className="text-xs text-muted">
-                                  Current: <code>v{appInfo?.version ?? "1.3.0"}</code>{" "}
+                                  Current: <code>v{appInfo?.version ?? "1.6.1"}</code>{" "}
                                   · Swaps the executable in place without
                                   touching <code>./data/</code>.
                                 </p>
@@ -4371,15 +4396,20 @@ export function App() {
             return (
               <button
                 key={item.id}
-                onClick={() => {
-                  setShowWizard(false);
-                  setTab(item.id);
-                }}
-                className={`flex-1 flex flex-col items-center justify-center py-2.5 gap-1 text-[11px] font-medium cursor-pointer ${
-                  active ? "text-accent" : "text-muted"
+                onClick={() => navigateTab(item.id)}
+                title={item.label}
+                className={`relative flex-1 flex flex-col items-center justify-center py-2.5 gap-1 text-[11px] font-medium cursor-pointer transition-colors ${
+                  active ? "text-accent" : "text-muted hover:text-fg"
                 }`}
               >
-                <Icon className="h-4 w-4" />
+                <span className="relative inline-flex">
+                  <Icon className="h-4 w-4" />
+                  {item.badge !== undefined && (
+                    <span className="absolute -top-1.5 -right-2.5 px-1 py-0.5 leading-none rounded-full bg-warning text-black text-[9px] font-bold">
+                      {item.badge}
+                    </span>
+                  )}
+                </span>
                 <span>{item.label}</span>
               </button>
             );

@@ -63,6 +63,7 @@ export function applyThemeTokens(tokens: ThemeTokens): void {
   root.style.setProperty("--os-success-bg", tokens.successBg);
   root.style.setProperty("--os-warning-bg", tokens.warningBg);
   root.style.colorScheme = tokens.scheme;
+  root.dataset.themeScheme = tokens.scheme;
 }
 
 export function applyUiPreferences(settings: AppSettings): void {

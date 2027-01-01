@@ -422,6 +422,7 @@ export function RetrackUntrackedModal({
               onClose();
             }}
             className="p-1.5 rounded-lg text-muted hover:text-fg hover:bg-window cursor-pointer disabled:opacity-40"
+            title="Close (Esc)"
           >
             <X className="h-4 w-4" />
           </button>
@@ -712,7 +713,7 @@ export function RetrackUntrackedModal({
                           e.preventDefault();
                           void searchOne(entry, st.customQuery);
                         }}
-                        className="flex gap-2"
+                        className="flex flex-wrap gap-2"
                       >
                         <input
                           type="text"

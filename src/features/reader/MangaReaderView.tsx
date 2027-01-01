@@ -1891,7 +1891,7 @@ export function MangaReaderView({
               </>
             ) : (
               <>
-                <Loader2 className="h-3.5 w-3.5 animate-spin text-indigo-400" />
+                <Loader2 className="h-3.5 w-3.5 animate-spin text-accent" />
                 Upscaling Page {currentPage + 1}…
               </>
             )}
@@ -1909,7 +1909,7 @@ export function MangaReaderView({
         }`}
       >
         <div
-          className={`w-full max-w-5xl flex items-center justify-between gap-3 px-3 py-1.5 rounded-full bg-neutral-950/90 text-white border border-white/14 shadow-2xl ${
+          className={`w-full max-w-5xl flex items-center justify-between gap-1.5 sm:gap-3 px-2 sm:px-3 py-1.5 rounded-full bg-neutral-950/90 text-white border border-white/14 shadow-2xl ${
             hudVisible ? "backdrop-blur-md" : ""
           }`}
         >
@@ -2023,7 +2023,7 @@ export function MangaReaderView({
 
               <button
                 onClick={() => handleCopyPanel(null)}
-                className="h-7 w-7 inline-flex items-center justify-center rounded-md hover:bg-white/15 text-white/85 cursor-pointer transition-colors"
+                className="hidden md:inline-flex h-7 w-7 items-center justify-center rounded-md hover:bg-white/15 text-white/85 cursor-pointer transition-colors"
                 title="Copy current page to clipboard (Ctrl+C)"
               >
                 <Copy className="h-3.5 w-3.5" />
@@ -2031,7 +2031,7 @@ export function MangaReaderView({
 
               <button
                 onClick={() => handleSavePanel(null)}
-                className="h-7 w-7 inline-flex items-center justify-center rounded-md hover:bg-white/15 text-white/85 cursor-pointer transition-colors"
+                className="hidden md:inline-flex h-7 w-7 items-center justify-center rounded-md hover:bg-white/15 text-white/85 cursor-pointer transition-colors"
                 title="Save current page to ./data/clips/ (Ctrl+S)"
               >
                 <Download className="h-3.5 w-3.5" />
@@ -2044,7 +2044,7 @@ export function MangaReaderView({
                   setCropRect(null);
                   setCropMode((v) => !v);
                 }}
-                className={`h-7 w-7 inline-flex items-center justify-center rounded-md cursor-pointer transition-colors ${
+                className={`hidden md:inline-flex h-7 w-7 items-center justify-center rounded-md cursor-pointer transition-colors ${
                   cropMode
                     ? "bg-accent text-accent-fg"
                     : "hover:bg-white/15 text-white/85"
@@ -2089,11 +2089,11 @@ export function MangaReaderView({
       {showBookmarks && (
         <div
           onClick={(e) => e.stopPropagation()}
-          className="fixed top-16 right-4 z-50 w-80 max-h-[78vh] overflow-y-auto rounded-2xl border border-white/15 bg-neutral-950/92 text-white p-3.5 shadow-2xl backdrop-blur-xl space-y-3 text-xs"
+          className="animate-fade-soft fixed top-16 right-3 sm:right-4 z-50 w-80 max-w-[calc(100vw-24px)] max-h-[78vh] overflow-y-auto rounded-2xl border border-white/15 bg-neutral-950/92 text-white p-3.5 shadow-2xl backdrop-blur-xl space-y-3 text-xs"
         >
           <div className="flex items-center justify-between">
             <span className="font-semibold flex items-center gap-1.5">
-              <Bookmark className="h-3.5 w-3.5 text-indigo-400" />
+              <Bookmark className="h-3.5 w-3.5 text-accent" />
               Page Bookmarks
             </span>
             <span className="text-[11px] text-white/60 tabular-nums">
@@ -2113,13 +2113,13 @@ export function MangaReaderView({
               value={bookmarkNote}
               onChange={(e) => setBookmarkNote(e.target.value)}
               placeholder="Optional note for this panel/page..."
-              className="w-full rounded-md border border-white/15 bg-white/10 px-2.5 py-1.5 text-xs text-white placeholder:text-white/45 focus:outline-none focus:border-indigo-400"
+              className="w-full rounded-md border border-white/15 bg-white/10 px-2.5 py-1.5 text-xs text-white placeholder:text-white/45 focus:outline-none focus:border-accent"
             />
             <div className="flex items-center gap-1.5">
               <button
                 type="submit"
                 disabled={savingBookmark}
-                className="flex-1 py-1.5 rounded-md bg-indigo-500 hover:bg-indigo-400 text-white font-semibold cursor-pointer disabled:opacity-50"
+                className="flex-1 py-1.5 rounded-md bg-accent hover:brightness-110 text-accent-fg font-semibold cursor-pointer disabled:opacity-50"
               >
                 {currentPageBookmark ? "Update Note" : "Save Bookmark"}
               </button>
@@ -2177,7 +2177,7 @@ export function MangaReaderView({
                     }}
                     className="min-w-0 flex-1 text-left cursor-pointer"
                   >
-                    <div className="font-medium text-indigo-300">
+                    <div className="font-medium text-accent">
                       {bm.chapterNumber !== null
                         ? `Ch. ${bm.chapterNumber}`
                         : bm.chapterTitle}{" "}
@@ -2195,6 +2195,7 @@ export function MangaReaderView({
                       await loadBookmarks();
                     }}
                     className="p-1 text-white/45 hover:text-rose-400 cursor-pointer shrink-0"
+                    title="Delete bookmark"
                   >
                     <Trash2 className="h-3 w-3" />
                   </button>
@@ -2207,11 +2208,14 @@ export function MangaReaderView({
 
       {/* Reader Settings & Presets Popover */}
       {showSettings && (
-        <div className="fixed top-16 right-4 z-50 w-80 max-h-[80vh] overflow-y-auto rounded-2xl border border-white/15 bg-neutral-950/92 text-white p-3.5 shadow-2xl backdrop-blur-xl space-y-3 text-xs">
+        <div
+          onClick={(e) => e.stopPropagation()}
+          className="animate-fade-soft fixed top-16 right-3 sm:right-4 z-50 w-80 max-w-[calc(100vw-24px)] max-h-[80vh] overflow-y-auto rounded-2xl border border-white/15 bg-neutral-950/92 text-white p-3.5 shadow-2xl backdrop-blur-xl space-y-3 text-xs"
+        >
           {/* Quick Presets */}
           <div className="space-y-1.5">
             <div className="text-[11px] font-semibold uppercase tracking-wide text-white/60 flex items-center gap-1">
-              <Sparkles className="h-3 w-3 text-indigo-400" /> Quick Presets
+              <Sparkles className="h-3 w-3 text-accent" /> Quick Presets
             </div>
             <div className="grid grid-cols-2 gap-1.5">
               {READER_PRESETS.map((preset) => (
@@ -2246,7 +2250,7 @@ export function MangaReaderView({
                   onClick={() => changeMode(m)}
                   className={`px-2 py-1.5 rounded border text-left cursor-pointer ${
                     mode === m
-                      ? "bg-indigo-500 border-indigo-400 text-white font-medium"
+                      ? "bg-accent border-accent text-accent-fg font-semibold"
                       : "border-white/15 bg-white/5 hover:bg-white/10"
                   }`}
                 >
@@ -2326,7 +2330,7 @@ export function MangaReaderView({
                     onClick={() => setZoom(z)}
                     className={`flex-1 py-1 rounded border text-[11px] cursor-pointer ${
                       zoom === z
-                        ? "bg-indigo-500 border-indigo-400"
+                        ? "bg-accent border-accent text-accent-fg font-semibold"
                         : "border-white/15 bg-white/5"
                     }`}
                   >
@@ -2411,32 +2415,76 @@ export function MangaReaderView({
             <div className="flex items-center justify-between">
               <span>Backdrop</span>
               <div className="flex gap-1.5">
-                {["#000000", "#0a0a0c", "#111318", "#202226", "#f4f4f6"].map(
-                  (c) => (
-                    <button
-                      key={c}
-                      onClick={() => {
-                        setAmbientBackdrop(false);
-                        setBackdrop(c);
-                      }}
-                      className={`h-5 w-5 rounded-full border cursor-pointer ${
-                        !ambientBackdrop && backdrop === c
-                          ? "border-indigo-400 scale-110"
-                          : "border-white/30"
-                      }`}
-                      style={{ backgroundColor: c }}
-                    />
-                  )
-                )}
+                {(
+                  [
+                    ["#000000", "Pure Black"],
+                    ["#0a0a0c", "Obsidian"],
+                    ["#111318", "Slate Dark"],
+                    ["#202226", "Charcoal"],
+                    ["#f4f4f6", "Paper Light"],
+                  ] as const
+                ).map(([c, label]) => (
+                  <button
+                    key={c}
+                    onClick={() => {
+                      setAmbientBackdrop(false);
+                      setBackdrop(c);
+                    }}
+                    title={label}
+                    className={`keep-circle h-5 w-5 rounded-full border transition-transform cursor-pointer ${
+                      !ambientBackdrop && backdrop === c
+                        ? "border-accent scale-110 ring-1 ring-accent"
+                        : "border-white/30 hover:scale-105"
+                    }`}
+                    style={{ backgroundColor: c }}
+                  />
+                ))}
               </div>
+            </div>
+            {/* Panel Capture Quick Actions (always reachable on narrow screens too) */}
+            <div className="flex items-center gap-1.5 md:hidden pt-1">
+              <button
+                type="button"
+                onClick={() => {
+                  setShowSettings(false);
+                  handleCopyPanel(null);
+                }}
+                className="flex-1 inline-flex items-center justify-center gap-1 py-1.5 rounded bg-white/10 hover:bg-white/18 text-[11px] font-medium cursor-pointer"
+                title="Copy current page (Ctrl+C)"
+              >
+                <Copy className="h-3 w-3" /> Copy
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setShowSettings(false);
+                  handleSavePanel(null);
+                }}
+                className="flex-1 inline-flex items-center justify-center gap-1 py-1.5 rounded bg-white/10 hover:bg-white/18 text-[11px] font-medium cursor-pointer"
+                title="Save current page (Ctrl+S)"
+              >
+                <Download className="h-3 w-3" /> Save
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setShowSettings(false);
+                  setCropRect(null);
+                  setCropMode(true);
+                }}
+                className="flex-1 inline-flex items-center justify-center gap-1 py-1.5 rounded bg-white/10 hover:bg-white/18 text-[11px] font-medium cursor-pointer"
+                title="Drag-crop a panel"
+              >
+                <Scissors className="h-3 w-3" /> Crop
+              </button>
             </div>
             {/* Per-Manga Upscaler Control */}
             <div className="rounded-lg border border-white/12 bg-white/5 p-2.5 space-y-2">
               <div className="flex items-center justify-between gap-2">
                 <span className="inline-flex items-center gap-1.5 font-medium">
-                  <Wand2 className="h-3.5 w-3.5 text-indigo-400" />
+                  <Wand2 className="h-3.5 w-3.5 text-accent" />
                   Upscaler (This Manga)
-                  <span className="text-[10px] px-1 py-0.2 rounded bg-amber-400/20 text-amber-300">
+                  <span className="text-[10px] px-1 py-0.5 leading-none rounded bg-amber-400/20 text-amber-300">
                     Exp
                   </span>
                 </span>
@@ -2466,7 +2514,7 @@ export function MangaReaderView({
                     onClick={() => handleChangeUpscaleMode(m)}
                     className={`flex-1 py-1 rounded text-[11px] cursor-pointer transition-colors ${
                       upscaleMode === m
-                        ? "bg-indigo-500 text-white font-semibold"
+                        ? "bg-accent text-accent-fg font-semibold"
                         : "bg-white/10 text-white/75 hover:bg-white/15"
                     }`}
                   >
@@ -2500,7 +2548,7 @@ export function MangaReaderView({
                     type="button"
                     disabled={upscalerInstalling}
                     onClick={handleInstallAiUpscaler}
-                    className="w-full py-1.5 rounded bg-indigo-500 hover:bg-indigo-400 text-white text-[11px] font-semibold cursor-pointer disabled:opacity-50 inline-flex items-center justify-center gap-1.5"
+                    className="w-full py-1.5 rounded bg-accent hover:brightness-110 text-accent-fg text-[11px] font-semibold cursor-pointer disabled:opacity-50 inline-flex items-center justify-center gap-1.5"
                   >
                     {upscalerInstalling ? (
                       <>
@@ -2564,7 +2612,7 @@ export function MangaReaderView({
                         onClick={() => setWhiteDimTint(t)}
                         className={`flex-1 py-1 rounded text-[11px] cursor-pointer ${
                           whiteDimTint === t
-                            ? "bg-indigo-500 text-white font-medium"
+                            ? "bg-accent text-accent-fg font-semibold"
                             : "bg-white/10 text-white/75 hover:bg-white/15"
                         }`}
                       >
@@ -2584,7 +2632,7 @@ export function MangaReaderView({
               <span className="inline-flex items-center gap-1.5">
                 <FlaskConical className="h-3.5 w-3.5 text-amber-300 shrink-0" />
                 <span>Auto-Trim Scanner Margins</span>
-                <span className="text-[10px] px-1 py-0.2 rounded bg-amber-400/20 text-amber-300">
+                <span className="text-[10px] px-1 py-0.5 leading-none rounded bg-amber-400/20 text-amber-300">
                   Exp
                 </span>
               </span>
@@ -2604,7 +2652,7 @@ export function MangaReaderView({
               <span>Ambient page-tinted backdrop</span>
             </label>
             <div className="text-[11px] text-white/55 flex items-center gap-1.5 pt-0.5">
-              <ZoomIn className="h-3 w-3 text-indigo-400 shrink-0" />
+              <ZoomIn className="h-3 w-3 text-accent shrink-0" />
               Hold <code className="text-white/85">Z</code> or Middle-Click for
               2.3× Loupe Zoom
             </div>
@@ -2625,7 +2673,7 @@ export function MangaReaderView({
       {/* Main Zero-Padding Viewport */}
       {loading ? (
         <div className="h-full w-full flex flex-col items-center justify-center gap-2 text-white/75 text-xs">
-          <Loader2 className="h-6 w-6 animate-spin text-indigo-400" />
+          <Loader2 className="h-6 w-6 animate-spin text-accent" />
           Loading chapter pages...
         </div>
       ) : error ? (
@@ -2890,7 +2938,7 @@ export function MangaReaderView({
               <div className="space-y-1.5">
                 <div className="flex flex-wrap items-center justify-center gap-2 text-[11px]">
                   <span className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full bg-white/10 text-white/85 font-medium">
-                    <BookOpen className="h-3 w-3 text-indigo-400" />
+                    <BookOpen className="h-3 w-3 text-accent" />
                     Finished{" "}
                     {chapter?.chapterNumber !== null
                       ? `Chapter ${chapter?.chapterNumber}`
@@ -2981,7 +3029,7 @@ export function MangaReaderView({
                 {hasNextChapter && nextChapter && (
                   <button
                     onClick={goNextChapter}
-                    className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg bg-indigo-500 hover:bg-indigo-400 text-white text-xs font-semibold cursor-pointer"
+                    className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg bg-accent hover:brightness-110 text-accent-fg text-xs font-semibold cursor-pointer"
                   >
                     Next:{" "}
                     {nextChapter.chapterNumber !== null
@@ -3024,8 +3072,12 @@ export function MangaReaderView({
               if (isRtl) stepBackward();
               else stepForward();
             } else {
-              if (showSettings) setShowSettings(false);
-              else setHudPinned((v) => !v);
+              if (showSettings || showBookmarks) {
+                setShowSettings(false);
+                setShowBookmarks(false);
+              } else {
+                setHudPinned((v) => !v);
+              }
             }
           }}
         >
@@ -3078,7 +3130,7 @@ export function MangaReaderView({
                 <div className="space-y-1.5">
                   <div className="flex flex-wrap items-center justify-center gap-2 text-[11px]">
                     <span className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full bg-white/10 text-white/85 font-medium">
-                      <BookOpen className="h-3 w-3 text-indigo-400" />
+                      <BookOpen className="h-3 w-3 text-accent" />
                       Finished{" "}
                       {chapter?.chapterNumber !== null
                         ? `Chapter ${chapter?.chapterNumber}`
@@ -3111,7 +3163,7 @@ export function MangaReaderView({
                   {hasNextChapter && nextChapter && (
                     <button
                       onClick={goNextChapter}
-                      className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg bg-indigo-500 hover:bg-indigo-400 text-white text-xs font-semibold cursor-pointer"
+                      className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg bg-accent hover:brightness-110 text-accent-fg text-xs font-semibold cursor-pointer"
                     >
                       Continue · Enter
                       <ChevronRight className="h-4 w-4" />
@@ -3170,7 +3222,7 @@ export function MangaReaderView({
           {cropRect && cropRect.w > 4 && cropRect.h > 4 && (
             <>
               <div
-                className="fixed border-2 border-indigo-400 bg-indigo-400/12 pointer-events-none shadow-lg"
+                className="fixed border-2 border-accent bg-accent/12 pointer-events-none shadow-lg"
                 style={{
                   left: cropRect.x,
                   top: cropRect.y,
@@ -3195,7 +3247,7 @@ export function MangaReaderView({
                 >
                   <button
                     onClick={() => handleCopyPanel(cropRect)}
-                    className="inline-flex items-center gap-1 px-3 py-1 rounded-full bg-indigo-500 hover:bg-indigo-400 font-semibold cursor-pointer"
+                    className="inline-flex items-center gap-1 px-3 py-1 rounded-full bg-accent hover:brightness-110 text-accent-fg font-semibold cursor-pointer"
                   >
                     <Copy className="h-3.5 w-3.5" /> Copy
                   </button>
@@ -3271,7 +3323,7 @@ export function MangaReaderView({
                   }}
                   className={`relative shrink-0 rounded-lg overflow-hidden cursor-pointer transition-all ${
                     active
-                      ? "ring-2 ring-indigo-400 scale-[1.03]"
+                      ? "ring-2 ring-accent scale-[1.03]"
                       : "opacity-65 hover:opacity-100"
                   }`}
                 >
@@ -3289,9 +3341,9 @@ export function MangaReaderView({
                     </div>
                   )}
                   <span
-                    className={`absolute bottom-1 inset-x-1 text-center text-[10px] font-bold rounded py-0.2 tabular-nums ${
+                    className={`absolute bottom-1 inset-x-1 text-center text-[10px] font-bold rounded py-0.5 leading-none tabular-nums ${
                       active
-                        ? "bg-indigo-500 text-white"
+                        ? "bg-accent text-accent-fg"
                         : "bg-black/75 text-white/85"
                     }`}
                   >
