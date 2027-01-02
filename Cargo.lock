@@ -3507,7 +3507,7 @@ checksum = "e2db585e1d738fc771bf08a151420d3ed193d9d895a36df7f6f8a9456b911ddc"
 
 [[package]]
 name = "koosuto-core"
-version = "2.0.0"
+version = "2.0.1"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -3532,7 +3532,7 @@ dependencies = [
 
 [[package]]
 name = "koosuto-desktop"
-version = "2.0.0"
+version = "2.0.1"
 dependencies = [
  "anyhow",
  "chrono",
@@ -3558,7 +3558,7 @@ dependencies = [
 
 [[package]]
 name = "koosuto-uniffi"
-version = "2.0.0"
+version = "2.0.1"
 dependencies = [
  "anyhow",
  "koosuto-core",
