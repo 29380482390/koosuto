@@ -1,7 +1,14 @@
 # Dependencies & build outputs
 node_modules/
 dist/
-src-tauri/target/
+target/
+/prototypes/
+android/.gradle/
+android/.kotlin/
+android/local.properties
+android/**/build/
+android/app/src/main/java/uniffi/
+android/app/src/main/jniLibs/
 
 # Portable runtime data, user DB, secrets & packaged binaries
 data/

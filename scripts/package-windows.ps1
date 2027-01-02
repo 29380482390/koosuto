@@ -5,13 +5,14 @@ $RootDir = Split-Path -Parent $PSScriptRoot
 Set-Location $RootDir
 
 Write-Host "==> Building Koosuto Windows release..."
-npm run tauri -- build --no-bundle
+cargo build --locked --release -p koosuto-desktop
+if ($LASTEXITCODE -ne 0) { throw "Desktop build failed" }
 
 $StageDir = Join-Path $RootDir "release\koosuto-windows-portable"
 if (Test-Path $StageDir) { Remove-Item -Recurse -Force $StageDir }
 New-Item -ItemType Directory -Force -Path (Join-Path $StageDir "data") | Out-Null
 
-Copy-Item (Join-Path $RootDir "src-tauri\target\release\koosuto.exe") (Join-Path $StageDir "koosuto.exe")
+Copy-Item (Join-Path $RootDir "target\release\koosuto-desktop.exe") (Join-Path $StageDir "koosuto.exe")
 
 Write-Host "==> Bundling FlareSolverr (Windows x64)..."
 $FlareVersion = "3.5.2"

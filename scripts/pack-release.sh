@@ -9,10 +9,10 @@ set -euo pipefail
 #   gh release create v1.0.0 release/* --title "Koosuto v1.0.0"
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-PORTABLE="$ROOT/Koosuto-Portable"
+PORTABLE="$ROOT/target/Koosuto-Portable"
 OUT="$ROOT/release"
 REPO="${KOOSUTO_GITHUB_REPO:-29380482390/koosuto}"
-VERSION="$(node -p "require('$ROOT/package.json').version")"
+VERSION="$(python3 -c 'import sys,tomllib; print(tomllib.load(open(sys.argv[1],"rb"))["workspace"]["package"]["version"])' "$ROOT/Cargo.toml")"
 NOTES="${1:-Koosuto v${VERSION} portable release for Linux & Windows.}"
 PUB_DATE="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
 
@@ -20,6 +20,7 @@ if [[ ! -f "$PORTABLE/koosuto" || ! -f "$PORTABLE/koosuto.exe" ]]; then
   echo "Portable binaries missing in $PORTABLE — running scripts/build-portable.sh first..."
   bash "$ROOT/scripts/build-portable.sh"
 fi
+test -s "$PORTABLE/koosuto.exe" || { echo "Windows binary missing" >&2; exit 1; }
 
 rm -rf "$OUT"
 mkdir -p "$OUT"
@@ -37,7 +38,7 @@ cp "$PORTABLE/koosuto" "$PORTABLE/Launch-Linux.sh" "$STAGE_LIN/"
 chmod +x "$STAGE_LIN/koosuto" "$STAGE_LIN/Launch-Linux.sh"
 tar -C "$OUT/_stage_linux" -czf "$OUT/Koosuto-v${VERSION}-linux-x86_64.tar.gz" Koosuto
 
-cp "$PORTABLE/koosuto.exe" "$PORTABLE/WebView2Loader.dll" "$PORTABLE/Launch-Windows.bat" "$STAGE_WIN/"
+cp "$PORTABLE/koosuto.exe" "$PORTABLE/Launch-Windows.bat" "$STAGE_WIN/"
 if command -v zip >/dev/null 2>&1; then
   (cd "$OUT/_stage_win" && zip -q -r "$OUT/Koosuto-v${VERSION}-windows-x86_64.zip" Koosuto)
 else
@@ -64,7 +65,7 @@ BASE_URL="https://github.com/${REPO}/releases/download/v${VERSION}"
 cat > "$OUT/latest.json" <<EOF
 {
   "version": "${VERSION}",
-  "notes": $(node -p "JSON.stringify(process.argv[1])" "$NOTES"),
+  "notes": $(python3 -c 'import json,sys; print(json.dumps(sys.argv[1]))' "$NOTES"),
   "pubDate": "${PUB_DATE}",
   "releaseUrl": "https://github.com/${REPO}/releases/tag/v${VERSION}",
   "platforms": {

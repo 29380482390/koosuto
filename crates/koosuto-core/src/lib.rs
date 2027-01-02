@@ -1,0 +1,21 @@
+pub mod backup;
+pub mod cache;
+pub mod db;
+pub mod engine;
+pub mod events;
+pub mod flaresolverr;
+pub mod image_ops;
+pub mod matching;
+pub mod media;
+pub mod paths;
+pub mod providers;
+pub mod reading;
+pub mod service;
+pub mod sync_helper;
+pub mod theme;
+pub mod trackers;
+pub mod updates;
+#[cfg(feature = "desktop-sidecar")]
+pub mod upscaler;
+
+pub use service::KoosutoCore;
