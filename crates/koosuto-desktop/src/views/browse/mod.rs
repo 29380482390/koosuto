@@ -1,4 +1,3 @@
-use crate::views::library::cover_loader::{CoverImageCache, DEFAULT_MAX_CACHED_COVERS};
 use gpui::{
     div, img, prelude::*, px, uniform_list, AnyElement, Context, Entity, EventEmitter, FontWeight,
     MouseButton, ObjectFit, SharedString, UniformListScrollHandle, Window,
@@ -131,11 +130,10 @@ pub struct BrowseView {
     source_filter: String,
     lang_filter: Option<String>,
 
-    // Bounded cover cache & async downloader
-    cover_cache: CoverImageCache,
+    // Async cover downloader (shares AppModel's root CoverImageCache to prevent duplicate VRAM)
     resolved_covers: HashMap<String, PathBuf>,
     in_flight_covers: HashSet<String>,
-    cover_tx: mpsc::UnboundedSender<(String, PathBuf)>,
+    cover_tx: mpsc::UnboundedSender<(String, Option<PathBuf>)>,
     cover_sem: Arc<Semaphore>,
     scroll_handle: UniformListScrollHandle,
 
@@ -174,23 +172,32 @@ impl BrowseView {
         })
         .detach();
 
-        let (cover_tx, mut cover_rx) = mpsc::unbounded_channel::<(String, PathBuf)>();
+        let (cover_tx, mut cover_rx) = mpsc::unbounded_channel::<(String, Option<PathBuf>)>();
         cx.spawn(async move |this, cx| {
             while let Some(first) = cover_rx.recv().await {
+                cx.background_executor()
+                    .timer(std::time::Duration::from_millis(48))
+                    .await;
                 let mut batch = vec![first];
                 while let Ok(more) = cover_rx.try_recv() {
                     batch.push(more);
-                    if batch.len() >= 12 {
+                    if batch.len() >= 32 {
                         break;
                     }
                 }
                 if this
                     .update(cx, |view, cx| {
+                        let mut changed = false;
                         for (k, p) in batch {
                             view.in_flight_covers.remove(&k);
-                            view.resolved_covers.insert(k, p);
+                            if let Some(path) = p {
+                                view.resolved_covers.insert(k, path);
+                                changed = true;
+                            }
                         }
-                        cx.notify();
+                        if changed {
+                            cx.notify();
+                        }
                     })
                     .is_err()
                 {
@@ -200,7 +207,6 @@ impl BrowseView {
         })
         .detach();
 
-        let cover_cache = CoverImageCache::new(false, DEFAULT_MAX_CACHED_COVERS, cx);
         let mut view = Self {
             core,
             rt,
@@ -218,11 +224,10 @@ impl BrowseView {
             source_filter_input,
             source_filter: String::new(),
             lang_filter: None,
-            cover_cache,
             resolved_covers: HashMap::new(),
             in_flight_covers: HashSet::new(),
             cover_tx,
-            cover_sem: Arc::new(Semaphore::new(6)),
+            cover_sem: Arc::new(Semaphore::new(4)),
             scroll_handle: UniformListScrollHandle::new(),
             pending_add: None,
             added_keys: HashMap::new(),
@@ -360,6 +365,13 @@ impl BrowseView {
                     Ok((cards, has_next)) => {
                         view.cards = cards;
                         view.has_next_page = has_next;
+                        // Prune cover path map across feed switches so it never grows unbounded.
+                        if view.resolved_covers.len() > 200 {
+                            let active: HashSet<String> =
+                                view.cards.iter().map(BrowseCard::key).collect();
+                            view.resolved_covers.retain(|k, _| active.contains(k));
+                            view.in_flight_covers.retain(|k| active.contains(k));
+                        }
                         view.enqueue_card_covers();
                     }
                     Err(e) => view.error = Some(e.to_string()),
@@ -407,9 +419,8 @@ impl BrowseView {
                 let tx = tx.clone();
                 rt_h.spawn(async move {
                     let _permit = permit;
-                    if let Ok(path) = core.media.resolve_path(&source).await {
-                        let _ = tx.send((key, path));
-                    }
+                    let path = core.media.resolve_path(&source).await.ok();
+                    let _ = tx.send((key, path));
                 });
             }
         });
@@ -1175,7 +1186,6 @@ impl Render for BrowseView {
             .flex()
             .flex_row()
             .bg(theme.background)
-            .image_cache(self.cover_cache.clone())
             .child(sidebar)
             .child(
                 div()

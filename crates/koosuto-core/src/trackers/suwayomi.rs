@@ -196,7 +196,9 @@ struct Chapter {
     name: String,
     chapter_number: Option<f64>,
     is_read: bool,
+    #[serde(default)]
     last_page_read: i32,
+    #[serde(default)]
     page_count: i32,
 }
 
@@ -246,13 +248,13 @@ struct MangaPage {
 
 const LIBRARY: &str = r#"
     query Library($offset: Int!) {
-      mangas(condition: {inLibrary: true}, first: 25, offset: $offset) {
+      mangas(condition: {inLibrary: true}, first: 50, offset: $offset) {
         totalCount
         nodes {
           id title url thumbnailUrl sourceId source { name isNsfw }
           categories { nodes { id } }
           unreadCount
-          chapters { totalCount nodes { id name chapterNumber isRead lastPageRead pageCount } }
+          chapters { totalCount nodes { id name chapterNumber isRead } }
           latestReadChapter { chapterNumber }
           lastReadChapter { id name chapterNumber isRead lastPageRead pageCount lastReadAt }
           #TRACKS
@@ -609,6 +611,9 @@ pub async fn pull(
         tracker.as_ref(),
         &mangas,
     )?;
+
+    // Release library_sync before querying external AniList HTTP so chapter/tracker pushes aren't blocked.
+    drop(_guard);
 
     // Resolve and cache the linked AniList profile (username, avatar, userId) via public AniList
     // GraphQL so users already linked on Suwayomi never have to sign in a second time.

@@ -1,7 +1,7 @@
 use super::{
     helpers::{
-        distinct_scanlators, filter_and_sort_chapters, format_chapter_number, format_relative_date,
-        has_read_chapter, strip_html_synopsis, ChapterFilter,
+        filter_and_sort_chapters, format_chapter_number, format_relative_date, has_read_chapter,
+        strip_html_synopsis, ChapterFilter,
     },
     DetailTab, MangaDetailModal,
 };
@@ -34,20 +34,28 @@ impl MangaDetailModal {
 
     fn render_chapters_tab(&mut self, cx: &mut Context<Self>) -> AnyElement {
         let theme = cx.theme();
-        let entry = &self.row.entry;
-        let has_binding = entry.binding.is_some();
-        let progress = entry.progress;
-        let scanlators = distinct_scanlators(&self.chapters);
-        let filtered_indices = filter_and_sort_chapters(
-            &self.chapters,
+        let progress = self.row.entry.progress;
+        let filter_key = (
+            self.chapters_rev,
             progress,
-            &self.history_map,
             self.chapter_filter,
-            self.scanlator_filter.as_deref(),
-            &self.chapter_search,
+            self.scanlator_filter.clone(),
+            self.chapter_search.clone(),
             self.sort_asc,
         );
-        self.filtered_chapters = filtered_indices;
+        if self.cached_filter_key.as_ref() != Some(&filter_key) {
+            self.filtered_chapters = filter_and_sort_chapters(
+                &self.chapters,
+                progress,
+                &self.history_map,
+                self.chapter_filter,
+                self.scanlator_filter.as_deref(),
+                &self.chapter_search,
+                self.sort_asc,
+            );
+            self.cached_filter_key = Some(filter_key);
+        }
+        let has_binding = self.row.entry.binding.is_some();
         let total_filtered = self.filtered_chapters.len();
 
         if !has_binding {
@@ -75,7 +83,9 @@ impl MangaDetailModal {
                 .into_any_element();
         }
 
-        let source_name = entry
+        let source_name = self
+            .row
+            .entry
             .binding
             .as_ref()
             .map(|b| b.source_name.clone())
@@ -169,8 +179,9 @@ impl MangaDetailModal {
                     ),
             );
 
-        let scanlator_bar = (!scanlators.is_empty()).then(|| {
+        let scanlator_bar = (!self.cached_scanlators.is_empty()).then(|| {
             let current_pref = self.row.entry.scanlator_preference.clone();
+            let scanlators = self.cached_scanlators.clone();
             div()
                 .flex()
                 .flex_wrap()

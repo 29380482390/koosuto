@@ -164,6 +164,10 @@ impl AppModel {
         model
     }
 
+    pub fn has_active_reader(&self) -> bool {
+        self.reader.is_some()
+    }
+
     fn switch_section(&mut self, section: Section, window: &mut Window, cx: &mut Context<Self>) {
         self.section = section;
         match section {
@@ -258,15 +262,22 @@ impl AppModel {
         cx.notify();
     }
 
-    pub fn on_library_updated(&mut self, stats: DbHealth, cx: &mut Context<Self>) {
+    pub fn on_library_updated(
+        &mut self,
+        stats: DbHealth,
+        local_changed: bool,
+        cx: &mut Context<Self>,
+    ) {
         self.stats = stats;
         let pending = self.stats.pending_syncs;
         self.library.update(cx, |lib, cx| {
             lib.set_pending_syncs(pending, cx);
             lib.reload(cx);
         });
-        if let Some(dl) = &self.downloads {
-            dl.update(cx, |d, cx| d.reload_local(cx));
+        if local_changed {
+            if let Some(dl) = &self.downloads {
+                dl.update(cx, |d, cx| d.reload_local(cx));
+            }
         }
         if let Some((detail_id, detail_entity)) = self.detail.clone() {
             let core = self.core.clone();
@@ -423,14 +434,21 @@ impl AppModel {
                 .map(|r| (r.clone(), lib.cover_loader.path_for(entry_id).cloned()))
         };
         let Some((row, cover)) = found else {
-            // Entry may have just been added from Browse; load synchronously from core.
-            let Ok(rows) = self.core.get_library_entries() else {
-                return;
-            };
-            let Some(row) = rows.into_iter().find(|r| r.entry.id == entry_id) else {
-                return;
-            };
-            self.mount_detail(row, None, initial_tab, window, cx);
+            // Entry may have just been added from Browse; load asynchronously off the UI thread.
+            let core = self.core.clone();
+            let task = self.rt.spawn_blocking(move || {
+                core.get_library_entries()
+                    .ok()
+                    .and_then(|rows| rows.into_iter().find(|r| r.entry.id == entry_id))
+            });
+            cx.spawn_in(window, async move |this, cx| {
+                if let Ok(Some(row)) = task.await {
+                    let _ = this.update_in(cx, |model, window, cx| {
+                        model.mount_detail(row, None, initial_tab, window, cx);
+                    });
+                }
+            })
+            .detach();
             return;
         };
         self.mount_detail(row, cover, initial_tab, window, cx);
@@ -623,6 +641,21 @@ impl AppModel {
         self.activity = None;
         self.settings_view = None;
 
+        // Reclaim all cover atlas VRAM (up to 64 MiB pinned in WgpuAtlas) and pause library
+        // cover downloads while reading so Tailscale bandwidth and GPU memory go 100% to the reader.
+        self.library.update(cx, |lib, cx| {
+            lib.set_cover_fetching_paused(true);
+            lib.trim_vram(0, window, cx);
+        });
+        // Fullscreen reader draws an opaque backdrop; disable transparent swapchain / compositor
+        // alpha-blending on Linux while reading.
+        if !matches!(
+            crate::theme::appearance(&self.themes.borrow()),
+            gpui::WindowBackgroundAppearance::Opaque
+        ) {
+            window.set_background_appearance(gpui::WindowBackgroundAppearance::Opaque);
+        }
+
         let mut reader_settings = self.settings.clone();
         if bench.is_some() {
             reader_settings.reader_default_mode = "long-strip".into();
@@ -661,7 +694,11 @@ impl AppModel {
             |this, _, action: &ReaderAction, window, cx| {
                 let ReaderAction::Close = action;
                 this.reader = None;
-                this.library.update(cx, |lib, cx| lib.reload(cx));
+                window.set_background_appearance(crate::theme::appearance(&this.themes.borrow()));
+                this.library.update(cx, |lib, cx| {
+                    lib.set_cover_fetching_paused(false);
+                    lib.reload(cx);
+                });
                 this.focus.focus(window, cx);
                 if let Some(cfg) = this.reader_bench.take() {
                     eprintln!("KOOSUTO_BENCH_READER_CLOSED");
@@ -1307,14 +1344,21 @@ impl Render for AppModel {
                 .flex_1()
                 .min_h_0()
                 .w_full()
-                .child(self.library.clone())
+                .child(
+                    self.library
+                        .clone()
+                        .cached(gpui::StyleRefinement::default().size_full()),
+                )
                 .into_any_element(),
             Section::Browse => match &self.browse {
                 Some(view) => div()
                     .flex_1()
                     .min_h_0()
                     .w_full()
-                    .child(view.clone())
+                    .child(
+                        view.clone()
+                            .cached(gpui::StyleRefinement::default().size_full()),
+                    )
                     .into_any_element(),
                 None => div().flex_1().into_any_element(),
             },
@@ -1323,7 +1367,10 @@ impl Render for AppModel {
                     .flex_1()
                     .min_h_0()
                     .w_full()
-                    .child(view.clone())
+                    .child(
+                        view.clone()
+                            .cached(gpui::StyleRefinement::default().size_full()),
+                    )
                     .into_any_element(),
                 None => div().flex_1().into_any_element(),
             },
@@ -1332,17 +1379,23 @@ impl Render for AppModel {
                     .flex_1()
                     .min_h_0()
                     .w_full()
-                    .child(view.clone())
+                    .child(
+                        view.clone()
+                            .cached(gpui::StyleRefinement::default().size_full()),
+                    )
                     .into_any_element(),
                 None => div().flex_1().into_any_element(),
             },
         };
+
+        let shared_cover_cache = self.library.read(cx).cover_cache.clone();
 
         div()
             .relative()
             .size_full()
             .flex()
             .flex_col()
+            .image_cache(shared_cover_cache)
             .key_context("KoosutoApp")
             .track_focus(&self.focus)
             .on_action(cx.listener(|model, _: &OpenPalette, window, cx| {

@@ -209,14 +209,26 @@ pub async fn pull_anilist_library<T: TrackerProvider>(
 }
 
 pub fn list_library_entries(db: &Database) -> Result<Vec<LibraryEntry>> {
+    Ok(query_library(db, None)?
+        .into_iter()
+        .map(|(entry, _)| entry)
+        .collect())
+}
+
+pub fn list_library_entries_with_chapter_index(
+    db: &Database,
+) -> Result<Vec<(LibraryEntry, Option<String>)>> {
     query_library(db, None)
 }
 
 pub fn get_entry_by_id(db: &Database, entry_id: i64) -> Result<Option<LibraryEntry>> {
-    Ok(query_library(db, Some(entry_id))?.pop())
+    Ok(query_library(db, Some(entry_id))?.pop().map(|(e, _)| e))
 }
 
-fn query_library(db: &Database, entry_id: Option<i64>) -> Result<Vec<LibraryEntry>> {
+fn query_library(
+    db: &Database,
+    entry_id: Option<i64>,
+) -> Result<Vec<(LibraryEntry, Option<String>)>> {
     let scope = super::suwayomi::scope(&db.get_settings()?);
     db.with_conn(|conn| {
         let mut stmt = conn.prepare(
@@ -228,7 +240,7 @@ fn query_library(db: &Database, entry_id: Option<i64>) -> Result<Vec<LibraryEntr
                 e.reader_mode_override, e.scanlator_preference, e.anilist_updated_at, e.local_updated_at,
                 b.provider_type, b.source_id, b.source_name, b.manga_id, b.manga_url, b.manga_title, b.bound_at,
                 e.pinned, e.custom_cover_url, s.category_ids, s.unread, s.record_id IS NOT NULL,
-                e.upscale_mode, COALESCE(s.track_ignored, 0)
+                e.upscale_mode, COALESCE(s.track_ignored, 0), b.chapter_index
             FROM library_entries e
             LEFT JOIN source_bindings b ON b.library_entry_id = e.id
                 AND (b.server_scope IS NULL OR b.server_scope=?1)
@@ -261,44 +273,48 @@ fn query_library(db: &Database, entry_id: Option<i64>) -> Result<Vec<LibraryEntr
             let has_custom_cover = custom_cover.is_some();
             let effective_cover = custom_cover.or(default_cover);
 
-            Ok(LibraryEntry {
-                id: r.get(0)?,
-                anilist_id: r.get(1)?,
-                local_only: r.get::<_, i32>(2)? != 0,
-                title_romaji: r.get(3)?,
-                title_english: r.get(4)?,
-                title_native: r.get(5)?,
-                synonyms: serde_json::from_str(&synonyms_raw).unwrap_or_default(),
-                cover_url: effective_cover,
-                has_custom_cover,
-                status: r.get(8)?,
-                progress: r.get(9)?,
-                total_chapters: r.get(10)?,
-                score: r.get(11)?,
-                country_of_origin: r.get(12)?,
-                is_adult: r.get::<_, i32>(13)? != 0,
-                private_mode: r.get::<_, i32>(14)? != 0,
-                pinned: r.get::<_, i32>(27).unwrap_or(0) != 0,
-                custom_lists: serde_json::from_str(&custom_lists_raw).unwrap_or_default(),
-                reader_mode_override: r.get(16)?,
-                upscale_mode: r
-                    .get::<_, Option<String>>(32)
-                    .unwrap_or(None)
-                    .unwrap_or_else(|| "off".to_string()),
-                scanlator_preference: r.get(17)?,
-                anilist_updated_at: r.get(18)?,
-                local_updated_at: r.get(19)?,
-                binding,
-                suwayomi: match r.get::<_, Option<String>>(29)? {
-                    Some(ids) => Some(super::suwayomi::Membership {
-                        category_ids: serde_json::from_str(&ids).unwrap_or_default(),
-                        unread: r.get(30)?,
-                        tracked: r.get(31)?,
-                        track_ignored: r.get::<_, i32>(33).unwrap_or(0) != 0,
-                    }),
-                    None => None,
+            let chapter_index: Option<String> = r.get(34).unwrap_or(None);
+            Ok((
+                LibraryEntry {
+                    id: r.get(0)?,
+                    anilist_id: r.get(1)?,
+                    local_only: r.get::<_, i32>(2)? != 0,
+                    title_romaji: r.get(3)?,
+                    title_english: r.get(4)?,
+                    title_native: r.get(5)?,
+                    synonyms: serde_json::from_str(&synonyms_raw).unwrap_or_default(),
+                    cover_url: effective_cover,
+                    has_custom_cover,
+                    status: r.get(8)?,
+                    progress: r.get(9)?,
+                    total_chapters: r.get(10)?,
+                    score: r.get(11)?,
+                    country_of_origin: r.get(12)?,
+                    is_adult: r.get::<_, i32>(13)? != 0,
+                    private_mode: r.get::<_, i32>(14)? != 0,
+                    pinned: r.get::<_, i32>(27).unwrap_or(0) != 0,
+                    custom_lists: serde_json::from_str(&custom_lists_raw).unwrap_or_default(),
+                    reader_mode_override: r.get(16)?,
+                    upscale_mode: r
+                        .get::<_, Option<String>>(32)
+                        .unwrap_or(None)
+                        .unwrap_or_else(|| "off".to_string()),
+                    scanlator_preference: r.get(17)?,
+                    anilist_updated_at: r.get(18)?,
+                    local_updated_at: r.get(19)?,
+                    binding,
+                    suwayomi: match r.get::<_, Option<String>>(29)? {
+                        Some(ids) => Some(super::suwayomi::Membership {
+                            category_ids: serde_json::from_str(&ids).unwrap_or_default(),
+                            unread: r.get(30)?,
+                            tracked: r.get(31)?,
+                            track_ignored: r.get::<_, i32>(33).unwrap_or(0) != 0,
+                        }),
+                        None => None,
+                    },
                 },
-            })
+                chapter_index,
+            ))
         })?;
 
         let mut list = Vec::new();

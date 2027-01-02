@@ -54,6 +54,17 @@ pub(super) struct ContextMenuState {
     pub(super) position: Point<Pixels>,
 }
 
+#[derive(Default)]
+struct LibrarySummary {
+    tabs: Vec<(String, String)>,
+    tab_counts: HashMap<String, usize>,
+    custom_lists: Vec<String>,
+    smart_counts: HashMap<&'static str, usize>,
+    unread_total: usize,
+    unbound_count: usize,
+    untracked_suwayomi_count: usize,
+}
+
 pub struct LibraryView {
     core: Arc<KoosutoCore>,
     rt: Handle,
@@ -61,6 +72,7 @@ pub struct LibraryView {
     pub settings: AppSettings,
     pub rows: Vec<LibraryRow>,
     pub filtered: Vec<usize>,
+    summary: LibrarySummary,
     continue_items: Vec<ContinueReadingItem>,
     downloaded_ids: HashSet<i64>,
     server_library: Option<suwayomi::LibraryInfo>,
@@ -95,10 +107,14 @@ pub struct LibraryView {
     pending_syncs: i64,
 
     // GPU image cache, cover pipeline & optional cover palette tinting
-    cover_cache: CoverImageCache,
+    pub cover_cache: CoverImageCache,
     pub cover_loader: CoverLoader,
     cover_palettes: HashMap<i64, [u8; 3]>,
     scroll_handle: UniformListScrollHandle,
+    last_visible_rows: Option<(usize, usize)>,
+    smooth_scroll_vel: f32,
+    smooth_scroll_active: bool,
+    last_scroll_tick: Option<Instant>,
 
     // Optional library scroll benchmark runner (--bench / --bench-exit)
     bench: Option<LibraryBench>,
@@ -146,13 +162,17 @@ impl LibraryView {
         let (cover_loader, mut cover_rx) = CoverLoader::new(offline);
         let cover_cache = CoverImageCache::new(retain_all_cache, DEFAULT_MAX_CACHED_COVERS, cx);
 
-        // Coalesce cover completions into short batches so initial cover hydration doesn't spam redraws.
+        // Coalesce cover completions into 48ms batches so trickling Tailscale covers never spam
+        // full-window redraws while scrolling.
         cx.spawn(async move |this, cx| {
             while let Some(first) = cover_rx.recv().await {
+                cx.background_executor()
+                    .timer(Duration::from_millis(48))
+                    .await;
                 let mut batch = vec![first];
                 while let Ok(more) = cover_rx.try_recv() {
                     batch.push(more);
-                    if batch.len() >= 16 {
+                    if batch.len() >= 48 {
                         break;
                     }
                 }
@@ -182,6 +202,7 @@ impl LibraryView {
             settings,
             rows: Vec::new(),
             filtered: Vec::new(),
+            summary: LibrarySummary::default(),
             continue_items: Vec::new(),
             downloaded_ids: HashSet::new(),
             server_library: None,
@@ -210,6 +231,10 @@ impl LibraryView {
             cover_loader,
             cover_palettes: HashMap::new(),
             scroll_handle: UniformListScrollHandle::new(),
+            last_visible_rows: None,
+            smooth_scroll_vel: 0.0,
+            smooth_scroll_active: false,
+            last_scroll_tick: None,
             bench,
         };
         view.reload(cx);
@@ -241,24 +266,71 @@ impl LibraryView {
         }
     }
 
+    pub fn trim_vram(&mut self, max_entries: usize, window: &mut Window, cx: &mut Context<Self>) {
+        self.cover_cache.trim_to(max_entries, window, cx);
+    }
+
+    pub fn set_cover_fetching_paused(&mut self, paused: bool) {
+        self.cover_loader.set_paused(paused);
+        if !paused {
+            self.last_visible_rows = None;
+            self.cover_loader.clear_failures();
+        }
+    }
+
+    fn hydrate_initial_covers(&mut self) {
+        let layout = self.layout();
+        let mut wanted: Vec<usize> = Vec::with_capacity(48);
+        // Always hydrate the Continue Reading shelf first, then top visible window (~42 cards).
+        for item in self.continue_items.iter().take(3) {
+            if let Some(pos) = self.rows.iter().position(|r| r.entry.id == item.entry_id) {
+                wanted.push(pos);
+            }
+        }
+        for &row_idx in self.filtered.iter().take(42) {
+            if !wanted.contains(&row_idx) {
+                wanted.push(row_idx);
+            }
+        }
+        self.cover_loader
+            .ensure_loaded(&self.rows, &wanted, layout, &self.core, &self.rt);
+    }
+
+    fn hydrate_visible_range(&mut self, row_start: usize, row_end: usize, cols: usize) {
+        let key = (row_start, row_end);
+        if self.last_visible_rows == Some(key) {
+            return;
+        }
+        self.last_visible_rows = Some(key);
+        let overscan_start = row_start.saturating_sub(1) * cols;
+        let overscan_end = ((row_end + 3) * cols).min(self.filtered.len());
+        if overscan_start >= overscan_end {
+            return;
+        }
+        let layout = self.layout();
+        self.cover_loader.ensure_loaded(
+            &self.rows,
+            &self.filtered[overscan_start..overscan_end],
+            layout,
+            &self.core,
+            &self.rt,
+        );
+    }
+
     pub fn apply_settings(&mut self, settings: AppSettings, cx: &mut Context<Self>) {
         let tint_changed = self.settings.cover_palette_tinting != settings.cover_palette_tinting
             || self.settings.theme_override != settings.theme_override;
         let layout_changed = self.settings.library_layout != settings.library_layout;
         let lang_changed = self.settings.title_language != settings.title_language;
+        let remote_changed = self.settings.engine_mode != settings.engine_mode
+            || self.settings.remote_suwayomi_url != settings.remote_suwayomi_url;
         self.settings = settings;
-        if lang_changed {
+        if lang_changed || remote_changed {
             self.recompute_filtered();
         }
         if layout_changed {
-            let layout = self.layout();
-            self.cover_loader.ensure_loaded(
-                &self.rows,
-                &self.filtered,
-                layout,
-                &self.core,
-                &self.rt,
-            );
+            self.last_visible_rows = None;
+            self.hydrate_initial_covers();
         }
         if tint_changed {
             self.cover_palettes.clear();
@@ -304,15 +376,9 @@ impl LibraryView {
                 view.account = account;
                 view.pending_syncs = pending;
                 view.continue_items = continue_reading_items(&view.rows, 3);
+                view.last_visible_rows = None;
                 view.recompute_filtered();
-                let layout = view.layout();
-                view.cover_loader.ensure_loaded(
-                    &view.rows,
-                    &view.filtered,
-                    layout,
-                    &view.core,
-                    &view.rt,
-                );
+                view.hydrate_initial_covers();
                 view.refresh_continue_palettes(cx);
                 cx.notify();
             });
@@ -386,6 +452,54 @@ impl LibraryView {
         }
     }
 
+    fn recompute_summary(&mut self) {
+        let tabs = self.tabs();
+        let tab_ids: Vec<String> = tabs.iter().map(|(id, _)| id.clone()).collect();
+        let counts = tab_counts(&self.rows, &tab_ids);
+        let lists = custom_lists(&self.rows);
+        let now_utc = chrono::Utc::now();
+        let smart_counts: HashMap<&'static str, usize> = SMART_COLLECTIONS
+            .iter()
+            .map(|col| {
+                let c = self
+                    .rows
+                    .iter()
+                    .filter(|r| smart_collection_matches(r, col.id, &self.downloaded_ids, now_utc))
+                    .count();
+                (col.id, c)
+            })
+            .collect();
+        let unread_total = self
+            .rows
+            .iter()
+            .filter(|r| r.unread_count.unwrap_or(0) > 0)
+            .count();
+        let unbound_count = self
+            .filtered
+            .iter()
+            .filter(|&&i| self.rows[i].entry.binding.is_none())
+            .count();
+        let untracked_suwayomi_count = self
+            .rows
+            .iter()
+            .filter(|r| {
+                r.entry
+                    .suwayomi
+                    .as_ref()
+                    .is_some_and(|s| !s.tracked && !s.track_ignored)
+            })
+            .count();
+        self.summary = LibrarySummary {
+            tabs,
+            tab_counts: counts,
+            custom_lists: lists,
+            smart_counts,
+            unread_total,
+            unbound_count,
+            untracked_suwayomi_count,
+        };
+    }
+
     fn recompute_filtered(&mut self) {
         let active_tab = self.active_tab();
         let use_categories = self.use_categories();
@@ -405,6 +519,8 @@ impl LibraryView {
                 now_utc: chrono::Utc::now(),
             },
         );
+        self.last_visible_rows = None;
+        self.recompute_summary();
     }
 
     fn scroll_to_top(&self) {
@@ -833,6 +949,80 @@ impl LibraryView {
         .detach();
     }
 
+    fn on_grid_wheel(
+        &mut self,
+        ev: &gpui::ScrollEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.settings.smooth_scroll_enabled || ev.delta.precise() {
+            // Let trackpads / smooth-scroll-disabled mice use native GPUI scrolling 1:1.
+            self.smooth_scroll_vel = 0.0;
+            return;
+        }
+        let delta_y = f32::from(ev.delta.pixel_delta(px(36.0)).y);
+        if delta_y.abs() < 0.1 {
+            return;
+        }
+        cx.stop_propagation();
+        // Negative delta_y scrolls down (increases positive scroll_y).
+        self.smooth_scroll_vel = (self.smooth_scroll_vel - delta_y * 12.0).clamp(-7500.0, 7500.0);
+        if !self.smooth_scroll_active {
+            self.smooth_scroll_active = true;
+            self.last_scroll_tick = Some(Instant::now());
+            cx.on_next_frame(window, Self::smooth_scroll_tick);
+        }
+    }
+
+    fn smooth_scroll_tick(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let now = Instant::now();
+        let dt = self
+            .last_scroll_tick
+            .replace(now)
+            .map(|prev| now.duration_since(prev).as_secs_f32().clamp(0.001, 0.05))
+            .unwrap_or(1.0 / 120.0);
+
+        if self.smooth_scroll_vel.abs() <= 15.0 {
+            self.smooth_scroll_vel = 0.0;
+            self.smooth_scroll_active = false;
+            self.last_scroll_tick = None;
+            return;
+        }
+
+        let (cur_y, max_y) = {
+            let borrowed = self.scroll_handle.0.borrow();
+            (
+                -f32::from(borrowed.base_handle.offset().y),
+                f32::from(borrowed.base_handle.max_offset().y).max(0.0),
+            )
+        };
+        let next_y = (cur_y + self.smooth_scroll_vel * dt).clamp(0.0, max_y);
+        if (next_y <= 0.0 && self.smooth_scroll_vel < 0.0)
+            || (next_y >= max_y && self.smooth_scroll_vel > 0.0)
+        {
+            self.smooth_scroll_vel = 0.0;
+        } else {
+            // Frame-rate independent exponential friction (silky at 60Hz, 144Hz, 180Hz, 240Hz).
+            self.smooth_scroll_vel *= (-10.5 * dt).exp();
+        }
+        let scale = window.scale_factor().max(1.0);
+        let snapped_y = (next_y * scale).round() / scale;
+        self.scroll_handle
+            .0
+            .borrow()
+            .base_handle
+            .set_offset(point(px(0.0), px(-snapped_y)));
+
+        if self.smooth_scroll_vel.abs() > 15.0 {
+            cx.on_next_frame(window, Self::smooth_scroll_tick);
+        } else {
+            self.smooth_scroll_vel = 0.0;
+            self.smooth_scroll_active = false;
+            self.last_scroll_tick = None;
+        }
+        cx.notify();
+    }
+
     fn bench_tick(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let layout_name = self.layout().as_str();
         let cache_name = self.cover_cache.mode_name();
@@ -877,45 +1067,15 @@ impl Render for LibraryView {
         let geom = layout.row_geometry(vp_w, content_w);
         let row_count = self.filtered.len().div_ceil(geom.cols);
 
-        let tabs = self.tabs();
-        let tab_ids: Vec<String> = tabs.iter().map(|(id, _)| id.clone()).collect();
-        let counts = tab_counts(&self.rows, &tab_ids);
         let active_tab = self.active_tab();
-        let lists = custom_lists(&self.rows);
-        let now_utc = chrono::Utc::now();
         let enabled_smart = &self.settings.enabled_smart_collections;
-        let smart_counts: HashMap<&str, usize> = SMART_COLLECTIONS
-            .iter()
-            .map(|col| {
-                let c = self
-                    .rows
-                    .iter()
-                    .filter(|r| smart_collection_matches(r, col.id, &self.downloaded_ids, now_utc))
-                    .count();
-                (col.id, c)
-            })
-            .collect();
-
-        let unread_total = self
-            .rows
-            .iter()
-            .filter(|r| r.unread_count.unwrap_or(0) > 0)
-            .count();
-        let unbound_count = self
-            .filtered
-            .iter()
-            .filter(|&&i| self.rows[i].entry.binding.is_none())
-            .count();
-        let untracked_suwayomi_count = self
-            .rows
-            .iter()
-            .filter(|r| {
-                r.entry
-                    .suwayomi
-                    .as_ref()
-                    .is_some_and(|s| !s.tracked && !s.track_ignored)
-            })
-            .count();
+        let tabs = self.summary.tabs.clone();
+        let counts = &self.summary.tab_counts;
+        let lists = &self.summary.custom_lists;
+        let smart_counts = &self.summary.smart_counts;
+        let unread_total = self.summary.unread_total;
+        let unbound_count = self.summary.unbound_count;
+        let untracked_suwayomi_count = self.summary.untracked_suwayomi_count;
         let title_lang_label = match self.settings.title_language.as_str() {
             "romaji" => "RO",
             "native" => "JP",
@@ -934,10 +1094,8 @@ impl Render for LibraryView {
                 t.primary,
             )
         };
-        let custom_list_picker = (!use_cats && !lists.is_empty()).then(|| {
-            self.render_custom_list_picker(&lists, cx)
-                .into_any_element()
-        });
+        let custom_list_picker = (!use_cats && !lists.is_empty())
+            .then(|| self.render_custom_list_picker(lists, cx).into_any_element());
         let sort_picker = self.render_sort_picker(cx).into_any_element();
         let badge_picker = self.render_badge_picker(cx).into_any_element();
         let smart_picker = self.render_smart_picker(cx).into_any_element();
@@ -1477,6 +1635,16 @@ impl Render for LibraryView {
                 "library-grid-rows",
                 row_count,
                 cx.processor(move |this, range: std::ops::Range<usize>, _window, cx| {
+                    // UniformList calls `render_items(0..1)` during layout/prepaint to measure
+                    // item height; ignore that probe when scrolled past row 0 so we don't
+                    // invalidate `last_visible_rows` and invoke `ensure_loaded` twice per frame.
+                    let scrolled_y =
+                        -f32::from(this.scroll_handle.0.borrow().base_handle.offset().y);
+                    let is_measure_probe =
+                        range.start == 0 && range.end == 1 && row_count > 1 && scrolled_y > 40.0;
+                    if !is_measure_probe {
+                        this.hydrate_visible_range(range.start, range.end, geom.cols);
+                    }
                     let opts = CardDisplayOpts {
                         layout,
                         geom,
@@ -1506,7 +1674,6 @@ impl Render for LibraryView {
             .flex()
             .flex_col()
             .bg(bg_col)
-            .image_cache(self.cover_cache.clone())
             // Fixed top library chrome (never re-layouts during uniform_list scroll!)
             .child(
                 div()
@@ -1524,13 +1691,14 @@ impl Render for LibraryView {
                     .child(tabs_and_controls)
                     .child(smart_and_quick),
             )
-            // GPU-virtualized library grid
+            // GPU-virtualized library grid (with optional smooth mouse-wheel inertia)
             .child(
                 div()
                     .flex_1()
                     .min_h_0()
                     .w_full()
                     .overflow_hidden()
+                    .on_scroll(cx.listener(Self::on_grid_wheel))
                     .child(grid_or_empty),
             )
             .when_some(batch_bar, |el, bar| el.child(bar))

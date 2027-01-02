@@ -6,11 +6,14 @@ use crate::matching::normalize::{
     max_validated_chapter, normalize_and_validate_chapters, NormalizedChapter,
 };
 use crate::providers::{local_cbz::LocalCbzProvider, RemoteChapter};
-use crate::trackers::{suwayomi, sync_queue, LibraryEntry};
+use crate::trackers::{sync_queue, LibraryEntry};
 use anyhow::Result;
 use rusqlite::{params, Connection};
 use serde::{Deserialize, Serialize};
-use std::{collections::HashSet, path::Path};
+use std::{
+    collections::{HashMap, HashSet},
+    path::Path,
+};
 
 #[derive(Serialize, Deserialize)]
 struct Candidate {
@@ -234,35 +237,64 @@ fn resolve(entry: LibraryEntry, index: Option<ChapterIndex>, history: History) -
     }
 }
 
+fn all_history(conn: &Connection) -> Result<HashMap<(i64, String), History>> {
+    let mut stmt = conn.prepare_cached(
+        "SELECT library_entry_id, source_id, chapter_id, chapter_number, chapter_title,
+                page_index, total_pages, completed, read_at, last_page_url
+         FROM chapter_history
+         ORDER BY read_at DESC, id DESC",
+    )?;
+    let mut rows = stmt.query([])?;
+    let mut map: HashMap<(i64, String), History> = HashMap::new();
+    while let Some(row) = rows.next()? {
+        let entry_id: i64 = row.get(0)?;
+        let source_id: String = row.get(1)?;
+        let id: String = row.get(2)?;
+        let page: i32 = row.get(5)?;
+        let pages: i32 = row.get(6)?;
+        let completed = row.get::<_, bool>(7)? || (pages > 0 && page >= pages - 1);
+        let h = map.entry((entry_id, source_id)).or_default();
+        if completed {
+            h.finished.insert(id.clone());
+        }
+        if h.last.is_none() {
+            h.last = Some(Position {
+                id,
+                number: row.get(3)?,
+                title: row.get(4)?,
+                page,
+                pages,
+                read_at: row.get(8)?,
+                last_page_url: row.get(9)?,
+            });
+        }
+    }
+    Ok(map)
+}
+
 pub fn library(db: &Database) -> Result<Vec<LibraryRow>> {
-    let scope = suwayomi::scope(&db.get_settings()?);
-    sync_queue::list_library_entries(db)?
-        .into_iter()
-        .map(|entry| {
-            let Some(binding) = &entry.binding else {
-                return Ok(resolve(entry, None, History::default()));
-            };
-            let (history, cached) = db.with_conn(|conn| {
-                let mut stmt = conn.prepare_cached(
-                    "SELECT chapter_index FROM source_bindings WHERE library_entry_id=?1 AND manga_id=?2
-                     AND source_id=?3 AND (server_scope IS NULL OR server_scope=?4)",
-                )?;
-                let cached: Option<String> = stmt.query_row(
-                    params![entry.id, binding.manga_id, binding.source_id, scope],
-                    |r| r.get(0),
-                )?;
-                Ok((history(conn, entry.id, &binding.source_id)?, cached))
-            })?;
-            let index = if binding.provider_type == "local" {
-                let raw = LocalCbzProvider::chapter_index(Path::new(&binding.manga_id))
-                    .unwrap_or_default();
-                Some(ChapterIndex::from_source(&raw, entry.total_chapters))
-            } else {
-                cached.and_then(|s| serde_json::from_str(&s).ok())
-            };
-            Ok(resolve(entry, index, history))
-        })
-        .collect()
+    // Load entries + chapter_index + all reading history in 2 bulk SQL queries instead of 1 + 2N.
+    let entries = sync_queue::list_library_entries_with_chapter_index(db)?;
+    let mut histories = db.with_conn(all_history)?;
+    let mut out = Vec::with_capacity(entries.len());
+    for (entry, cached) in entries {
+        let Some(binding) = &entry.binding else {
+            out.push(resolve(entry, None, History::default()));
+            continue;
+        };
+        let history = histories
+            .remove(&(entry.id, binding.source_id.clone()))
+            .unwrap_or_default();
+        let index = if binding.provider_type == "local" {
+            let raw =
+                LocalCbzProvider::chapter_index(Path::new(&binding.manga_id)).unwrap_or_default();
+            Some(ChapterIndex::from_source(&raw, entry.total_chapters))
+        } else {
+            cached.and_then(|s| serde_json::from_str(&s).ok())
+        };
+        out.push(resolve(entry, index, history));
+    }
+    Ok(out)
 }
 
 #[derive(Debug, Clone, Serialize)]

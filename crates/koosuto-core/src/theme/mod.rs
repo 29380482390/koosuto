@@ -1,7 +1,7 @@
 use crate::db::AppSettings;
 use serde::Serialize;
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ThemeTokens {
     pub scheme: String,        // "dark" | "light"

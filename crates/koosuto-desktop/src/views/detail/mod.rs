@@ -65,6 +65,9 @@ pub struct MangaDetailModal {
     // Chapters
     pub(super) chapters: Vec<NormalizedChapter>,
     pub(super) filtered_chapters: Vec<usize>,
+    pub(super) cached_scanlators: Vec<String>,
+    pub(super) chapters_rev: u64,
+    pub(super) cached_filter_key: Option<(u64, i32, ChapterFilter, Option<String>, String, bool)>,
     pub(super) chapters_loading: bool,
     pub(super) history_map: HashMap<String, ChapterHistoryState>,
     pub(super) chapter_filter: ChapterFilter,
@@ -161,6 +164,9 @@ impl MangaDetailModal {
             tab,
             chapters: Vec::new(),
             filtered_chapters: Vec::new(),
+            cached_scanlators: Vec::new(),
+            chapters_rev: 0,
+            cached_filter_key: None,
             chapters_loading: false,
             history_map: HashMap::new(),
             chapter_filter: ChapterFilter::All,
@@ -298,6 +304,9 @@ impl MangaDetailModal {
                             .into_iter()
                             .map(|h| (h.chapter_id.clone(), h))
                             .collect();
+                        m.chapters_rev = m.chapters_rev.wrapping_add(1);
+                        m.cached_scanlators = helpers::distinct_scanlators(&m.chapters);
+                        m.cached_filter_key = None;
                     }
                     Err(e) => window.push_notification(format!("Chapters failed: {e}"), cx),
                 }
@@ -859,7 +868,7 @@ impl MangaDetailModal {
         let task = self.rt.spawn(async move {
             core.set_entry_custom_cover(entry_id, url_clone.clone())?;
             let resolved = match url_clone {
-                Some(u) => match MediaSource::cover(entry_id, u, 360) {
+                Some(u) => match MediaSource::cover(entry_id, u, 320) {
                     Ok(src) => core.media.resolve_path(&src).await.ok(),
                     Err(_) => None,
                 },

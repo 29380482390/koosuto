@@ -142,6 +142,37 @@ impl KoosutoCore {
         completed: bool,
         last_page_url: Option<String>,
     ) -> Result<()> {
+        self.record_chapter_read_progress_with_remote(
+            entry_id,
+            source_id,
+            chapter_id,
+            chapter_number,
+            chapter_title,
+            scanlator,
+            page_index,
+            total_pages,
+            completed,
+            last_page_url,
+            true,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn record_chapter_read_progress_with_remote(
+        &self,
+        entry_id: i64,
+        source_id: String,
+        chapter_id: String,
+        chapter_number: Option<f64>,
+        chapter_title: String,
+        scanlator: Option<String>,
+        page_index: i32,
+        total_pages: i32,
+        completed: bool,
+        last_page_url: Option<String>,
+        sync_remote: bool,
+    ) -> Result<()> {
         let settings = self.db.get_settings()?;
         if settings.incognito_mode {
             return Ok(());
@@ -224,6 +255,10 @@ impl KoosutoCore {
                     }
                 }
             }
+        }
+
+        if !sync_remote {
+            return Ok(());
         }
 
         suwayomi::save_page(

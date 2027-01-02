@@ -207,7 +207,13 @@ impl LibraryView {
 
     pub(super) fn render_badge_picker(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let weak = cx.weak_entity();
-        let settings = self.settings.clone();
+        let show_unread = self.settings.show_unread_badges;
+        let show_inc = self.settings.show_increment_button;
+        let show_adult = self.settings.show_adult_badges;
+        let show_country = self.settings.show_country_badges;
+        let show_progress = self.settings.show_progress_bars;
+        let show_continue = self.settings.show_continue_shelf;
+        let anim_thumbs = self.settings.animate_library_thumbnails;
         Popover::new("badge-picker")
             .anchor(Anchor::TopRight)
             .trigger(
@@ -221,48 +227,30 @@ impl LibraryView {
             .content(move |_, _, _| {
                 type BadgeRow = (&'static str, &'static str, bool, fn(&mut AppSettings, bool));
                 let items: [BadgeRow; 7] = [
-                    (
-                        "b-unread",
-                        "Unread count",
-                        settings.show_unread_badges,
-                        |s, v| s.show_unread_badges = v,
-                    ),
-                    (
-                        "b-inc",
-                        "+1 · Mark next chapter read",
-                        settings.show_increment_button,
-                        |s, v| s.show_increment_button = v,
-                    ),
-                    (
-                        "b-adult",
-                        "18+ label",
-                        settings.show_adult_badges,
-                        |s, v| s.show_adult_badges = v,
-                    ),
-                    (
-                        "b-country",
-                        "Country of origin",
-                        settings.show_country_badges,
-                        |s, v| s.show_country_badges = v,
-                    ),
-                    (
-                        "b-progress",
-                        "Progress bars",
-                        settings.show_progress_bars,
-                        |s, v| s.show_progress_bars = v,
-                    ),
+                    ("b-unread", "Unread count", show_unread, |s, v| {
+                        s.show_unread_badges = v
+                    }),
+                    ("b-inc", "+1 · Mark next chapter read", show_inc, |s, v| {
+                        s.show_increment_button = v
+                    }),
+                    ("b-adult", "18+ label", show_adult, |s, v| {
+                        s.show_adult_badges = v
+                    }),
+                    ("b-country", "Country of origin", show_country, |s, v| {
+                        s.show_country_badges = v
+                    }),
+                    ("b-progress", "Progress bars", show_progress, |s, v| {
+                        s.show_progress_bars = v
+                    }),
                     (
                         "b-continue",
                         "Continue Reading shelf",
-                        settings.show_continue_shelf,
+                        show_continue,
                         |s, v| s.show_continue_shelf = v,
                     ),
-                    (
-                        "b-anim",
-                        "Animated thumbnails",
-                        settings.animate_library_thumbnails,
-                        |s, v| s.animate_library_thumbnails = v,
-                    ),
+                    ("b-anim", "Animated thumbnails", anim_thumbs, |s, v| {
+                        s.animate_library_thumbnails = v
+                    }),
                 ];
                 div()
                     .w(px(248.0))
@@ -284,7 +272,6 @@ impl LibraryView {
 
     pub(super) fn render_smart_picker(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let weak = cx.weak_entity();
-        let enabled = self.settings.enabled_smart_collections.clone();
         Popover::new("smart-picker")
             .anchor(Anchor::TopLeft)
             .trigger(
@@ -294,7 +281,12 @@ impl LibraryView {
                     .icon(IconName::Settings2)
                     .tooltip("Customize pinned Smart Collections"),
             )
-            .content(move |_, _, _| {
+            .content(move |_, _, cx| {
+                let enabled = weak
+                    .read_with(cx, |view, _| {
+                        view.settings.enabled_smart_collections.clone()
+                    })
+                    .unwrap_or_default();
                 div().w(px(230.0)).flex().flex_col().gap_1p5().children(
                     SMART_COLLECTIONS.iter().map(|col| {
                         let id = col.id;
@@ -372,13 +364,14 @@ impl LibraryView {
 
     pub(super) fn render_custom_list_picker(
         &self,
-        lists: &[String],
+        _lists: &[String],
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let weak = cx.weak_entity();
-        let current = self.custom_list_filter.clone();
-        let label = current.clone().unwrap_or_else(|| "All Lists".to_owned());
-        let all_lists = lists.to_vec();
+        let label = self
+            .custom_list_filter
+            .clone()
+            .unwrap_or_else(|| "All Lists".to_owned());
         Popover::new("custom-list-picker")
             .anchor(Anchor::TopRight)
             .trigger(
@@ -389,7 +382,15 @@ impl LibraryView {
                     .label(label)
                     .tooltip("Filter by AniList custom list"),
             )
-            .content(move |_, _, _| {
+            .content(move |_, _, cx| {
+                let (current, all_lists) = weak
+                    .read_with(cx, |view, _| {
+                        (
+                            view.custom_list_filter.clone(),
+                            view.summary.custom_lists.clone(),
+                        )
+                    })
+                    .unwrap_or_default();
                 let weak_all = weak.clone();
                 div()
                     .w(px(196.0))

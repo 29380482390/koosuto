@@ -372,21 +372,21 @@ impl SettingsView {
     }
 
     pub(super) fn refresh_runtime_state(&mut self, cx: &mut Context<Self>) {
-        let core = self.core.clone();
-        let task = self.rt.spawn(async move {
-            let acct = core.get_anilist_account().ok().flatten();
-            let sec = core.list_secondary_accounts().unwrap_or_default();
-            let sync_h = core.get_sync_helper_status().ok();
-            let cache = core.get_cache_stats().ok();
-            let snaps = core.list_db_snapshots().unwrap_or_default();
-            let up = core.upscaler.status().await;
-            let flare = core.get_flaresolverr_status().await.ok();
-            let logs = core.engine.logs().await;
+        // Phase 1: fast local SQLite / filesystem / sidecar status (never blocks on remote Tailscale).
+        let core_fast = self.core.clone();
+        let fast_task = self.rt.spawn(async move {
+            let acct = core_fast.get_anilist_account().ok().flatten();
+            let sec = core_fast.list_secondary_accounts().unwrap_or_default();
+            let sync_h = core_fast.get_sync_helper_status().ok();
+            let cache = core_fast.get_cache_stats().ok();
+            let snaps = core_fast.list_db_snapshots().unwrap_or_default();
+            let up = core_fast.upscaler.status().await;
+            let logs = core_fast.engine.logs().await;
             let launcher = os_integration::get_status().ok();
-            (acct, sec, sync_h, cache, snaps, up, flare, logs, launcher)
+            (acct, sec, sync_h, cache, snaps, up, logs, launcher)
         });
         cx.spawn(async move |this, cx| {
-            if let Ok((acct, sec, sync_h, cache, snaps, up, flare, logs, launcher)) = task.await {
+            if let Ok((acct, sec, sync_h, cache, snaps, up, logs, launcher)) = fast_task.await {
                 let _ = this.update(cx, |v, cx| {
                     v.anilist_account = acct;
                     v.secondary_accounts = sec;
@@ -394,9 +394,23 @@ impl SettingsView {
                     v.cache_stats = cache;
                     v.snapshots = snaps;
                     v.upscaler_status = Some(up);
-                    v.flare_status = flare;
                     v.engine_logs = logs;
                     v.launcher_status = launcher;
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+
+        // Phase 2: remote FlareSolverr status fetched independently so slow Tailscale never stalls Settings.
+        let core_remote = self.core.clone();
+        let remote_task = self
+            .rt
+            .spawn(async move { core_remote.get_flaresolverr_status().await.ok() });
+        cx.spawn(async move |this, cx| {
+            if let Ok(flare) = remote_task.await {
+                let _ = this.update(cx, |v, cx| {
+                    v.flare_status = flare;
                     cx.notify();
                 });
             }

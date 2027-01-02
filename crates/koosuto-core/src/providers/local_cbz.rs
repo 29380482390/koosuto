@@ -204,7 +204,10 @@ impl LocalCbzProvider {
             let imgs = list_dir_images(chapter_path)?;
             Ok(imgs
                 .into_iter()
-                .map(|path| MediaSource::LocalFile { path })
+                .map(|path| MediaSource::LocalFile {
+                    path,
+                    thumb_max_width: None,
+                })
                 .collect())
         } else if is_cbz_archive(chapter_path) {
             let entries = list_cbz_image_entries(chapter_path)?;

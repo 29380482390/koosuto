@@ -220,6 +220,7 @@ impl Default for AppSettings {
 #[derive(Clone)]
 pub struct Database {
     conn: Arc<Mutex<Connection>>,
+    settings_cache: Arc<std::sync::RwLock<Option<AppSettings>>>,
 }
 
 impl Database {
@@ -241,6 +242,7 @@ impl Database {
 
         Ok(Self {
             conn: Arc::new(Mutex::new(conn)),
+            settings_cache: Arc::new(std::sync::RwLock::new(None)),
         })
     }
 
@@ -315,7 +317,12 @@ impl Database {
     }
 
     pub fn get_settings(&self) -> Result<AppSettings> {
-        self.with_conn(|conn| {
+        if let Ok(guard) = self.settings_cache.read() {
+            if let Some(cached) = guard.as_ref() {
+                return Ok(cached.clone());
+            }
+        }
+        let settings = self.with_conn(|conn| {
             let mut stmt = conn.prepare("SELECT value_json FROM settings WHERE key = 'app'")?;
             let mut rows = stmt.query([])?;
             if let Some(row) = rows.next()? {
@@ -330,7 +337,11 @@ impl Database {
             } else {
                 Ok(AppSettings::default())
             }
-        })
+        })?;
+        if let Ok(mut guard) = self.settings_cache.write() {
+            *guard = Some(settings.clone());
+        }
+        Ok(settings)
     }
 
     pub fn save_settings(&self, settings: &AppSettings) -> Result<()> {
@@ -348,7 +359,11 @@ impl Database {
                 params![json, now],
             )?;
             Ok(())
-        })
+        })?;
+        if let Ok(mut guard) = self.settings_cache.write() {
+            *guard = Some(settings.clone());
+        }
+        Ok(())
     }
 
     pub fn stats(&self) -> Result<DbHealth> {
