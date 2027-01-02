@@ -6,7 +6,7 @@ use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::{fs, path::Path, time::Duration};
-use tokio::sync::Mutex;
+use tokio::sync::RwLock;
 use url::Url;
 
 const SESSION_FILE: &str = "suwayomi-session.json";
@@ -19,7 +19,7 @@ pub(crate) struct Connection {
     static_auth: Option<String>,
     media_scope: Option<String>,
     ui_user: Option<String>,
-    tokens: Mutex<Tokens>,
+    tokens: RwLock<Tokens>,
 }
 
 #[derive(Default)]
@@ -73,7 +73,12 @@ impl Connection {
                     .as_ref()
                     .map(|header| format!("static:{:x}", Sha256::digest(header)))
             });
-        let mut builder = Client::builder().timeout(Duration::from_secs(15));
+        let mut builder = Client::builder()
+            .connect_timeout(Duration::from_secs(8))
+            .timeout(Duration::from_secs(30))
+            .tcp_keepalive(Some(Duration::from_secs(30)))
+            .pool_idle_timeout(Some(Duration::from_secs(45)))
+            .pool_max_idle_per_host(12);
         if ui_user.is_some() {
             // A 307/308 redirect could otherwise forward the login or refresh body.
             builder = builder.redirect(reqwest::redirect::Policy::none());
@@ -86,7 +91,7 @@ impl Connection {
             static_auth,
             media_scope,
             ui_user,
-            tokens: Mutex::default(),
+            tokens: RwLock::default(),
         }
     }
 
@@ -97,7 +102,7 @@ impl Connection {
     }
 
     pub(crate) fn requires_login(&self) -> bool {
-        self.ui_user.is_some() && self.tokens.try_lock().is_ok_and(|t| t.refresh.is_none())
+        self.ui_user.is_some() && self.tokens.try_read().is_ok_and(|t| t.refresh.is_none())
     }
 
     pub(super) fn restore(&mut self, root: &Path) {
@@ -193,7 +198,17 @@ impl Connection {
         if self.ui_user.is_none() {
             return Ok(self.static_auth.clone());
         }
-        let mut tokens = self.tokens.lock().await;
+        // Fast lock-free concurrent read path so parallel Tailscale cover/page fetches never serialize.
+        {
+            let tokens = self.tokens.read().await;
+            if let Some(access) = &tokens.access {
+                let header = format!("Bearer {access}");
+                if rejected != Some(&header) {
+                    return Ok(Some(header));
+                }
+            }
+        }
+        let mut tokens = self.tokens.write().await;
         if let Some(access) = &tokens.access {
             let header = format!("Bearer {access}");
             if rejected != Some(&header) {
@@ -281,7 +296,7 @@ impl Connection {
             "{ aboutServer { name version } }"
         };
         let data: Value = self
-            .graphql(query, json!({}), Duration::from_secs(5))
+            .graphql(query, json!({}), Duration::from_secs(10))
             .await?;
         ensure!(
             self.ui_user.is_none() || data["sources"].is_object(),

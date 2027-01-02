@@ -153,10 +153,12 @@ impl LayoutMode {
     }
 
     pub fn thumb_width(self) -> u32 {
+        // Keep all layout thumbnails <= 340x510 so both dimensions stay <= 512px
+        // (gpui_renderer_wgpu DEDICATED_TEXTURE_THRESHOLD), allowing shared atlas packing.
         match self {
             Self::List | Self::Compact => 240,
-            Self::Large => 480,
-            Self::Comfortable | Self::Poster | Self::Detailed => 360,
+            Self::Large => 340,
+            Self::Comfortable | Self::Poster | Self::Detailed => 320,
         }
     }
 

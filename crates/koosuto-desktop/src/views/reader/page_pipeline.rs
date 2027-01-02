@@ -4,20 +4,24 @@ use gpui::{App, RenderImage, Window};
 use image::{imageops, Frame, RgbaImage};
 use koosuto_core::{image_ops, media::MediaSource, KoosutoCore};
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{HashMap, HashSet, VecDeque},
     ops::RangeInclusive,
-    sync::Arc,
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        Arc,
+    },
 };
 use tokio::{
     runtime::Handle,
     sync::{mpsc, Semaphore},
 };
 
-/// Strict sliding-window GPU texture caps so 4K manga/webtoon reading stays ≤ 400 MiB VRAM.
-pub const MAX_RESIDENT_PAGES: usize = 14;
-pub const MAX_RESIDENT_PIXELS: u64 = 40_000_000; // ~160 MiB raw RGBA/BGRA in VRAM
-/// Slices tall webtoon strips so individual textures never exceed Vulkan/D3D11 limits.
+/// Strict sliding-window GPU texture caps so 4K manga/webtoon reading stays lean in VRAM.
+pub const MAX_RESIDENT_PAGES: usize = 10;
+pub const MAX_RESIDENT_PIXELS: u64 = 28_000_000; // ~112 MiB raw RGBA/BGRA in VRAM
+/// Slices tall webtoon strips and clamps ultra-wide spreads so individual textures never exceed Vulkan/D3D11 limits.
 pub const MAX_TILE_HEIGHT: u32 = 4096;
+pub const MAX_TEXTURE_WIDTH: u32 = 4096;
 const MAX_CONCURRENT_DECODES: usize = 3;
 
 #[derive(Clone)]
@@ -39,15 +43,18 @@ struct ResidentEntry {
 }
 
 /// Manages prioritized off-thread page decode, Rust image post-processing, AI/Crisp upscaling,
-/// and a strict sliding-window GPU texture LRU with deterministic `window.drop_image` eviction.
+/// and a strict sliding-window GPU texture LRU with deferred `window.drop_image` eviction so
+/// Vulkan `device.poll()` never stalls mid-scroll frames.
 pub struct PagePipeline {
     generation: u64,
+    generation_atomic: Arc<AtomicU64>,
     tick: u64,
     resident: HashMap<usize, ResidentEntry>,
     resident_pixels: u64,
     known_dims: Vec<Option<PageDims>>,
     in_flight: HashSet<usize>,
     failed: HashMap<usize, String>,
+    pending_drops: VecDeque<Arc<RenderImage>>,
     sem: Arc<Semaphore>,
     tx: mpsc::UnboundedSender<PageLoadEvent>,
 }
@@ -58,17 +65,23 @@ impl PagePipeline {
         (
             Self {
                 generation: 1,
+                generation_atomic: Arc::new(AtomicU64::new(1)),
                 tick: 0,
                 resident: HashMap::with_capacity(MAX_RESIDENT_PAGES + 4),
                 resident_pixels: 0,
                 known_dims: Vec::new(),
                 in_flight: HashSet::new(),
                 failed: HashMap::new(),
+                pending_drops: VecDeque::new(),
                 sem: Arc::new(Semaphore::new(MAX_CONCURRENT_DECODES)),
                 tx,
             },
             rx,
         )
+    }
+
+    pub fn generation(&self) -> u64 {
+        self.generation
     }
 
     pub fn known_dims(&self) -> &[Option<PageDims>] {
@@ -77,6 +90,22 @@ impl PagePipeline {
 
     pub fn resident_count(&self) -> usize {
         self.resident.len()
+    }
+
+    pub fn pending_drop_count(&self) -> usize {
+        self.pending_drops.len()
+    }
+
+    /// Drains up to `max_tiles` deferred GPU textures via `window.drop_image`.
+    /// Call with a small budget during active scroll (only when backlog grows) and `usize::MAX`
+    /// when scroll settles so `WgpuAtlas::remove()` doesn't trigger synchronous Vulkan polls mid-scroll.
+    pub fn flush_pending_drops(&mut self, window: &mut Window, max_tiles: usize) {
+        let count = max_tiles.min(self.pending_drops.len());
+        for _ in 0..count {
+            if let Some(tile) = self.pending_drops.pop_front() {
+                let _ = window.drop_image(tile);
+            }
+        }
     }
 
     pub fn get_page(&mut self, page_idx: usize) -> Option<&DecodedPage> {
@@ -108,9 +137,14 @@ impl PagePipeline {
     /// so any stale background decodes are discarded upon arrival.
     pub fn evict_all(&mut self, window: &mut Window) {
         self.generation = self.generation.wrapping_add(1);
+        self.generation_atomic
+            .store(self.generation, Ordering::Relaxed);
         self.in_flight.clear();
         self.failed.clear();
         self.resident_pixels = 0;
+        for tile in self.pending_drops.drain(..) {
+            let _ = window.drop_image(tile);
+        }
         for (_, entry) in self.resident.drain() {
             for tile in entry.page.tiles {
                 let _ = window.drop_image(tile);
@@ -121,9 +155,14 @@ impl PagePipeline {
     /// Fallback cleanup when no `&mut Window` is available (e.g. `observe_release`).
     pub fn drop_all_on_app(&mut self, cx: &mut App) {
         self.generation = self.generation.wrapping_add(1);
+        self.generation_atomic
+            .store(self.generation, Ordering::Relaxed);
         self.in_flight.clear();
         self.failed.clear();
         self.resident_pixels = 0;
+        for tile in self.pending_drops.drain(..) {
+            cx.drop_image(tile, None);
+        }
         for (_, entry) in self.resident.drain() {
             for tile in entry.page.tiles {
                 cx.drop_image(tile, None);
@@ -137,14 +176,11 @@ impl PagePipeline {
         event: PageLoadEvent,
         protected: Option<RangeInclusive<usize>>,
         current_page: usize,
-        window: &mut Window,
     ) -> (bool, Option<(usize, Option<PageDims>, PageDims)>) {
         if event.generation != self.generation {
-            // Stale decode from previous chapter or filter state — immediately drop tiles.
+            // Stale decode from previous chapter or filter state — defer GPU drop.
             if let Ok(page) = event.result {
-                for tile in page.tiles {
-                    let _ = window.drop_image(tile);
-                }
+                self.pending_drops.extend(page.tiles);
             }
             return (false, None);
         }
@@ -175,16 +211,16 @@ impl PagePipeline {
                     },
                 ) {
                     self.resident_pixels = self.resident_pixels.saturating_sub(old.page.pixels);
-                    for tile in old.page.tiles {
-                        let _ = window.drop_image(tile);
-                    }
+                    self.pending_drops.extend(old.page.tiles);
                 }
                 if let Some(inserted) = self.resident.get(&event.page_idx) {
                     self.resident_pixels =
                         self.resident_pixels.saturating_add(inserted.page.pixels);
                 }
 
-                self.evict_excess(event.page_idx, protected, current_page, window);
+                // Always anchor eviction around `current_page` (never `event.page_idx`) so a
+                // newly arrived distant preload page cannot evict a closer page and cause thrash.
+                self.evict_excess(current_page, protected, current_page);
                 (true, dims_change)
             }
             Err(err) => {
@@ -198,8 +234,18 @@ impl PagePipeline {
         self.failed.remove(&page_idx);
     }
 
-    /// Schedules prioritized decodes (`current → +1..+preload → -1`) and evicts pages far
-    /// outside the active window so GPU VRAM stays strictly bounded.
+    fn estimated_page_pixels(&self, page_idx: usize) -> u64 {
+        if let Some(Some(d)) = self.known_dims.get(page_idx) {
+            return u64::from(d.width) * u64::from(d.height);
+        }
+        if !self.resident.is_empty() {
+            return (self.resident_pixels / self.resident.len() as u64).max(1_500_000);
+        }
+        3_500_000
+    }
+
+    /// Schedules prioritized decodes (`visible → current → +1..+preload → -1`) and evicts pages far
+    /// outside the active window so GPU VRAM stays strictly bounded without decode/evict thrash.
     #[allow(clippy::too_many_arguments)]
     pub fn ensure_window(
         &mut self,
@@ -212,7 +258,6 @@ impl PagePipeline {
         chapter_id: Option<&str>,
         core: &Arc<KoosutoCore>,
         rt: &Handle,
-        window: &mut Window,
     ) {
         let total = sources.len();
         if total == 0 {
@@ -246,6 +291,8 @@ impl PagePipeline {
         if cur > 1 {
             push_unique(cur - 2);
         }
+        // Never request more pages than the LRU can hold (prevents infinite decode -> evict loop).
+        wanted.truncate(MAX_RESIDENT_PAGES);
 
         // Touch desired pages so LRU keeps our immediate neighborhood warm.
         self.tick = self.tick.wrapping_add(1);
@@ -257,10 +304,19 @@ impl PagePipeline {
         }
 
         // Proactively evict pages far outside the sliding window when over budget.
-        self.evict_excess(cur, visible_range, cur, window);
+        self.evict_excess(cur, visible_range.clone(), cur);
+
+        // Estimate in-flight pixel budget so oversized 4K/AI-upscaled pages stop preloading
+        // before exceeding `MAX_RESIDENT_PIXELS` (prevents idle decode -> upload -> evict thrash).
+        let mut projected_pixels = self.resident_pixels;
+        for &idx in &self.in_flight {
+            projected_pixels = projected_pixels.saturating_add(self.estimated_page_pixels(idx));
+        }
+        let mut projected_count = self.resident.len() + self.in_flight.len();
 
         // Spawn bounded background decodes for missing pages in strict priority order.
         let generation = self.generation;
+        let gen_atomic = self.generation_atomic.clone();
         for idx in wanted {
             if self.resident.contains_key(&idx)
                 || self.in_flight.contains(&idx)
@@ -268,19 +324,36 @@ impl PagePipeline {
             {
                 continue;
             }
+            let is_visible_or_cur =
+                idx == cur || visible_range.as_ref().is_some_and(|r| r.contains(&idx));
+            let est_px = self.estimated_page_pixels(idx);
+            if !is_visible_or_cur
+                && projected_count >= 3
+                && (projected_count >= MAX_RESIDENT_PAGES
+                    || projected_pixels.saturating_add(est_px) > MAX_RESIDENT_PIXELS)
+            {
+                break;
+            }
             let Some(source) = sources.get(idx).cloned() else {
                 continue;
             };
             self.in_flight.insert(idx);
+            projected_count += 1;
+            projected_pixels = projected_pixels.saturating_add(est_px);
+
             let core = core.clone();
             let sem = self.sem.clone();
             let tx = self.tx.clone();
             let filter = filter.clone();
             let chapter_id = chapter_id.map(str::to_owned);
+            let gen_check = gen_atomic.clone();
             rt.spawn(async move {
                 let Ok(_permit) = sem.acquire_owned().await else {
                     return;
                 };
+                if gen_check.load(Ordering::Relaxed) != generation {
+                    return;
+                }
                 let result =
                     decode_and_process_page(&core, source, filter, entry_id, chapter_id.as_deref())
                         .await
@@ -299,7 +372,6 @@ impl PagePipeline {
         keep_idx: usize,
         protected: Option<RangeInclusive<usize>>,
         current_page: usize,
-        window: &mut Window,
     ) {
         while self.resident.len() > MAX_RESIDENT_PAGES
             || (self.resident.len() > 3 && self.resident_pixels > MAX_RESIDENT_PIXELS)
@@ -322,9 +394,7 @@ impl PagePipeline {
             };
             if let Some(removed) = self.resident.remove(&victim_idx) {
                 self.resident_pixels = self.resident_pixels.saturating_sub(removed.page.pixels);
-                for tile in removed.page.tiles {
-                    let _ = window.drop_image(tile);
-                }
+                self.pending_drops.extend(removed.page.tiles);
             }
         }
     }
@@ -404,7 +474,14 @@ async fn decode_and_process_page(
 
         let (width, height) = rgba.dimensions();
         let tiles = rgba_into_bgra_tiles(rgba);
-        let pixels = u64::from(width) * u64::from(height);
+        // Count actual uploaded tile pixels (e.g. after clamping ultra-wide spreads to <= 4096px).
+        let pixels = tiles
+            .iter()
+            .map(|t| {
+                let sz = t.size(0);
+                (sz.width.0.max(0) as u64) * (sz.height.0.max(0) as u64)
+            })
+            .sum();
 
         Ok(DecodedPage {
             tiles,
@@ -416,10 +493,23 @@ async fn decode_and_process_page(
     .context("Page decode worker panicked")?
 }
 
-/// Converts an `RgbaImage` in-place to GPUI BGRA and slices ultra-tall strips into
-/// vertical tiles of at most `MAX_TILE_HEIGHT` px so GPU max-texture limits are never exceeded.
+/// Converts an `RgbaImage` in-place to GPUI BGRA, clamps ultra-wide spreads to
+/// `MAX_TEXTURE_WIDTH`, and slices ultra-tall strips into vertical tiles of at most
+/// `MAX_TILE_HEIGHT` px so GPU max-texture limits are never exceeded.
 pub fn rgba_into_bgra_tiles(mut rgba: RgbaImage) -> Vec<Arc<RenderImage>> {
-    let (w, h) = rgba.dimensions();
+    let (mut w, mut h) = rgba.dimensions();
+    if w > MAX_TEXTURE_WIDTH {
+        let scale = MAX_TEXTURE_WIDTH as f32 / w as f32;
+        let new_h = ((h as f32) * scale).round().max(1.0) as u32;
+        rgba = imageops::resize(
+            &rgba,
+            MAX_TEXTURE_WIDTH,
+            new_h,
+            imageops::FilterType::Triangle,
+        );
+        w = MAX_TEXTURE_WIDTH;
+        h = new_h;
+    }
     for pixel in rgba.as_chunks_mut::<4>().0 {
         pixel.swap(0, 2);
     }

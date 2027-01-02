@@ -98,25 +98,34 @@ impl EngineManager {
     }
 
     pub async fn status(&self) -> EngineStatus {
-        let inner = self.inner.lock().await;
-        #[cfg(feature = "desktop-sidecar")]
-        let mut inner = inner;
-        // Reap exited child if it terminated unexpectedly
-        #[cfg(feature = "desktop-sidecar")]
-        if let Some(child) = inner.child.as_mut() {
-            if let Ok(Some(exit)) = child.try_wait() {
-                inner.child = None;
-                inner.state = "error".to_string();
-                inner.last_error = Some(format!("Suwayomi exited unexpectedly ({exit})"));
+        let (state, mode, graphql_url, server_version, last_error) = {
+            let inner = self.inner.lock().await;
+            #[cfg(feature = "desktop-sidecar")]
+            let mut inner = inner;
+            // Reap exited child if it terminated unexpectedly
+            #[cfg(feature = "desktop-sidecar")]
+            if let Some(child) = inner.child.as_mut() {
+                if let Ok(Some(exit)) = child.try_wait() {
+                    inner.child = None;
+                    inner.state = "error".to_string();
+                    inner.last_error = Some(format!("Suwayomi exited unexpectedly ({exit})"));
+                }
             }
-        }
+            (
+                inner.state.clone(),
+                inner.mode.clone(),
+                inner.connection.url.clone(),
+                inner.server_version.clone(),
+                inner.last_error.clone(),
+            )
+        };
 
         EngineStatus {
-            state: inner.state.clone(),
-            mode: inner.mode.clone(),
-            graphql_url: inner.connection.url.clone(),
-            server_version: inner.server_version.clone(),
-            last_error: inner.last_error.clone(),
+            state,
+            mode,
+            graphql_url,
+            server_version,
+            last_error,
             #[cfg(feature = "desktop-sidecar")]
             assets: bootstrap::inspect_assets(&self.paths),
         }

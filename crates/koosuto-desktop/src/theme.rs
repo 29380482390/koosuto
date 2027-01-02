@@ -48,6 +48,10 @@ pub fn apply(tokens: &ThemeTokens, settings: &AppSettings, cx: &mut App) {
         };
         theme.radius = px(radius * scale);
         theme.radius_lg = px(radius * 1.5 * scale);
+        // Stop caret blink after 10s idle so focused inputs never cause permanent 2 Hz full-window GPU redraws.
+        theme.cursor_blink =
+            gpui_component::input::CursorBlink::blinking(std::time::Duration::from_millis(500))
+                .with_idle_timeout(std::time::Duration::from_secs(10));
         let c = &mut theme.colors;
         c.background = color(&tokens.window_bg);
         if matches!(appearance(tokens), WindowBackgroundAppearance::Transparent) {

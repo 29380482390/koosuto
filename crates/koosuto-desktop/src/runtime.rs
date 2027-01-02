@@ -96,11 +96,12 @@ pub fn subscribe(
             event,
             CoreEvent::LibraryUpdated | CoreEvent::LocalLibraryChanged
         ) {
+            let local_changed = matches!(event, CoreEvent::LocalLibraryChanged);
             let db = core.db.clone();
             if let Ok(Ok(stats)) = rt.spawn_blocking(move || db.stats()).await {
                 if this
                     .update(cx, |model, cx| {
-                        model.on_library_updated(stats, cx);
+                        model.on_library_updated(stats, local_changed, cx);
                     })
                     .is_err()
                 {
@@ -139,7 +140,10 @@ pub fn subscribe(
             let tokens = themes.borrow_and_update().clone();
             if this
                 .update_in(cx, |model, window, cx| {
-                    window.set_background_appearance(theme::appearance(&tokens));
+                    // Keep fullscreen Reader swapchain opaque even when Linux window transparency is enabled.
+                    if !model.has_active_reader() {
+                        window.set_background_appearance(theme::appearance(&tokens));
+                    }
                     theme::apply(&tokens, &model.settings, cx);
                     cx.notify();
                 })

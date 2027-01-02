@@ -1,8 +1,8 @@
 use super::{
     page_pipeline::DecodedPage,
     state::{
-        build_spreads, format_chapter_label, parse_hex_rgb, spread_index_for_page,
-        visible_strip_range, PageDims, ReaderMode, ZoomMode,
+        format_chapter_label, parse_hex_rgb, spread_index_for_page, visible_strip_range, PageDims,
+        ReaderMode, ZoomMode,
     },
     MangaReaderView,
 };
@@ -191,6 +191,7 @@ fn render_long_strip(
     // Keep prioritized decode window & sliding-window LRU locked to visible pages.
     view.schedule_page_window(visible.clone(), window);
 
+    let scale = window.scale_factor().max(1.0);
     let mut children: Vec<AnyElement> = Vec::with_capacity(8);
     if let Some(range) = visible {
         let range_start = *range.start();
@@ -199,13 +200,13 @@ fn render_long_strip(
             let Some(slot) = view.strip_slots.get(idx).copied() else {
                 continue;
             };
-            let top = slot.top - scroll_y;
-            let left = ((vw - slot.width) * 0.5 + pan_x).round();
+            let top = ((slot.top - scroll_y) * scale).round() / scale;
+            let left = (((vw - slot.width) * 0.5 + pan_x) * scale).round() / scale;
             let el = render_strip_slot(view, idx, slot.width, slot.height, cx);
             children.push(
                 div()
                     .absolute()
-                    .top(px(top.round()))
+                    .top(px(top))
                     .left(px(left))
                     .w(px(slot.width))
                     .h(px(slot.height))
@@ -216,12 +217,12 @@ fn render_long_strip(
     }
 
     // Inline end-of-chapter card once the bottom of the chapter scrolls into reach.
-    let end_top = total_pages_h + 24.0 - scroll_y;
+    let end_top = ((total_pages_h + 24.0 - scroll_y) * scale).round() / scale;
     if end_top < vh + 120.0 {
         children.push(
             div()
                 .absolute()
-                .top(px(end_top.round()))
+                .top(px(end_top))
                 .left_0()
                 .w_full()
                 .flex()
@@ -273,17 +274,15 @@ fn render_paged(
     window: &mut Window,
     cx: &mut Context<MangaReaderView>,
 ) -> AnyElement {
-    let spreads = build_spreads(
-        view.pages.len(),
-        view.mode,
-        view.cover_offset,
-        view.pipeline.known_dims(),
-    );
-    let spread_idx = spread_index_for_page(&spreads, view.current_page);
-    let group = spreads
-        .get(spread_idx)
-        .cloned()
-        .unwrap_or_else(|| vec![view.current_page]);
+    let cur_page = view.current_page;
+    let group = {
+        let spreads = view.cached_spreads();
+        let spread_idx = spread_index_for_page(spreads, cur_page);
+        spreads
+            .get(spread_idx)
+            .cloned()
+            .unwrap_or_else(|| vec![cur_page])
+    };
 
     let vis_min = *group.iter().min().unwrap_or(&view.current_page);
     let vis_max = *group.iter().max().unwrap_or(&view.current_page);

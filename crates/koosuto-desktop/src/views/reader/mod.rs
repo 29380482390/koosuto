@@ -55,6 +55,8 @@ struct DragState {
     moved: bool,
 }
 
+type WindowScheduleKey = (usize, Option<(usize, usize)>, u64);
+
 pub struct MangaReaderView {
     core: Arc<KoosutoCore>,
     rt: Handle,
@@ -80,6 +82,11 @@ pub struct MangaReaderView {
     last_strip_width_pct: u8,
     last_page_gap_px: u8,
     last_strip_zoom: f32,
+    last_window_key: Option<WindowScheduleKey>,
+    chapter_load_seq_atomic: Arc<std::sync::atomic::AtomicU64>,
+    cached_spreads: Vec<Vec<usize>>,
+    cached_spreads_key: Option<(usize, ReaderMode, bool, u64)>,
+    dims_rev: u64,
 
     // Reading mode, zoom & pan
     pub(super) mode: ReaderMode,
@@ -131,7 +138,9 @@ pub struct MangaReaderView {
     pub(super) finish_rating: i32,
     pub(super) finish_rating_saved: bool,
     last_history_flush: Instant,
+    last_remote_progress_flush: Instant,
     history_dirty: bool,
+    remote_progress_dirty: bool,
     last_recorded_page: Option<(String, usize)>,
     last_activity: Instant,
     active_seconds: i64,
@@ -249,6 +258,11 @@ impl MangaReaderView {
             last_strip_width_pct: 0,
             last_page_gap_px: u8::MAX,
             last_strip_zoom: 0.0,
+            last_window_key: None,
+            chapter_load_seq_atomic: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            cached_spreads: Vec::new(),
+            cached_spreads_key: None,
+            dims_rev: 0,
             mode,
             zoom_mode,
             strip_width_pct,
@@ -288,7 +302,9 @@ impl MangaReaderView {
             finish_rating,
             finish_rating_saved: false,
             last_history_flush: Instant::now(),
+            last_remote_progress_flush: Instant::now(),
             history_dirty: false,
+            remote_progress_dirty: false,
             last_recorded_page: None,
             last_activity: Instant::now(),
             active_seconds: 0,
@@ -408,6 +424,8 @@ impl MangaReaderView {
 
         self.chapter_load_seq = self.chapter_load_seq.wrapping_add(1);
         let seq = self.chapter_load_seq;
+        self.chapter_load_seq_atomic
+            .store(seq, std::sync::atomic::Ordering::Relaxed);
         self.loading = true;
         self.load_error = None;
         self.pages.clear();
@@ -418,6 +436,11 @@ impl MangaReaderView {
         self.pan_y = 0.0;
         self.show_paged_end_card = false;
         self.smooth_scroll_vel = 0.0;
+        self.history_dirty = false;
+        self.remote_progress_dirty = false;
+        self.last_window_key = None;
+        self.cached_spreads.clear();
+        self.cached_spreads_key = None;
         self.pipeline.reset_chapter(0, window);
         cx.notify();
 
@@ -430,7 +453,8 @@ impl MangaReaderView {
         let ch_last_page = chapter.last_page_read.max(0) as usize;
 
         // Next chapters to warm into `./data/cache/` disk cache (never decoded to GPU).
-        let preload_chapters = self.settings.auto_preload_next_chapters.max(1) as usize;
+        // Respect explicit 0 setting so Tailscale links aren't burdened when disabled.
+        let preload_chapters = self.settings.auto_preload_next_chapters as usize;
         let mut next_ch_ids = Vec::new();
         for offset in 1..=preload_chapters {
             if let Some(idx) = self.session.chapter_index.checked_sub(offset) {
@@ -441,6 +465,7 @@ impl MangaReaderView {
         }
         let warm_provider = self.session.provider_type.clone();
         let is_bench = self.reader_bench.is_some();
+        let seq_atomic = self.chapter_load_seq_atomic.clone();
 
         let task = self.rt.spawn(async move {
             let pages = core
@@ -465,17 +490,25 @@ impl MangaReaderView {
                 ch_last_page
             };
 
-            // Pre-warm next chapters into disk cache in background.
-            if !is_bench && warm_provider != "local" {
+            // Pre-warm next chapters into disk cache in background after giving the current
+            // chapter's first pages priority over Tailscale bandwidth; cancel on chapter switch.
+            if !is_bench && !next_ch_ids.is_empty() && warm_provider != "local" {
                 let warm_core = core.clone();
                 tokio::spawn(async move {
+                    tokio::time::sleep(Duration::from_secs(2)).await;
                     for (offset, next_id) in next_ch_ids {
+                        if seq_atomic.load(std::sync::atomic::Ordering::Relaxed) != seq {
+                            return;
+                        }
                         if let Ok(next_pages) = warm_core
                             .fetch_chapter_pages(warm_provider.clone(), next_id, entry_id)
                             .await
                         {
                             let limit = if offset == 1 { 4 } else { 2 };
                             for src in next_pages.into_iter().take(limit) {
+                                if seq_atomic.load(std::sync::atomic::Ordering::Relaxed) != seq {
+                                    return;
+                                }
                                 let _ = warm_core.media.resolve_path(&src).await;
                             }
                         }
@@ -569,11 +602,20 @@ impl MangaReaderView {
         };
 
         let old_slot_height = self.strip_slots.get(ev.page_idx).map(|s| s.height);
-        let (changed, dims_change) =
-            self.pipeline
-                .apply_event(ev, visible, self.current_page, window);
+        let (changed, dims_change) = self.pipeline.apply_event(ev, visible, self.current_page);
+
+        // Drain deferred GPU evictions immediately when not actively scrolling (or gently cap backlog).
+        let is_scrolling = self.smooth_scroll_vel.abs() > 15.0
+            || self.auto_scroll_active
+            || self.reader_bench.is_some();
+        if !is_scrolling {
+            self.pipeline.flush_pending_drops(window, usize::MAX);
+        } else if self.pipeline.pending_drop_count() > 12 {
+            self.pipeline.flush_pending_drops(window, 1);
+        }
 
         if let Some((idx, _prev_dims, _new_dims)) = dims_change {
+            self.dims_rev = self.dims_rev.wrapping_add(1);
             // Force strip layout recomputation and keep current reading viewport pixel-locked.
             self.last_strip_layout_w = 0.0;
             self.refresh_strip_layout(vw);
@@ -600,6 +642,25 @@ impl MangaReaderView {
         changed
     }
 
+    pub(super) fn cached_spreads(&mut self) -> &[Vec<usize>] {
+        let key = (
+            self.pages.len(),
+            self.mode,
+            self.cover_offset,
+            self.dims_rev,
+        );
+        if self.cached_spreads_key != Some(key) {
+            self.cached_spreads = state::build_spreads(
+                self.pages.len(),
+                self.mode,
+                self.cover_offset,
+                self.pipeline.known_dims(),
+            );
+            self.cached_spreads_key = Some(key);
+        }
+        &self.cached_spreads
+    }
+
     pub(super) fn schedule_page_window(
         &mut self,
         visible_range: Option<RangeInclusive<usize>>,
@@ -608,6 +669,20 @@ impl MangaReaderView {
         if self.pages.is_empty() {
             return;
         }
+        let bounds = visible_range.as_ref().map(|r| (*r.start(), *r.end()));
+        let key = (self.current_page, bounds, self.pipeline.generation());
+        if self.last_window_key == Some(key) {
+            if self.smooth_scroll_vel.abs() <= 15.0
+                && !self.auto_scroll_active
+                && self.reader_bench.is_none()
+                && self.pipeline.pending_drop_count() > 0
+            {
+                self.pipeline.flush_pending_drops(window, usize::MAX);
+            }
+            return;
+        }
+        self.last_window_key = Some(key);
+
         let filter = self.current_filter_config();
         let entry_id = self.session.entry.as_ref().map(|e| e.id);
         let chapter_id = self.session.current_chapter().map(|c| c.id.as_str());
@@ -622,12 +697,20 @@ impl MangaReaderView {
             chapter_id,
             &self.core,
             &self.rt,
-            window,
         );
+        let is_scrolling = self.smooth_scroll_vel.abs() > 15.0
+            || self.auto_scroll_active
+            || self.reader_bench.is_some();
+        if !is_scrolling {
+            self.pipeline.flush_pending_drops(window, usize::MAX);
+        } else if self.pipeline.pending_drop_count() > 12 {
+            self.pipeline.flush_pending_drops(window, 1);
+        }
     }
 
     pub(super) fn retry_page(&mut self, idx: usize, window: &mut Window, cx: &mut Context<Self>) {
         self.pipeline.retry_page(idx);
+        self.last_window_key = None;
         self.schedule_page_window(Some(idx..=idx), window);
         cx.notify();
     }
@@ -961,7 +1044,7 @@ impl MangaReaderView {
         if chapter_index >= self.session.chapters.len() {
             return;
         }
-        self.flush_history_progress(false);
+        self.flush_history_progress(false, true);
         self.auto_scroll_active = false;
         self.session.chapter_index = chapter_index;
         self.session.initial_page = initial_page;
@@ -989,12 +1072,15 @@ impl MangaReaderView {
     fn needs_animation_frame(&self) -> bool {
         self.reader_bench.is_some()
             || (self.auto_scroll_active && self.mode.is_long_strip())
-            || self.smooth_scroll_vel.abs() > 1.0
+            || self.smooth_scroll_vel.abs() > 15.0
     }
 
     fn kick_animation_frame(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.anim_frame_pending || !self.needs_animation_frame() {
             return;
+        }
+        if self.last_anim_tick.is_none() {
+            self.last_anim_tick = Some(Instant::now());
         }
         self.anim_frame_pending = true;
         let entity = cx.entity().downgrade();
@@ -1065,13 +1151,19 @@ impl MangaReaderView {
                     self.auto_scroll_active = false;
                 }
             }
-            if self.smooth_scroll_vel.abs() > 1.0 {
+            if self.smooth_scroll_vel.abs() > 15.0 {
                 let next =
                     (self.strip_scroll_y + self.smooth_scroll_vel * dt).clamp(0.0, max_scroll);
                 self.strip_scroll_y = next;
-                self.smooth_scroll_vel *= (-14.0 * dt).exp();
-                if self.smooth_scroll_vel.abs() <= 1.0 {
+                if (next <= 0.0 && self.smooth_scroll_vel < 0.0)
+                    || (next >= max_scroll && self.smooth_scroll_vel > 0.0)
+                {
                     self.smooth_scroll_vel = 0.0;
+                } else {
+                    self.smooth_scroll_vel *= (-14.0 * dt).exp();
+                    if self.smooth_scroll_vel.abs() <= 15.0 {
+                        self.smooth_scroll_vel = 0.0;
+                    }
                 }
                 moved = true;
             }
@@ -1087,6 +1179,8 @@ impl MangaReaderView {
             self.kick_animation_frame(window, cx);
         } else {
             self.last_anim_tick = None;
+            // Scroll just settled — safely reclaim any deferred GPU evictions while idle.
+            self.pipeline.flush_pending_drops(window, usize::MAX);
         }
     }
 
@@ -1512,16 +1606,17 @@ impl MangaReaderView {
         }
 
         self.history_dirty = true;
+        self.remote_progress_dirty = true;
         let is_last = !self.pages.is_empty() && self.current_page + 1 >= self.pages.len();
         if is_last || self.last_history_flush.elapsed() >= Duration::from_secs(2) {
-            self.flush_history_progress(is_last);
+            self.flush_history_progress(is_last, is_last);
         }
 
         self.maybe_trigger_auto_sync(window, cx);
         self.update_discord_rpc();
     }
 
-    fn flush_history_progress(&mut self, force_completed: bool) {
+    fn flush_history_progress(&mut self, force_completed: bool, force_remote: bool) {
         if self.reader_bench.is_some() || self.settings.incognito_mode || self.pages.is_empty() {
             return;
         }
@@ -1531,18 +1626,6 @@ impl MangaReaderView {
         let Some(chapter) = self.session.current_chapter().cloned() else {
             return;
         };
-        if !self.history_dirty && !force_completed {
-            return;
-        }
-        if self.last_recorded_page.as_ref().is_some_and(|(cid, pg)| {
-            cid == &chapter.id && *pg == self.current_page && !force_completed
-        }) {
-            return;
-        }
-
-        self.history_dirty = false;
-        self.last_history_flush = Instant::now();
-        self.last_recorded_page = Some((chapter.id.clone(), self.current_page));
 
         let total_pages = self.pages.len() as i32;
         let page_index = self.current_page as i32;
@@ -1553,6 +1636,29 @@ impl MangaReaderView {
                 self.pages.len(),
                 self.settings.sync_trigger_percent,
             );
+        let needs_local = (self.history_dirty || force_completed)
+            && !self.last_recorded_page.as_ref().is_some_and(|(cid, pg)| {
+                cid == &chapter.id && *pg == self.current_page && !force_completed
+            });
+        // Debounce remote Suwayomi `updateChapter` GraphQL mutations to once every 12s while
+        // actively reading, flushing immediately on completion, chapter switch, or close —
+        // but never writing if no page change occurred since the last remote sync.
+        let sync_remote = force_completed
+            || (self.remote_progress_dirty
+                && (completed
+                    || force_remote
+                    || self.last_remote_progress_flush.elapsed() >= Duration::from_secs(12)));
+        if !needs_local && !sync_remote {
+            return;
+        }
+
+        self.history_dirty = false;
+        self.last_history_flush = Instant::now();
+        self.last_recorded_page = Some((chapter.id.clone(), self.current_page));
+        if sync_remote {
+            self.remote_progress_dirty = false;
+            self.last_remote_progress_flush = Instant::now();
+        }
         let last_page_url = match self.pages.get(self.current_page) {
             Some(MediaSource::Remote { url, .. }) => Some(url.clone()),
             _ => None,
@@ -1562,7 +1668,7 @@ impl MangaReaderView {
 
         self.rt.spawn(async move {
             let _ = core
-                .record_chapter_read_progress(
+                .record_chapter_read_progress_with_remote(
                     entry_id,
                     source_id,
                     chapter.id,
@@ -1573,6 +1679,7 @@ impl MangaReaderView {
                     total_pages,
                     completed,
                     last_page_url,
+                    sync_remote,
                 )
                 .await;
         });
@@ -1728,9 +1835,11 @@ impl MangaReaderView {
     pub fn close_reader(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.auto_scroll_active = false;
         self.smooth_scroll_vel = 0.0;
-        self.flush_history_progress(false);
+        self.flush_history_progress(false, true);
         self.flush_heartbeat();
         self.discord.clear();
+        self.chapter_load_seq_atomic
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         self.pipeline.evict_all(window);
         cx.emit(ReaderAction::Close);
     }

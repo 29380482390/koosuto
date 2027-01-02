@@ -72,30 +72,42 @@ pub fn auto_trim(image: &RgbaImage) -> [f32; 4] {
     ]
 }
 
-/// Four-neighbour unsharp mask. Clamp to the local range to avoid halos on line art.
+/// Four-neighbour unsharp mask clamped to the local range to avoid halos on line art.
+/// Uses flat row slices + fixed-point integer math (zero bounds checks or float casts per pixel).
 pub fn crisp(image: &RgbaImage, strength: f32) -> RgbaImage {
     let strength = strength.clamp(0., 1.);
+    let (w, h) = image.dimensions();
     let mut out = image.clone();
-    for y in 1..image.height().saturating_sub(1) {
-        for x in 1..image.width().saturating_sub(1) {
-            let around = [
-                image[(x - 1, y)],
-                image[(x + 1, y)],
-                image[(x, y - 1)],
-                image[(x, y + 1)],
-            ];
+    if w < 3 || h < 3 || strength <= 0.001 {
+        return out;
+    }
+    let scale_fp = (strength * 256.0).round() as i32;
+    let src = image.as_raw();
+    let dst = out.as_mut();
+    let stride = (w as usize) * 4;
+
+    for y in 1..(h as usize - 1) {
+        let prev_row = &src[(y - 1) * stride..y * stride];
+        let curr_row = &src[y * stride..(y + 1) * stride];
+        let next_row = &src[(y + 1) * stride..(y + 2) * stride];
+        let out_row = &mut dst[y * stride..(y + 1) * stride];
+
+        for x in 1..(w as usize - 1) {
+            let base = x * 4;
+            let left = base - 4;
+            let right = base + 4;
             for c in 0..3 {
-                let center = image[(x, y)][c] as f32;
-                let (min, max, sum) =
-                    around
-                        .iter()
-                        .fold((center, center, 0.), |(lo, hi, sum), p| {
-                            let v = p[c] as f32;
-                            (lo.min(v), hi.max(v), sum + v)
-                        });
-                out[(x, y)][c] = (center + strength * (center - sum * 0.25))
-                    .clamp(min, max)
-                    .round() as u8;
+                let center = curr_row[base + c] as i32;
+                let l = curr_row[left + c] as i32;
+                let r = curr_row[right + c] as i32;
+                let u = prev_row[base + c] as i32;
+                let d = next_row[base + c] as i32;
+                let lo = center.min(l).min(r).min(u).min(d);
+                let hi = center.max(l).max(r).max(u).max(d);
+                // delta = center - (l + r + u + d) / 4  =>  (4 * center - sum) * scale_fp / 1024
+                let diff4 = (center << 2) - (l + r + u + d);
+                let sharpened = center + ((diff4 * scale_fp + 512) >> 10);
+                out_row[base + c] = sharpened.clamp(lo, hi) as u8;
             }
         }
     }

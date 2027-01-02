@@ -6,15 +6,16 @@ use crate::flaresolverr::{
 };
 use anyhow::{bail, Context, Result};
 use reqwest::header::{HeaderMap, ACCEPT, ACCEPT_LANGUAGE, COOKIE, USER_AGENT};
-use rusqlite::{params, OptionalExtension};
+use rusqlite::params;
 use serde::Serialize;
 use std::collections::hash_map::DefaultHasher;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
+use tokio::sync::watch;
 use url::Url;
 
 #[derive(Debug, Clone, Serialize)]
@@ -56,6 +57,26 @@ pub struct CacheManager {
     engine: Option<EngineManager>,
     /// Throttles SQLite `last_accessed_at` writes on hot cache hits (avoids write-lock contention when 30+ thumbnails load in parallel)
     access_touch_throttle: Arc<Mutex<HashMap<String, Instant>>>,
+    /// Coalesces duplicate concurrent fetches for the same remote URL (prevents redundant Tailscale transfers).
+    inflight: Arc<Mutex<HashMap<String, watch::Sender<bool>>>>,
+}
+
+struct InflightGuard {
+    map: Arc<Mutex<HashMap<String, watch::Sender<bool>>>>,
+    key: String,
+    tx: watch::Sender<bool>,
+}
+
+impl Drop for InflightGuard {
+    fn drop(&mut self) {
+        let mut map = self
+            .map
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        map.remove(&self.key);
+        drop(map);
+        let _ = self.tx.send(true);
+    }
 }
 
 impl CacheManager {
@@ -71,13 +92,18 @@ impl CacheManager {
             downloads_dir,
             db,
             http: reqwest::Client::builder()
-                .timeout(std::time::Duration::from_secs(30))
+                .connect_timeout(Duration::from_secs(8))
+                .timeout(Duration::from_secs(30))
+                .tcp_keepalive(Some(Duration::from_secs(30)))
+                .pool_idle_timeout(Some(Duration::from_secs(45)))
+                .pool_max_idle_per_host(12)
                 .user_agent(BROWSER_USER_AGENT)
                 .build()
                 .expect("Failed to create cache HTTP client"),
             flaresolverr,
             engine,
             access_touch_throttle: Arc::new(Mutex::new(HashMap::new())),
+            inflight: Arc::new(Mutex::new(HashMap::new())),
         }
     }
 
@@ -110,7 +136,51 @@ impl CacheManager {
         )
     }
 
-    /// Disk-only lookup matching `remote_path`'s cache key without performing network I/O.
+    fn local_thumb_key(path: &Path, width: u32) -> Option<(u32, String)> {
+        let meta = path.metadata().ok()?;
+        if !meta.is_file() {
+            return None;
+        }
+        let mtime = meta
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let key = hash_key(&format!(
+            "local\0{}\0{}\0{}",
+            path.to_string_lossy(),
+            meta.len(),
+            mtime
+        ));
+        Some((width.clamp(120, 512), key))
+    }
+
+    pub(crate) fn cached_local_thumb_path(&self, path: &Path, width: u32) -> Option<PathBuf> {
+        let (clamped, key) = Self::local_thumb_key(path, width)?;
+        let (_, thumb) = self.thumb_path(&key, clamped);
+        nonempty(&thumb).then_some(thumb)
+    }
+
+    pub(crate) fn local_thumb_path(&self, path: &Path, width: u32) -> Result<PathBuf> {
+        let Some((clamped, key)) = Self::local_thumb_key(path, width) else {
+            bail!("Local cover not found: {}", path.display());
+        };
+        let (_, thumb) = self.thumb_path(&key, clamped);
+        if nonempty(&thumb) {
+            return Ok(thumb);
+        }
+        let bytes = fs::read(path)
+            .with_context(|| format!("Failed to read local cover: {}", path.display()))?;
+        downscale_thumbnail_bytes(&bytes, sniff_image_mime(&bytes), clamped, &thumb);
+        Ok(if nonempty(&thumb) {
+            thumb
+        } else {
+            path.to_path_buf()
+        })
+    }
+
+    /// Disk-only lookup matching `remote_path`'s cache key without performing network I/O or DB writes.
     pub(crate) async fn cached_remote_path(
         &self,
         url: &str,
@@ -132,12 +202,27 @@ impl CacheManager {
             Some((_, scope)) => hash_key(&format!("{scope}\0{url}")),
             None => hash_key(url),
         };
-        if let Some((_, path)) = thumb_width.map(|w| self.thumb_path(&key, w)) {
-            if nonempty(&path) {
-                return Some(path);
+        if let Some(req_w) = thumb_width {
+            let (clamped_req, exact) = self.thumb_path(&key, req_w);
+            if nonempty(&exact) {
+                return Some(exact);
             }
+            // Reuse a larger already-cached <= 512px thumbnail (never downgrade a larger
+            // layout to a blurry smaller thumb, and never fall back to legacy >512px or raw .bin).
+            for alt_w in [320u32, 340] {
+                if alt_w <= clamped_req {
+                    continue;
+                }
+                let (_, alt_path) = self.thumb_path(&key, alt_w);
+                if nonempty(&alt_path) {
+                    return Some(alt_path);
+                }
+            }
+            // Do NOT fall through to the raw un-downscaled .bin original for thumbnails;
+            // let `remote_path` generate a bounded static thumbnail from the cached .bin.
+            return None;
         }
-        self.cached_page(&key)
+        self.cached_page_readonly(&key)
     }
 
     /// Resolve both the original and its thumbnail under the same authenticated scope.
@@ -173,8 +258,61 @@ impl CacheManager {
                 return Ok(path.clone());
             }
         }
-        let original = if let Some(hit) = self.cached_page(&key) {
-            hit
+
+        // Coalesce concurrent requests for the exact same remote key so slow Tailscale links
+        // never transfer the same cover or page twice. Subscribes while holding the mutex and
+        // uses a Drop guard so cancellation/panics can never leak or deadlock waiters.
+        // If a leader is cancelled mid-flight, waiting followers re-elect a single new leader
+        // (bounded to 1 follower wait so persistent HTTP errors never loop).
+        let inflight_key = match &thumb {
+            Some((w, _)) => format!("{key}:t{w}"),
+            None => key.clone(),
+        };
+        let mut _leader_guard: Option<InflightGuard> = None;
+        for attempt in 0..2 {
+            let mut follower_rx: Option<watch::Receiver<bool>> = None;
+            {
+                let mut map = self
+                    .inflight
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                if let Some(existing) = map.get(&inflight_key) {
+                    if attempt == 0 {
+                        follower_rx = Some(existing.subscribe());
+                    }
+                } else {
+                    let (tx, _rx) = watch::channel(false);
+                    map.insert(inflight_key.clone(), tx.clone());
+                    _leader_guard = Some(InflightGuard {
+                        map: self.inflight.clone(),
+                        key: inflight_key.clone(),
+                        tx,
+                    });
+                }
+            }
+            let Some(mut rx) = follower_rx else {
+                break;
+            };
+            let _ = rx.wait_for(|&done| done).await;
+            if let Some((_, path)) = &thumb {
+                if nonempty(path) {
+                    return Ok(path.clone());
+                }
+            }
+            if thumb.is_none() {
+                if let Some(hit) = self.cached_page(&key) {
+                    return Ok(hit);
+                }
+            }
+        }
+
+        if let Some((_, path)) = &thumb {
+            if nonempty(path) {
+                return Ok(path.clone());
+            }
+        }
+        let (original, fetched_bytes) = if let Some(hit) = self.cached_page(&key) {
+            (hit, None)
         } else {
             let bytes = if let Some((connection, _)) = protected {
                 let resp = connection.media(&parsed).await?.error_for_status()?;
@@ -188,17 +326,26 @@ impl CacheManager {
             } else {
                 self.fetch_remote_page(url, &parsed).await?
             };
-            self.store_page(&key, library_entry_id, chapter_id, &bytes)?
+            let saved = self.store_page(&key, library_entry_id, chapter_id, &bytes)?;
+            (saved, Some(bytes))
         };
         let Some((width, path)) = thumb else {
             return Ok(original);
         };
         tokio::task::spawn_blocking(move || {
-            let bytes = fs::read(&original)?;
+            let bytes = match fetched_bytes {
+                Some(b) => b,
+                None => fs::read(&original)?,
+            };
             downscale_thumbnail_bytes(&bytes, sniff_image_mime(&bytes), width, &path);
             Ok(if nonempty(&path) { path } else { original })
         })
         .await?
+    }
+
+    fn cached_page_readonly(&self, key: &str) -> Option<PathBuf> {
+        let path = self.cache_dir.join(&key[..2]).join(format!("{key}.bin"));
+        nonempty(&path).then_some(path)
     }
 
     fn cached_page(&self, key: &str) -> Option<PathBuf> {
@@ -404,10 +551,20 @@ impl CacheManager {
         if !self.downloads_dir.exists() {
             return Ok(items);
         }
+        let pinned_keys: HashSet<String> = self
+            .db
+            .with_conn(|conn| {
+                let mut stmt = conn.prepare(
+                    "SELECT cache_key FROM cache_entries WHERE cache_key LIKE 'dl:%' AND pinned != 0",
+                )?;
+                let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
+                Ok(rows.filter_map(Result::ok).collect())
+            })
+            .unwrap_or_default();
         collect_cbz_recursive(
             &self.downloads_dir,
             &self.downloads_dir,
-            &self.db,
+            &pinned_keys,
             &mut items,
         )?;
         items.sort_by(|a, b| {
@@ -595,14 +752,14 @@ impl CacheManager {
 fn collect_cbz_recursive(
     root: &Path,
     dir: &Path,
-    db: &Database,
+    pinned_keys: &HashSet<String>,
     out: &mut Vec<DownloadedCbzItem>,
 ) -> Result<()> {
     for entry in fs::read_dir(dir)? {
         let entry = entry?;
         let p = entry.path();
         if p.is_dir() {
-            collect_cbz_recursive(root, &p, db, out)?;
+            collect_cbz_recursive(root, &p, pinned_keys, out)?;
         } else if p
             .extension()
             .and_then(|e| e.to_str())
@@ -624,18 +781,7 @@ fn collect_cbz_recursive(
                 .to_string();
             let abs_str = p.to_string_lossy().to_string();
             let key = format!("dl:{}", hash_key(&abs_str));
-            let pinned = db
-                .with_conn(|conn| {
-                    let v: Option<i32> = conn
-                        .query_row(
-                            "SELECT pinned FROM cache_entries WHERE cache_key = ?1",
-                            params![key],
-                            |r| r.get(0),
-                        )
-                        .optional()?;
-                    Ok(v.unwrap_or(0) != 0)
-                })
-                .unwrap_or(false);
+            let pinned = pinned_keys.contains(&key);
 
             out.push(DownloadedCbzItem {
                 path: abs_str,
@@ -687,10 +833,21 @@ fn downscale_thumbnail_bytes(
     let Ok(reader) = ImageReader::new(Cursor::new(orig_bytes)).with_guessed_format() else {
         return (orig_bytes.to_vec(), orig_mime);
     };
-    let max_height = max_width.saturating_mul(2);
-    if let Ok((w, h)) = reader.into_dimensions() {
-        if w <= max_width && h <= max_height {
-            return (orig_bytes.to_vec(), orig_mime);
+    // Keep both dimensions <= 512px so GPUI's wgpu_atlas packs covers into shared 1024x1024
+    // sprite atlases (6-9x fewer Vulkan draw calls & much lower VRAM than dedicated textures).
+    let clamped_w = max_width.min(512);
+    let max_height = clamped_w.saturating_mul(3).div_ceil(2).min(512);
+    // Always re-encode GIF/WebP covers into static single-frame JPEGs so animated covers never
+    // explode VRAM with dozens of decoded frames or trigger 240Hz idle animation redraws.
+    let maybe_animated = matches!(orig_mime, "image/gif" | "image/webp");
+    if !maybe_animated {
+        if let Ok((w, h)) = reader.into_dimensions() {
+            if w <= clamped_w && h <= max_height {
+                // Persist directly to out_path so `cached_remote_path` gets a direct thumb hit
+                // without falling back to un-downscaled originals.
+                let _ = atomic_write(out_path, orig_bytes);
+                return (orig_bytes.to_vec(), orig_mime);
+            }
         }
     }
 
@@ -700,7 +857,7 @@ fn downscale_thumbnail_bytes(
     let Ok(img) = reader.decode() else {
         return (orig_bytes.to_vec(), orig_mime);
     };
-    let resized = img.resize(max_width, max_height, FilterType::Triangle);
+    let resized = img.resize(clamped_w, max_height, FilterType::Triangle);
     let rgb = resized.to_rgb8();
 
     let mut out = Vec::with_capacity(24 * 1024);
@@ -1004,9 +1161,10 @@ mod tests {
             .expect("guess format")
             .into_dimensions()
             .expect("read dimensions");
-        assert_eq!(dims, (360, 540));
+        // Capped at <= 512px height so GPUI wgpu_atlas packs covers into shared 1024x1024 atlases.
+        assert_eq!(dims, (341, 512));
 
-        // Already-small covers are returned untouched without re-encoding
+        // Already-small covers are persisted untouched without re-encoding so thumb cache hits work
         let small = ImageBuffer::from_pixel(230, 326, Rgb([40u8, 50u8, 60u8]));
         let mut small_png = Vec::new();
         small
@@ -1017,8 +1175,169 @@ mod tests {
             downscale_thumbnail_bytes(&small_png, "image/png", 360, &out_small);
         assert_eq!(same_mime, "image/png");
         assert_eq!(same_bytes, small_png);
-        assert!(!out_small.exists());
+        assert!(out_small.is_file());
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn inflight_coalesces_concurrent_requests_and_recovers_on_cancel() {
+        use image::{ImageBuffer, ImageFormat, Rgb};
+        use std::io::Cursor;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::net::TcpListener;
+
+        let img = ImageBuffer::from_pixel(300, 420, Rgb([90u8, 120u8, 150u8]));
+        let mut png_bytes = Vec::new();
+        img.write_to(&mut Cursor::new(&mut png_bytes), ImageFormat::Png)
+            .expect("encode png");
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_srv = hits.clone();
+        let body = png_bytes.clone();
+        tokio::spawn(async move {
+            for _ in 0..4 {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let hits_srv = hits_srv.clone();
+                let body = body.clone();
+                tokio::spawn(async move {
+                    let _ = read_request(&mut stream).await;
+                    hits_srv.fetch_add(1, Ordering::SeqCst);
+                    tokio::time::sleep(Duration::from_millis(80)).await;
+                    write_response(
+                        &mut stream,
+                        "200 OK",
+                        &[("Content-Type", "image/png")],
+                        &body,
+                    )
+                    .await;
+                });
+            }
+        });
+
+        let dir = tempfile::tempdir().unwrap();
+        let db = Database::open(&dir.path().join("app.db")).unwrap();
+        let flare =
+            FlareSolverrClient::new(FlareSolverrConfig::from_settings(&AppSettings::default()));
+        let cache = CacheManager::new(
+            dir.path().join("cache"),
+            dir.path().join("downloads"),
+            db,
+            flare,
+            None,
+        );
+        let url = format!("http://127.0.0.1:{}/coalesce.png", addr.port());
+
+        let (r1, r2, r3) = tokio::join!(
+            cache.remote_path(&url, None, None, Some(320)),
+            cache.remote_path(&url, None, None, Some(320)),
+            cache.remote_path(&url, None, None, Some(320)),
+        );
+        assert_eq!(r1.unwrap(), r2.unwrap());
+        assert!(r3.is_ok());
+        assert_eq!(
+            hits.load(Ordering::SeqCst),
+            1,
+            "should coalesce 3 concurrent requests into 1"
+        );
+
+        // Cancel a leader task mid-flight and ensure a subsequent request still completes (no leak/deadlock).
+        let url2 = format!("http://127.0.0.1:{}/cancel.png", addr.port());
+        let c1 = cache.clone();
+        let u1 = url2.clone();
+        let handle = tokio::spawn(async move { c1.remote_path(&u1, None, None, Some(320)).await });
+        tokio::time::sleep(Duration::from_millis(15)).await;
+        handle.abort();
+        let _ = handle.await;
+
+        let res = tokio::time::timeout(
+            Duration::from_secs(3),
+            cache.remote_path(&url2, None, None, Some(320)),
+        )
+        .await
+        .expect("must not deadlock after leader cancel")
+        .expect("fetch after cancel must succeed");
+        assert!(res.is_file());
+    }
+
+    #[test]
+    fn flattens_animated_gif_cover_to_static_jpeg_thumbnail() {
+        use image::codecs::gif::GifEncoder;
+        use image::{Delay, Frame, ImageBuffer, ImageFormat, ImageReader, Rgba};
+        use std::io::Cursor;
+
+        let mut gif_bytes = Vec::new();
+        {
+            let mut enc = GifEncoder::new(&mut gif_bytes);
+            let f1 = Frame::from_parts(
+                ImageBuffer::from_pixel(200, 300, Rgba([220u8, 60, 40, 255])),
+                0,
+                0,
+                Delay::from_numer_denom_ms(100, 1),
+            );
+            let f2 = Frame::from_parts(
+                ImageBuffer::from_pixel(200, 300, Rgba([40u8, 60, 220, 255])),
+                0,
+                0,
+                Delay::from_numer_denom_ms(100, 1),
+            );
+            enc.encode_frames([f1, f2]).expect("encode animated gif");
+        }
+        assert_eq!(sniff_image_mime(&gif_bytes), "image/gif");
+
+        let dir = tempfile::tempdir().unwrap();
+        let out_path = dir.path().join("gif_thumb.jpg");
+        let (thumb_bytes, thumb_mime) =
+            downscale_thumbnail_bytes(&gif_bytes, "image/gif", 320, &out_path);
+        assert_eq!(thumb_mime, "image/jpeg");
+        assert!(out_path.is_file());
+        let reader = ImageReader::new(Cursor::new(&thumb_bytes))
+            .with_guessed_format()
+            .expect("guess flattened format");
+        assert_eq!(reader.format(), Some(ImageFormat::Jpeg));
+        let (w, h) = reader.into_dimensions().expect("read flattened dims");
+        assert!(w <= 320 && h <= 480);
+    }
+
+    #[tokio::test]
+    async fn cached_remote_path_reuses_larger_thumb_without_downgrading() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Database::open(&dir.path().join("app.db")).unwrap();
+        let flare =
+            FlareSolverrClient::new(FlareSolverrConfig::from_settings(&AppSettings::default()));
+        let cache = CacheManager::new(
+            dir.path().join("cache"),
+            dir.path().join("downloads"),
+            db,
+            flare,
+            None,
+        );
+        let url = "https://example.invalid/cover.jpg";
+        let key = hash_key(url);
+
+        // Only a 240px thumbnail is cached: requesting 240 hits, requesting 320/340 must miss.
+        let (_, thumb_240) = cache.thumb_path(&key, 240);
+        atomic_write(&thumb_240, b"fake-240-jpeg").unwrap();
+        assert_eq!(
+            cache.cached_remote_path(url, Some(240)).await,
+            Some(thumb_240)
+        );
+        assert_eq!(cache.cached_remote_path(url, Some(320)).await, None);
+        assert_eq!(cache.cached_remote_path(url, Some(340)).await, None);
+
+        // Once a 320px thumbnail is cached: requesting 240 reuses 320 if 240 is absent,
+        // while requesting 340 still misses so Large layout upgrades cleanly.
+        let (_, thumb_320) = cache.thumb_path(&key, 320);
+        atomic_write(&thumb_320, b"fake-320-jpeg").unwrap();
+        let _ = fs::remove_file(cache.thumb_path(&key, 240).1);
+        assert_eq!(
+            cache.cached_remote_path(url, Some(240)).await,
+            Some(thumb_320)
+        );
+        assert_eq!(cache.cached_remote_path(url, Some(340)).await, None);
     }
 }

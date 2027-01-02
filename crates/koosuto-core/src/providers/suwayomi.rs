@@ -66,10 +66,6 @@ impl SuwayomiProvider {
             .to_string()
     }
 
-    async fn resolve_asset_url(&self, maybe_rel: Option<String>) -> Option<String> {
-        self.engine.connection().await.asset_url(&maybe_rel?)
-    }
-
     async fn graphql<T: for<'de> Deserialize<'de>>(
         &self,
         query: &str,
@@ -430,9 +426,13 @@ impl SuwayomiProvider {
     }
 
     async fn map_extensions(&self, raw: Vec<RawExtension>) -> Result<Vec<ExtensionInfo>> {
+        let connection = self.engine.connection().await;
         let mut out = Vec::with_capacity(raw.len());
         for ext in raw {
-            let icon = self.resolve_asset_url(ext.icon_url).await;
+            let icon = ext
+                .icon_url
+                .as_deref()
+                .and_then(|u| connection.asset_url(u));
             out.push(ExtensionInfo {
                 pkg_name: ext.pkg_name,
                 name: ext.name,
@@ -510,9 +510,13 @@ impl SuwayomiProvider {
             )
             .await?;
 
+        let connection = self.engine.connection().await;
         let mut items = Vec::with_capacity(resp.result.mangas.len());
         for m in resp.result.mangas {
-            let thumb = self.resolve_asset_url(m.thumbnail_url).await;
+            let thumb = m
+                .thumbnail_url
+                .as_deref()
+                .and_then(|u| connection.asset_url(u));
             items.push(RemoteManga {
                 id: m.id.to_string(),
                 source_id: m.source_id,
@@ -600,9 +604,10 @@ impl SourceProvider for SuwayomiProvider {
             )
             .await?;
 
+        let connection = self.engine.connection().await;
         let mut out = Vec::with_capacity(resp.sources.nodes.len());
         for s in resp.sources.nodes {
-            let icon = self.resolve_asset_url(s.icon_url).await;
+            let icon = s.icon_url.as_deref().and_then(|u| connection.asset_url(u));
             out.push(SourceInfo {
                 id: s.id,
                 provider_type: "suwayomi".to_string(),

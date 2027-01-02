@@ -7,7 +7,7 @@ use super::{
 };
 use gpui::{
     div, img, linear_color_stop, linear_gradient, prelude::*, px, relative, rgb, rgba, AnyElement,
-    ClickEvent, Context, FontWeight, Hsla, MouseButton, MouseDownEvent, ObjectFit, SharedString,
+    ClickEvent, Context, FontWeight, Hsla, MouseButton, MouseDownEvent, ObjectFit,
 };
 use gpui_component::{ActiveTheme, Icon, IconName, Sizable};
 use koosuto_core::reading::LibraryRow;
@@ -180,7 +180,7 @@ fn render_top_badges(
     if opts.show_unread && unread > 0 {
         badges = badges.child(
             div()
-                .id(SharedString::from(format!("unread-{entry_id}")))
+                .id(("unread", entry_id as u64))
                 .px_1p5()
                 .py_0p5()
                 .rounded_md()
@@ -294,7 +294,7 @@ fn render_poster_card(
     };
 
     div()
-        .id(SharedString::from(format!("card-p-{entry_id}")))
+        .id(("card-p", entry_id as u64))
         .relative()
         .w(px(opts.geom.card_w))
         .h(px(opts.geom.card_h))
@@ -326,7 +326,7 @@ fn render_poster_card(
             |el| {
                 el.child(
                     div()
-                        .id(SharedString::from(format!("inc-p-{entry_id}")))
+                        .id(("inc-p", entry_id as u64))
                         .absolute()
                         .top_2()
                         .right_2()
@@ -459,7 +459,7 @@ fn render_standard_card(
     };
 
     div()
-        .id(SharedString::from(format!("card-s-{entry_id}")))
+        .id(("card-s", entry_id as u64))
         .w(px(opts.geom.card_w))
         .h(px(opts.geom.card_h))
         .rounded_xl()
@@ -522,7 +522,7 @@ fn render_standard_card(
                         .when(opts.show_increment && can_increment(row), |el| {
                             el.child(
                                 div()
-                                    .id(SharedString::from(format!("inc-s-{entry_id}")))
+                                    .id(("inc-s", entry_id as u64))
                                     .px_2()
                                     .py_0p5()
                                     .rounded_md()
@@ -676,7 +676,7 @@ fn render_detailed_card(
     };
 
     div()
-        .id(SharedString::from(format!("card-d-{entry_id}")))
+        .id(("card-d", entry_id as u64))
         .relative()
         .w(px(opts.geom.card_w))
         .h(px(opts.geom.card_h))
@@ -717,7 +717,7 @@ fn render_detailed_card(
                 .when(has_new, |el| {
                     el.child(
                         div()
-                            .id(SharedString::from(format!("unread-d-{entry_id}")))
+                            .id(("unread-d", entry_id as u64))
                             .absolute()
                             .top_1p5()
                             .left_1p5()
@@ -908,9 +908,7 @@ fn render_detailed_card(
                                         .when(opts.show_increment && can_increment(row), |el| {
                                             el.child(
                                                 div()
-                                                    .id(SharedString::from(format!(
-                                                        "inc-d-{entry_id}"
-                                                    )))
+                                                    .id(("inc-d", entry_id as u64))
                                                     .px_2()
                                                     .py_0p5()
                                                     .rounded_md()
@@ -934,9 +932,7 @@ fn render_detailed_card(
                                         .when(unread > 0, |el| {
                                             el.child(
                                                 div()
-                                                    .id(SharedString::from(format!(
-                                                        "read-d-{entry_id}"
-                                                    )))
+                                                    .id(("read-d", entry_id as u64))
                                                     .px_2p5()
                                                     .py_0p5()
                                                     .rounded_md()
@@ -999,7 +995,7 @@ fn render_list_row(
     }
 
     div()
-        .id(SharedString::from(format!("row-l-{entry_id}")))
+        .id(("row-l", entry_id as u64))
         .w(px(content_w))
         .h(px(opts.geom.card_h))
         .px_3()
@@ -1105,7 +1101,7 @@ fn render_list_row(
                                 .when(has_new, |el| {
                                     el.child(
                                         div()
-                                            .id(SharedString::from(format!("unread-l-{entry_id}")))
+                                            .id(("unread-l", entry_id as u64))
                                             .px_1p5()
                                             .py_0p5()
                                             .rounded_sm()
@@ -1158,7 +1154,7 @@ fn render_list_row(
                 .when(opts.show_increment && can_increment(row), |el| {
                     el.child(
                         div()
-                            .id(SharedString::from(format!("inc-l-{entry_id}")))
+                            .id(("inc-l", entry_id as u64))
                             .px_2()
                             .py_0p5()
                             .rounded_md()

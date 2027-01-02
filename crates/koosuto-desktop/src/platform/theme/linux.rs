@@ -489,16 +489,27 @@ pub fn spawn_portal_and_css_watcher(
 
     // 2. Lightweight GTK & Matugen CSS/JSON mtime watcher (live updates on wallpaper/theme change)
     tokio::spawn(async move {
-        let mut last_stamp = gtk_and_matugen_fingerprint(&db);
+        let db_init = db.clone();
+        let mut last_stamp =
+            tokio::task::spawn_blocking(move || gtk_and_matugen_fingerprint(&db_init))
+                .await
+                .unwrap_or_default();
         loop {
             tokio::time::sleep(std::time::Duration::from_secs(2)).await;
-            let cur = gtk_and_matugen_fingerprint(&db);
+            let db_poll = db.clone();
+            let Ok(cur) =
+                tokio::task::spawn_blocking(move || gtk_and_matugen_fingerprint(&db_poll)).await
+            else {
+                continue;
+            };
             if cur != last_stamp {
                 last_stamp = cur;
                 if let Ok(cfg) = db.get_settings() {
                     if cfg.theme_override == "system" || cfg.theme_override == "matugen" {
                         let tokens = resolve_theme_from_settings(&cfg).await;
-                        let _ = updates.send(tokens);
+                        if *updates.borrow() != tokens {
+                            let _ = updates.send(tokens);
+                        }
                     }
                 }
             }

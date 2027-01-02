@@ -26,6 +26,8 @@ pub enum MediaSource {
     },
     LocalFile {
         path: PathBuf,
+        #[serde(default)]
+        thumb_max_width: Option<u32>,
     },
 }
 
@@ -42,10 +44,13 @@ impl MediaSource {
                 .context("Missing v1 cover URL")?
                 .1
                 .into_owned();
-        } else {
+        } else if !url.starts_with("http://") && !url.starts_with("https://") {
             let local = PathBuf::from(&url);
             if local.is_file() {
-                return Ok(Self::LocalFile { path: local });
+                return Ok(Self::LocalFile {
+                    path: local,
+                    thumb_max_width: Some(max_width),
+                });
             }
         }
         ensure!(
@@ -77,7 +82,14 @@ impl MediaService {
                 thumb_max_width,
                 ..
             } => self.cache.cached_remote_path(url, *thumb_max_width).await,
-            MediaSource::LocalFile { path } => path.is_file().then(|| path.clone()),
+            MediaSource::LocalFile {
+                path,
+                thumb_max_width: Some(width),
+            } => self.cache.cached_local_thumb_path(path, *width),
+            MediaSource::LocalFile {
+                path,
+                thumb_max_width: None,
+            } => path.is_file().then(|| path.clone()),
             MediaSource::CbzEntry { .. } => None,
         }
     }
@@ -94,7 +106,19 @@ impl MediaService {
                     .remote_path(url, *entry_id, chapter_id.as_deref(), *thumb_max_width)
                     .await
             }
-            MediaSource::LocalFile { path } => {
+            MediaSource::LocalFile {
+                path,
+                thumb_max_width: Some(width),
+            } => {
+                let cache = self.cache.clone();
+                let path = path.clone();
+                let width = *width;
+                tokio::task::spawn_blocking(move || cache.local_thumb_path(&path, width)).await?
+            }
+            MediaSource::LocalFile {
+                path,
+                thumb_max_width: None,
+            } => {
                 ensure!(path.is_file(), "Local page not found: {}", path.display());
                 Ok(path.clone())
             }
@@ -204,7 +228,10 @@ mod tests {
         let png = b"\x89PNG\r\n\x1a\n";
         let path = root.path().join("page.png");
         fs::write(&path, png)?;
-        let local = MediaSource::LocalFile { path: path.clone() };
+        let local = MediaSource::LocalFile {
+            path: path.clone(),
+            thumb_max_width: None,
+        };
         assert_eq!(core.media.resolve_path(&local).await?, path);
         assert_eq!(core.media.read(&local).await?.1, "image/png");
         let archive = root.path().join("series.cbz");
