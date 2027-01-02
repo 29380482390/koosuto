@@ -19,7 +19,7 @@ class KoosutoApp : Application(), DefaultLifecycleObserver {
         private set
 
     override fun onCreate() {
-        super.onCreate()
+        super<Application>.onCreate()
         core = io.async { KoosutoMobileCore.open(filesDir.absolutePath) }
         ProcessLifecycleOwner.get().lifecycle.addObserver(this)
     }
