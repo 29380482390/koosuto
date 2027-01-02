@@ -474,7 +474,14 @@ async fn decode_and_process_page(
 
         let (width, height) = rgba.dimensions();
         let tiles = rgba_into_bgra_tiles(rgba);
-        let pixels = u64::from(width) * u64::from(height);
+        // Count actual uploaded tile pixels (e.g. after clamping ultra-wide spreads to <= 4096px).
+        let pixels = tiles
+            .iter()
+            .map(|t| {
+                let sz = t.size(0);
+                (sz.width.0.max(0) as u64) * (sz.height.0.max(0) as u64)
+            })
+            .sum();
 
         Ok(DecodedPage {
             tiles,

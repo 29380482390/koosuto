@@ -14,8 +14,9 @@ use self::{
 };
 use crate::bench::LibraryBench;
 use gpui::{
-    div, point, prelude::*, px, uniform_list, AnyElement, Context, Entity, EventEmitter,
-    FontWeight, Modifiers, Pixels, Point, SharedString, UniformListScrollHandle, Window,
+    div, point, prelude::*, px, uniform_list, AnyElement, App, Bounds, Context, Entity,
+    EventEmitter, FontWeight, Modifiers, Pixels, Point, SharedString, UniformListDecoration,
+    UniformListScrollHandle, WeakEntity, Window,
 };
 use gpui_component::{
     button::{Button, ButtonVariants},
@@ -114,6 +115,8 @@ pub struct LibraryView {
     last_visible_rows: Option<(usize, usize)>,
     smooth_scroll_vel: f32,
     smooth_scroll_active: bool,
+    smooth_scroll_y: f32,
+    last_applied_scroll_y: f32,
     last_scroll_tick: Option<Instant>,
 
     // Optional library scroll benchmark runner (--bench / --bench-exit)
@@ -234,6 +237,8 @@ impl LibraryView {
             last_visible_rows: None,
             smooth_scroll_vel: 0.0,
             smooth_scroll_active: false,
+            smooth_scroll_y: 0.0,
+            last_applied_scroll_y: 0.0,
             last_scroll_tick: None,
             bench,
         };
@@ -304,17 +309,32 @@ impl LibraryView {
         self.last_visible_rows = Some(key);
         let overscan_start = row_start.saturating_sub(1) * cols;
         let overscan_end = ((row_end + 3) * cols).min(self.filtered.len());
-        if overscan_start >= overscan_end {
+        let grid_slice = if overscan_start < overscan_end {
+            &self.filtered[overscan_start..overscan_end]
+        } else {
+            &[]
+        };
+        let mut wanted: Vec<usize> = Vec::with_capacity(grid_slice.len() + 3);
+        // Keep visible Continue Reading shelf covers in `active_visible` so switching tabs or
+        // scrolling the grid never cancels their cover downloads mid-flight.
+        if self.settings.show_continue_shelf {
+            for item in self.continue_items.iter().take(3) {
+                if let Some(pos) = self.rows.iter().position(|r| r.entry.id == item.entry_id) {
+                    wanted.push(pos);
+                }
+            }
+        }
+        for &row_idx in grid_slice {
+            if !wanted.contains(&row_idx) {
+                wanted.push(row_idx);
+            }
+        }
+        if wanted.is_empty() {
             return;
         }
         let layout = self.layout();
-        self.cover_loader.ensure_loaded(
-            &self.rows,
-            &self.filtered[overscan_start..overscan_end],
-            layout,
-            &self.core,
-            &self.rt,
-        );
+        self.cover_loader
+            .ensure_loaded(&self.rows, &wanted, layout, &self.core, &self.rt);
     }
 
     pub fn apply_settings(&mut self, settings: AppSettings, cx: &mut Context<Self>) {
@@ -523,7 +543,12 @@ impl LibraryView {
         self.recompute_summary();
     }
 
-    fn scroll_to_top(&self) {
+    fn scroll_to_top(&mut self) {
+        self.smooth_scroll_vel = 0.0;
+        self.smooth_scroll_active = false;
+        self.last_scroll_tick = None;
+        self.smooth_scroll_y = 0.0;
+        self.last_applied_scroll_y = 0.0;
         self.scroll_handle
             .0
             .borrow()
@@ -955,8 +980,8 @@ impl LibraryView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if !self.settings.smooth_scroll_enabled || ev.delta.precise() {
-            // Let trackpads / smooth-scroll-disabled mice use native GPUI scrolling 1:1.
+        if !self.settings.smooth_scroll_enabled || ev.delta.precise() || ev.modifiers.control {
+            // Let trackpads, Ctrl+wheel, or smooth-scroll-disabled mice use native GPUI scrolling 1:1.
             self.smooth_scroll_vel = 0.0;
             return;
         }
@@ -965,6 +990,11 @@ impl LibraryView {
             return;
         }
         cx.stop_propagation();
+        if !self.smooth_scroll_active {
+            let cur_y = -f32::from(self.scroll_handle.0.borrow().base_handle.offset().y);
+            self.smooth_scroll_y = cur_y;
+            self.last_applied_scroll_y = cur_y;
+        }
         // Negative delta_y scrolls down (increases positive scroll_y).
         self.smooth_scroll_vel = (self.smooth_scroll_vel - delta_y * 12.0).clamp(-7500.0, 7500.0);
         if !self.smooth_scroll_active {
@@ -989,29 +1019,35 @@ impl LibraryView {
             return;
         }
 
-        let (cur_y, max_y) = {
+        let (handle_y, max_y) = {
             let borrowed = self.scroll_handle.0.borrow();
             (
                 -f32::from(borrowed.base_handle.offset().y),
                 f32::from(borrowed.base_handle.max_offset().y).max(0.0),
             )
         };
-        let next_y = (cur_y + self.smooth_scroll_vel * dt).clamp(0.0, max_y);
-        if (next_y <= 0.0 && self.smooth_scroll_vel < 0.0)
-            || (next_y >= max_y && self.smooth_scroll_vel > 0.0)
-        {
-            self.smooth_scroll_vel = 0.0;
-        } else {
-            // Frame-rate independent exponential friction (silky at 60Hz, 144Hz, 180Hz, 240Hz).
-            self.smooth_scroll_vel *= (-10.5 * dt).exp();
+        // Re-sync float accumulator if user dragged the scrollbar or jumped externally.
+        if (handle_y - self.last_applied_scroll_y).abs() > 1.5 {
+            self.smooth_scroll_y = handle_y;
+            self.last_applied_scroll_y = handle_y;
         }
+
+        let (next_y, next_vel) =
+            advance_smooth_scroll(self.smooth_scroll_y, self.smooth_scroll_vel, dt, max_y);
+        self.smooth_scroll_y = next_y;
+        self.smooth_scroll_vel = next_vel;
+
         let scale = window.scale_factor().max(1.0);
         let snapped_y = (next_y * scale).round() / scale;
-        self.scroll_handle
-            .0
-            .borrow()
-            .base_handle
-            .set_offset(point(px(0.0), px(-snapped_y)));
+        let offset_changed = (snapped_y - self.last_applied_scroll_y).abs() > 0.001;
+        if offset_changed {
+            self.last_applied_scroll_y = snapped_y;
+            self.scroll_handle
+                .0
+                .borrow()
+                .base_handle
+                .set_offset(point(px(0.0), px(-snapped_y)));
+        }
 
         if self.smooth_scroll_vel.abs() > 15.0 {
             cx.on_next_frame(window, Self::smooth_scroll_tick);
@@ -1020,7 +1056,9 @@ impl LibraryView {
             self.smooth_scroll_active = false;
             self.last_scroll_tick = None;
         }
-        cx.notify();
+        if offset_changed {
+            cx.notify();
+        }
     }
 
     fn bench_tick(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -1664,6 +1702,7 @@ impl Render for LibraryView {
                 }),
             )
             .track_scroll(&self.scroll_handle)
+            .with_decoration(GridWheelOverlay(cx.weak_entity()))
             .size_full()
             .into_any_element()
         };
@@ -1698,10 +1737,83 @@ impl Render for LibraryView {
                     .min_h_0()
                     .w_full()
                     .overflow_hidden()
-                    .on_scroll(cx.listener(Self::on_grid_wheel))
                     .child(grid_or_empty),
             )
             .when_some(batch_bar, |el, bar| el.child(bar))
             .when_some(context_menu, |el, menu| el.child(menu))
+    }
+}
+
+/// Transparent viewport overlay painted inside `uniform_list` (after `uniform_list`'s built-in
+/// scroll listener) so Bubble dispatch routes discrete wheel events to `LibraryView::on_grid_wheel`
+/// BEFORE `uniform_list` jumps its scroll offset. Uses `HitboxBehavior::Normal` so clicks,
+/// hovers, and tooltips on cards underneath are unaffected.
+struct GridWheelOverlay(WeakEntity<LibraryView>);
+
+impl UniformListDecoration for GridWheelOverlay {
+    fn compute(
+        &self,
+        _visible_range: std::ops::Range<usize>,
+        bounds: Bounds<Pixels>,
+        scroll_offset: Point<Pixels>,
+        _item_height: Pixels,
+        _item_count: usize,
+        _window: &mut Window,
+        _cx: &mut App,
+    ) -> AnyElement {
+        let weak = self.0.clone();
+        div()
+            .relative()
+            .size_full()
+            .child(
+                div()
+                    .absolute()
+                    .top(-scroll_offset.y)
+                    .left(-scroll_offset.x)
+                    .w(bounds.size.width)
+                    .h(bounds.size.height)
+                    .on_scroll(move |ev, window, cx| {
+                        let _ = weak.update(cx, |this, cx| {
+                            this.on_grid_wheel(ev, window, cx);
+                        });
+                    }),
+            )
+            .into_any_element()
+    }
+}
+
+fn advance_smooth_scroll(y: f32, vel: f32, dt: f32, max_y: f32) -> (f32, f32) {
+    let next_y = (y + vel * dt).clamp(0.0, max_y);
+    let next_vel = if (next_y <= 0.0 && vel < 0.0) || (next_y >= max_y && vel > 0.0) {
+        0.0
+    } else {
+        // Frame-rate independent exponential friction (silky at 60Hz, 144Hz, 180Hz, 240Hz).
+        vel * (-10.5 * dt).exp()
+    };
+    (next_y, next_vel)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::advance_smooth_scroll;
+
+    #[test]
+    fn smooth_scroll_accumulator_does_not_stall_at_240hz() {
+        // At 240Hz (dt ≈ 4.16ms) with 100% scale, vel=60 px/s moves only 0.25 px/frame.
+        // Keeping a float accumulator must still advance smoothly across pixels until stopping.
+        let dt = 1.0 / 240.0;
+        let mut y = 100.0f32;
+        let mut vel = 80.0f32;
+        let start_y = y;
+        while vel.abs() > 15.0 {
+            let (ny, nv) = advance_smooth_scroll(y, vel, dt, 10_000.0);
+            y = ny;
+            vel = nv;
+        }
+        assert!(
+            y - start_y > 5.0,
+            "expected smooth tail glide > 5px, got {}",
+            y - start_y
+        );
     }
 }

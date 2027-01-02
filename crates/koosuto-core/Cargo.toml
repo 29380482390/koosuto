@@ -25,7 +25,7 @@ flate2 = "1"
 tar = { version = "0.4", optional = true }
 zip = { version = "2", default-features = false, features = ["deflate"] }
 async-trait = "0.1"
-image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp"] }
+image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp", "gif"] }
 tempfile = "3"
 
 [target.'cfg(unix)'.dependencies]

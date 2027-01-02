@@ -140,6 +140,7 @@ pub struct MangaReaderView {
     last_history_flush: Instant,
     last_remote_progress_flush: Instant,
     history_dirty: bool,
+    remote_progress_dirty: bool,
     last_recorded_page: Option<(String, usize)>,
     last_activity: Instant,
     active_seconds: i64,
@@ -303,6 +304,7 @@ impl MangaReaderView {
             last_history_flush: Instant::now(),
             last_remote_progress_flush: Instant::now(),
             history_dirty: false,
+            remote_progress_dirty: false,
             last_recorded_page: None,
             last_activity: Instant::now(),
             active_seconds: 0,
@@ -434,6 +436,8 @@ impl MangaReaderView {
         self.pan_y = 0.0;
         self.show_paged_end_card = false;
         self.smooth_scroll_vel = 0.0;
+        self.history_dirty = false;
+        self.remote_progress_dirty = false;
         self.last_window_key = None;
         self.cached_spreads.clear();
         self.cached_spreads_key = None;
@@ -1602,6 +1606,7 @@ impl MangaReaderView {
         }
 
         self.history_dirty = true;
+        self.remote_progress_dirty = true;
         let is_last = !self.pages.is_empty() && self.current_page + 1 >= self.pages.len();
         if is_last || self.last_history_flush.elapsed() >= Duration::from_secs(2) {
             self.flush_history_progress(is_last, is_last);
@@ -1621,18 +1626,6 @@ impl MangaReaderView {
         let Some(chapter) = self.session.current_chapter().cloned() else {
             return;
         };
-        if !self.history_dirty && !force_completed && !force_remote {
-            return;
-        }
-        if self.last_recorded_page.as_ref().is_some_and(|(cid, pg)| {
-            cid == &chapter.id && *pg == self.current_page && !force_completed && !force_remote
-        }) {
-            return;
-        }
-
-        self.history_dirty = false;
-        self.last_history_flush = Instant::now();
-        self.last_recorded_page = Some((chapter.id.clone(), self.current_page));
 
         let total_pages = self.pages.len() as i32;
         let page_index = self.current_page as i32;
@@ -1643,12 +1636,27 @@ impl MangaReaderView {
                 self.pages.len(),
                 self.settings.sync_trigger_percent,
             );
+        let needs_local = (self.history_dirty || force_completed)
+            && !self.last_recorded_page.as_ref().is_some_and(|(cid, pg)| {
+                cid == &chapter.id && *pg == self.current_page && !force_completed
+            });
         // Debounce remote Suwayomi `updateChapter` GraphQL mutations to once every 12s while
-        // actively reading (always sync immediately on completion, chapter switch, or close).
-        let sync_remote = completed
-            || force_remote
-            || self.last_remote_progress_flush.elapsed() >= Duration::from_secs(12);
+        // actively reading, flushing immediately on completion, chapter switch, or close —
+        // but never writing if no page change occurred since the last remote sync.
+        let sync_remote = force_completed
+            || (self.remote_progress_dirty
+                && (completed
+                    || force_remote
+                    || self.last_remote_progress_flush.elapsed() >= Duration::from_secs(12)));
+        if !needs_local && !sync_remote {
+            return;
+        }
+
+        self.history_dirty = false;
+        self.last_history_flush = Instant::now();
+        self.last_recorded_page = Some((chapter.id.clone(), self.current_page));
         if sync_remote {
+            self.remote_progress_dirty = false;
             self.last_remote_progress_flush = Instant::now();
         }
         let last_page_url = match self.pages.get(self.current_page) {

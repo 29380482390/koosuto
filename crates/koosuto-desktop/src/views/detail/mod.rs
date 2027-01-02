@@ -394,6 +394,10 @@ impl MangaDetailModal {
                     m.row.entry.binding = None;
                     m.chapters.clear();
                     m.filtered_chapters.clear();
+                    m.history_map.clear();
+                    m.cached_scanlators.clear();
+                    m.chapters_rev = m.chapters_rev.wrapping_add(1);
+                    m.cached_filter_key = None;
                     window.push_notification("Unbound reading source.", cx);
                     cx.notify();
                 }

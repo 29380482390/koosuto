@@ -11,7 +11,6 @@ Usage:
 import argparse
 import datetime
 import json
-import os
 import random
 import sqlite3
 import struct

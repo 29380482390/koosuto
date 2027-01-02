@@ -69,9 +69,12 @@ struct InflightGuard {
 
 impl Drop for InflightGuard {
     fn drop(&mut self) {
-        if let Ok(mut map) = self.map.lock() {
-            map.remove(&self.key);
-        }
+        let mut map = self
+            .map
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        map.remove(&self.key);
+        drop(map);
         let _ = self.tx.send(true);
     }
 }
@@ -200,13 +203,14 @@ impl CacheManager {
             None => hash_key(url),
         };
         if let Some(req_w) = thumb_width {
-            let (_, exact) = self.thumb_path(&key, req_w);
+            let (clamped_req, exact) = self.thumb_path(&key, req_w);
             if nonempty(&exact) {
                 return Some(exact);
             }
-            // Reuse an already-cached nearby <= 512px thumbnail (never legacy >512px or raw .bin).
-            for alt_w in [320u32, 240, 340] {
-                if alt_w == req_w {
+            // Reuse a larger already-cached <= 512px thumbnail (never downgrade a larger
+            // layout to a blurry smaller thumb, and never fall back to legacy >512px or raw .bin).
+            for alt_w in [320u32, 340] {
+                if alt_w <= clamped_req {
                     continue;
                 }
                 let (_, alt_path) = self.thumb_path(&key, alt_w);
@@ -258,30 +262,37 @@ impl CacheManager {
         // Coalesce concurrent requests for the exact same remote key so slow Tailscale links
         // never transfer the same cover or page twice. Subscribes while holding the mutex and
         // uses a Drop guard so cancellation/panics can never leak or deadlock waiters.
+        // If a leader is cancelled mid-flight, waiting followers re-elect a single new leader
+        // (bounded to 1 follower wait so persistent HTTP errors never loop).
         let inflight_key = match &thumb {
             Some((w, _)) => format!("{key}:t{w}"),
             None => key.clone(),
         };
-        let mut follower_rx: Option<watch::Receiver<bool>> = None;
         let mut _leader_guard: Option<InflightGuard> = None;
-        {
-            let mut map = self
-                .inflight
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            if let Some(existing) = map.get(&inflight_key) {
-                follower_rx = Some(existing.subscribe());
-            } else {
-                let (tx, _rx) = watch::channel(false);
-                map.insert(inflight_key.clone(), tx.clone());
-                _leader_guard = Some(InflightGuard {
-                    map: self.inflight.clone(),
-                    key: inflight_key,
-                    tx,
-                });
+        for attempt in 0..2 {
+            let mut follower_rx: Option<watch::Receiver<bool>> = None;
+            {
+                let mut map = self
+                    .inflight
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                if let Some(existing) = map.get(&inflight_key) {
+                    if attempt == 0 {
+                        follower_rx = Some(existing.subscribe());
+                    }
+                } else {
+                    let (tx, _rx) = watch::channel(false);
+                    map.insert(inflight_key.clone(), tx.clone());
+                    _leader_guard = Some(InflightGuard {
+                        map: self.inflight.clone(),
+                        key: inflight_key.clone(),
+                        tx,
+                    });
+                }
             }
-        }
-        if let Some(mut rx) = follower_rx {
+            let Some(mut rx) = follower_rx else {
+                break;
+            };
             let _ = rx.wait_for(|&done| done).await;
             if let Some((_, path)) = &thumb {
                 if nonempty(path) {
@@ -1251,5 +1262,82 @@ mod tests {
         .expect("must not deadlock after leader cancel")
         .expect("fetch after cancel must succeed");
         assert!(res.is_file());
+    }
+
+    #[test]
+    fn flattens_animated_gif_cover_to_static_jpeg_thumbnail() {
+        use image::codecs::gif::GifEncoder;
+        use image::{Delay, Frame, ImageBuffer, ImageFormat, ImageReader, Rgba};
+        use std::io::Cursor;
+
+        let mut gif_bytes = Vec::new();
+        {
+            let mut enc = GifEncoder::new(&mut gif_bytes);
+            let f1 = Frame::from_parts(
+                ImageBuffer::from_pixel(200, 300, Rgba([220u8, 60, 40, 255])),
+                0,
+                0,
+                Delay::from_numer_denom_ms(100, 1),
+            );
+            let f2 = Frame::from_parts(
+                ImageBuffer::from_pixel(200, 300, Rgba([40u8, 60, 220, 255])),
+                0,
+                0,
+                Delay::from_numer_denom_ms(100, 1),
+            );
+            enc.encode_frames([f1, f2]).expect("encode animated gif");
+        }
+        assert_eq!(sniff_image_mime(&gif_bytes), "image/gif");
+
+        let dir = tempfile::tempdir().unwrap();
+        let out_path = dir.path().join("gif_thumb.jpg");
+        let (thumb_bytes, thumb_mime) =
+            downscale_thumbnail_bytes(&gif_bytes, "image/gif", 320, &out_path);
+        assert_eq!(thumb_mime, "image/jpeg");
+        assert!(out_path.is_file());
+        let reader = ImageReader::new(Cursor::new(&thumb_bytes))
+            .with_guessed_format()
+            .expect("guess flattened format");
+        assert_eq!(reader.format(), Some(ImageFormat::Jpeg));
+        let (w, h) = reader.into_dimensions().expect("read flattened dims");
+        assert!(w <= 320 && h <= 480);
+    }
+
+    #[tokio::test]
+    async fn cached_remote_path_reuses_larger_thumb_without_downgrading() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Database::open(&dir.path().join("app.db")).unwrap();
+        let flare =
+            FlareSolverrClient::new(FlareSolverrConfig::from_settings(&AppSettings::default()));
+        let cache = CacheManager::new(
+            dir.path().join("cache"),
+            dir.path().join("downloads"),
+            db,
+            flare,
+            None,
+        );
+        let url = "https://example.invalid/cover.jpg";
+        let key = hash_key(url);
+
+        // Only a 240px thumbnail is cached: requesting 240 hits, requesting 320/340 must miss.
+        let (_, thumb_240) = cache.thumb_path(&key, 240);
+        atomic_write(&thumb_240, b"fake-240-jpeg").unwrap();
+        assert_eq!(
+            cache.cached_remote_path(url, Some(240)).await,
+            Some(thumb_240)
+        );
+        assert_eq!(cache.cached_remote_path(url, Some(320)).await, None);
+        assert_eq!(cache.cached_remote_path(url, Some(340)).await, None);
+
+        // Once a 320px thumbnail is cached: requesting 240 reuses 320 if 240 is absent,
+        // while requesting 340 still misses so Large layout upgrades cleanly.
+        let (_, thumb_320) = cache.thumb_path(&key, 320);
+        atomic_write(&thumb_320, b"fake-320-jpeg").unwrap();
+        let _ = fs::remove_file(cache.thumb_path(&key, 240).1);
+        assert_eq!(
+            cache.cached_remote_path(url, Some(240)).await,
+            Some(thumb_320)
+        );
+        assert_eq!(cache.cached_remote_path(url, Some(340)).await, None);
     }
 }

@@ -243,7 +243,7 @@ impl CoverLoader {
                 sem: Arc::new(Semaphore::new(MAX_CONCURRENT_COVER_FETCHES)),
                 tx,
                 offline,
-                last_width: 320,
+                last_width: 0,
                 paused: Arc::new(AtomicBool::new(false)),
                 active_visible: Arc::new(RwLock::new(HashSet::new())),
             },
@@ -302,7 +302,9 @@ impl CoverLoader {
         }
         let target_width = layout.thumb_width();
         let is_large = layout == LayoutMode::Large;
-        if target_width > self.last_width {
+        if self.last_width == 0 {
+            self.last_width = target_width;
+        } else if target_width > self.last_width {
             // Upgrading from compact/list to larger cards: allow higher-res refetch.
             self.resolved.clear();
             self.failed.clear();
